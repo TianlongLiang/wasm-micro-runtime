@@ -428,6 +428,7 @@ enum {
 
 enum {
     WAMR_DETACH_TEST_EXITED_CLAIMED,
+    WAMR_DETACH_TEST_COMPLETION_ENQUEUED,
 };
 
 __weak void
@@ -774,6 +775,9 @@ static void
 os_thread_complete(void *return_value)
 {
     os_thread_data *thread_data;
+#if defined(CONFIG_ZTEST)
+    bool detached_enqueued = false;
+#endif
 
     if (!is_thread_sys_inited) {
         return;
@@ -793,8 +797,16 @@ os_thread_complete(void *return_value)
     else if (thread_data->state == WAMR_THREAD_DETACHED_RUNNING) {
         thread_data_list_remove_locked(thread_data);
         detached_thread_data_list_add_locked(thread_data);
+#if defined(CONFIG_ZTEST)
+        detached_enqueued = true;
+#endif
     }
     zmutex_unlock(&thread_pool_lock);
+#if defined(CONFIG_ZTEST)
+    if (detached_enqueued) {
+        WAMR_DETACH_TEST_HOOK(WAMR_DETACH_TEST_COMPLETION_ENQUEUED);
+    }
+#endif
 }
 
 static void
