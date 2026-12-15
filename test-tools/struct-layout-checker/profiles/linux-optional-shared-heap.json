@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "linux-optional-shared-heap",
+  "native": {
+    "database": "../build/optional/shared-heap/compile_commands.json",
+    "sources": [
+      "../../../core/iwasm/common/wasm_native.c",
+      "../../../core/iwasm/libraries/shared-heap/shared_heap_wrapper.c"
+    ],
+    "target": "x86_64-pc-linux-gnu"
+  },
+  "features": {
+    "reference_types": true
+  },
+  "roots": [
+    "wasm_native_init"
+  ],
+  "expected": "linux-optional-shared-heap-inventory.json"
+}

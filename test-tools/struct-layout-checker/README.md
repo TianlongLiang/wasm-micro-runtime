@@ -180,3 +180,28 @@ python3 main.py source --source "$sample/src/native_impl.c" \
   --include-dir "$sample/shared" --native-cc gcc --wasi-sdk /opt/wasi-sdk
 python3 main.py binary --native host.o --wasm guest.o --structs sensor_report
 ```
+
+## Linux checks and CI
+
+The [Ubuntu job](../../.github/workflows/compilation_on_ubuntu.yml) also
+installs GCC multilib, WABT and pytest. Use `ONNXRUNTIME_ROOT` for the optional
+ONNX Runtime 1.22.0 SDK. Run from this directory with the extractor built.
+
+```sh
+export PATH="/opt/wabt/bin:$PATH"
+python3 tests/verify_ci.py
+python3 main.py check --profile profiles/linux.json --wasm build/linux/guest.wasm
+python3 main.py lint --profile profiles/linux.json --format json > build/linux/lint.json
+```
+
+The driver runs pytest, validates the sample and Linux fixtures and writes
+`build/reports/`. For Linux alone, prepare with `python3 tests/fixtures/prepare_linux.py`.
+The [Linux profile](profiles/linux.json) checks four linked imports. Its 168
+table rows yield 262 providers because WASI registers two aliases.
+
+**Full Linux lint currently exits 2.** Both WASI aliases expose
+`sock_set_recv_buf_size` and `sock_set_send_buf_size` with 32-bit signature
+arguments and 64-bit native `size_t` parameters. Another 56 narrow integer
+cases need review. CI compares the findings against a
+[reviewed baseline](profiles/linux-lint-baseline.json).
+See [optional profiles](profiles/OPTIONAL.md) for native-only coverage.

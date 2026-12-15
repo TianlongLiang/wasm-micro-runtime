@@ -96,6 +96,7 @@ jobs:
         product-mini/platforms/linux/**
         samples/**
         !samples/workload/**
+        test-tools/struct-layout-checker/**
         tests/wamr-test-suites/**
         tests/unit/**
         tests/regression/**
@@ -479,6 +480,79 @@ jobs:
       # ref from the github context instead (empty on push/dispatch).
       ref: ${{ (github.event_name == 'pull_request_review' || github.event_name == 'pull_request') && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
 
+  check_wamr_api:
+    name: Wasm imports and native APIs
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.PR_REF }}
+      - uses: ./.github/actions/install-wasi-sdk-wabt
+        with:
+          os: ubuntu-24.04
+          wasi_sdk_version: "29"
+      - name: Install LLVM 21 and multilib
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /usr/share/keyrings/llvm.asc >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-21 libclang-21-dev libclang-cpp21-dev llvm-21-dev g++-multilib
+      - name: Provision the WASI-NN configuration
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz -o onnx.tgz
+          echo "8344d55f93d5bc5021ce342db50f62079daf39aaafb5d311a451846228be49b3  onnx.tgz" | sha256sum -c -
+          tar xzf onnx.tgz
+          echo "ONNXRUNTIME_ROOT=$PWD/onnxruntime-linux-x64-1.22.0" >> "$GITHUB_ENV"
+      - name: Verify linked guests and native registration coverage
+        working-directory: test-tools/struct-layout-checker
+        run: |
+          python3 -m venv build/venv
+          . build/venv/bin/activate
+          python3 -m pip install pytest
+          cmake -S extractor -B build/extractor -DWAMR_LLVM_ROOT=/usr/lib/llvm-21
+          cmake --build build/extractor --parallel 2
+          export PATH="$PWD/build/extractor:/usr/lib/llvm-21/bin:/opt/wabt/bin:/opt/wasi-sdk/bin:$PATH"
+          python3 tests/verify_ci.py
+      - name: Save compatibility reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wasm-api-checks
+          path: |
+            test-tools/struct-layout-checker/build/reports/*.json
+            test-tools/struct-layout-checker/build/reports/suite.xml
+            test-tools/struct-layout-checker/build/reports/optional/*/report.json
+          if-no-files-found: error
+
+  build_sample_struct_layout:
+    name: samples · wasm-host-struct-consistent
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.PR_REF }}
+
+      - name: install-wasi-sdk-wabt
+        uses: ./.github/actions/install-wasi-sdk-wabt
+        with:
+          os: ubuntu-22.04
+
+      - name: Exercise the layout mismatch on both x86 targets
+        working-directory: samples/wasm-host-struct-consistent
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y g++-multilib
+          for target in X86_64 X86_32; do
+            ./build.sh --target "$target"
+            ./run.sh --expect-mismatch
+          done
+
   # TODO: name this `spec · <running_mode> · <suite>` once the matrix carries
   # short labels for the test options. See section 3.5.
   test:
@@ -655,6 +729,8 @@ jobs:
         build_regression_tests,
         build_samples_wasm_c_api,
         build_samples_others,
+        check_wamr_api,
+        build_sample_struct_layout,
         test,
       ]
     runs-on: ubuntu-22.04

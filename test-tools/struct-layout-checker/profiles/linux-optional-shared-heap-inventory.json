@@ -1,0 +1,4 @@
+[
+  "env.shared_heap_free",
+  "env.shared_heap_malloc"
+]

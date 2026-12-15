@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "id": "linux-x86_64-builtin-wasi-pthread",
+  "native": {
+    "database": "../build/linux/compile_commands.json",
+    "sources": [
+      "../../../core/iwasm/common/wasm_native.c",
+      "../../../core/iwasm/libraries/libc-builtin/libc_builtin_wrapper.c",
+      "../../../core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c",
+      "../../../core/iwasm/libraries/lib-pthread/lib_pthread_wrapper.c"
+    ],
+    "target": "x86_64-pc-linux-gnu"
+  },
+  "guest": {
+    "database": "../build/linux/guest_commands.json",
+    "sources": ["../tests/fixtures/linux_guest.c"],
+    "target": "wasm32-wasi"
+  },
+  "features": {"reference_types": true},
+  "roots": ["wasm_native_init"],
+  "expected": "linux-inventory.json",
+  "declarations": [
+    {"module": "wasi_snapshot_preview1", "field": "sock_get_reuse_addr", "function": "__wasi_sock_get_reuse_addr"}
+  ],
+  "contracts": [
+    {"module": "wasi_snapshot_preview1", "field": "fd_read", "param": 1, "kind": "record_array", "direction": "in", "count_param": 2, "units": "elements", "guest": "__wasi_iovec_t", "native": "iovec_app_t", "fields": {"buf": "buf_offset", "buf_len": "buf_len"}, "representations": {"buf": "wasm32_offset"}},
+    {"module": "wasi_snapshot_preview1", "field": "fd_read", "param": 3, "kind": "scalar", "direction": "out"},
+    {"module": "wasi_snapshot_preview1", "field": "sock_get_reuse_addr", "param": 1, "kind": "scalar", "direction": "out"}
+  ]
+}

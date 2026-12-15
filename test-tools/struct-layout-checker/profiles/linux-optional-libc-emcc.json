@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "linux-optional-libc-emcc",
+  "native": {
+    "database": "../build/optional/libc-emcc/compile_commands.json",
+    "sources": [
+      "../../../core/iwasm/common/wasm_native.c",
+      "../../../core/iwasm/libraries/libc-emcc/libc_emcc_wrapper.c"
+    ],
+    "target": "x86_64-pc-linux-gnu"
+  },
+  "features": {
+    "reference_types": true
+  },
+  "roots": [
+    "wasm_native_init"
+  ],
+  "expected": "linux-optional-libc-emcc-inventory.json"
+}

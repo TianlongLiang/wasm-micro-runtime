@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "linux-optional-wasi-threads",
+  "native": {
+    "database": "../build/optional/wasi-threads/compile_commands.json",
+    "sources": [
+      "../../../core/iwasm/common/wasm_native.c",
+      "../../../core/iwasm/libraries/lib-wasi-threads/lib_wasi_threads_wrapper.c"
+    ],
+    "target": "x86_64-pc-linux-gnu"
+  },
+  "features": {
+    "reference_types": true
+  },
+  "roots": [
+    "wasm_native_init"
+  ],
+  "expected": "linux-optional-wasi-threads-inventory.json"
+}

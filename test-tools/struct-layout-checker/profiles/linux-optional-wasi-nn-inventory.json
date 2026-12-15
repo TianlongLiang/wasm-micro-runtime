@@ -1,0 +1,9 @@
+[
+  "wasi_ephemeral_nn.compute",
+  "wasi_ephemeral_nn.get_output",
+  "wasi_ephemeral_nn.init_execution_context",
+  "wasi_ephemeral_nn.load",
+  "wasi_ephemeral_nn.load_by_name",
+  "wasi_ephemeral_nn.load_by_name_with_config",
+  "wasi_ephemeral_nn.set_input"
+]

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "linux-optional-wasi-nn",
+  "native": {
+    "database": "../build/optional/wasi-nn/compile_commands.json",
+    "sources": [
+      "../../../core/iwasm/common/wasm_native.c",
+      "../../../core/iwasm/libraries/wasi-nn/src/wasi_nn.c"
+    ],
+    "target": "x86_64-pc-linux-gnu"
+  },
+  "features": {"reference_types": true},
+  "roots": ["wasm_native_init"],
+  "expected": "linux-optional-wasi-nn-inventory.json"
+}
