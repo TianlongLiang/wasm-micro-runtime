@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "id": "sample-x86_64",
+  "native": {
+    "target": "x86_64-pc-linux-gnu",
+    "database": "../build/sample/compile_commands.json",
+    "sources": [
+      "../../../samples/wasm-host-struct-consistent/src/main.c",
+      "../../../samples/wasm-host-struct-consistent/src/native_impl.c"
+    ]
+  },
+  "roots": ["main"],
+  "expected": ["env.process_report", "env.configure_device", "env.print_int", "env.process_raw"],
+  "guest": {
+    "target": "wasm32",
+    "database": "../build/sample/guest_commands.json",
+    "sources": ["../../../samples/wasm-host-struct-consistent/wasm-app/main.c"]
+  }
+}

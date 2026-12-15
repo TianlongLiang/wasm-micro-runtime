@@ -378,3 +378,15 @@ set (source_all
 )
 
 set (WAMR_RUNTIME_LIB_SOURCE ${source_all})
+
+# Explicit analysis is run after compilation databases and generated headers exist.
+option (WAMR_CHECK_STRUCT_LAYOUT "Enable the check_wamr_api analysis target" OFF)
+if (WAMR_CHECK_STRUCT_LAYOUT)
+  set (CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  include (${WAMR_ROOT_DIR}/build-scripts/check_struct_layout.cmake)
+  wamr_add_api_check (
+    PROFILE "${WAMR_API_PROFILE}"
+    WASM "${WAMR_API_WASM}"
+    DEPENDS ${WAMR_API_DEPENDS}
+  )
+endif ()

@@ -60,3 +60,17 @@ with `-DWAMR_SAMPLE_SHORT_ENUMS=OFF`, rebuild, and run without
 `--expect-mismatch`. x86-32 still differs in natural alignment without short
 enums. Explicit packing alone cannot guarantee equal scalar widths, pointer
 meaning or byte order.
+
+## Check the API during the build
+
+Follow the [checker setup](../../test-tools/struct-layout-checker/README.md)
+and run these commands in `test-tools/struct-layout-checker`.
+
+```sh
+python3 tests/fixtures/prepare_sample.py
+python3 main.py check --profile profiles/sample.json --wasm build/sample/main.wasm
+```
+
+The checker fixture starts with matching flags. Repeat preparation with
+`--short-enums` to see the field-level diagnostics. This fixture has its
+own build directory, independent of the scripts above.
