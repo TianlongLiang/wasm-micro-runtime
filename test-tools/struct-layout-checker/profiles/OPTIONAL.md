@@ -1,7 +1,6 @@
 # Optional Linux configurations
 
-These profiles check native registrations and wrapper prototypes in separate
-builds. Guest and memory compatibility remain unverified.
+These profiles check native registrations and wrapper prototypes in separate builds. Guest and memory compatibility remain unverified.
 
 | Profile | Feature | Expected rows |
 | --- | --- | --- |
@@ -17,12 +16,6 @@ python3 tests/fixtures/optional_profiles.py --all
 python3 main.py lint --profile profiles/linux-optional-libc-emcc.json
 ```
 
-The script configures one feature per build and writes
-`build/optional/PROFILE/report.json`. Inspect `inventory_agrees`,
-`wrapper_status` and `findings`. Only `--refresh-inventory` rewrites the
-expected inventories. Review those diffs before accepting them.
+The script configures one feature per build and writes `build/optional/PROFILE/report.json`. Inspect `inventory_agrees`, `wrapper_status` and `findings`. Only `--refresh-inventory` rewrites the expected inventories. Review those diffs before accepting them.
 
-For WASI-NN, point `ONNXRUNTIME_ROOT` at a Linux x86-64 SDK containing
-`include/onnxruntime_c_api.h` and `lib/libonnxruntime.so`. CI uses version
-1.22.0. A missing SDK yields `DEPENDENCY_UNAVAILABLE` and zero coverage.
-Other inference backends and lib-rats require separate configurations.
+For WASI-NN, point `ONNXRUNTIME_ROOT` at a Linux x86-64 SDK containing `include/onnxruntime_c_api.h` and `lib/libonnxruntime.so`. CI uses version 1.22.0. A missing SDK yields `DEPENDENCY_UNAVAILABLE` and zero coverage. Other inference backends and lib-rats require separate configurations.
