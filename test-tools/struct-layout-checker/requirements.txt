@@ -1,0 +1,2 @@
+# Only the tests need an external Python package.
+pytest
