@@ -1,0 +1,115 @@
+"""Bind static NativeSymbol registrations to their C definitions."""
+from collections import defaultdict
+from pathlib import Path
+
+from .paths import ROOT
+from .report import finding
+
+
+def _registrations(units):
+    for unit in units:
+        source = Path(unit["source"])
+        for call in unit["registration_calls"]:
+            # These functions forward the registrations at their call sites.
+            if source == ROOT / "core/iwasm/common/wasm_runtime_common.c" and call["caller"] in (
+                    "wasm_runtime_register_natives", "wasm_runtime_register_natives_raw",
+                    "wasm_runtime_full_init_internal"):
+                continue
+            if call["function"] == "wasm_runtime_full_init" and call["count"] == 0:
+                continue
+            # The Linux runner can load additional, separately built plugins.
+            if (source == ROOT / "product-mini/platforms/linux/main.c"
+                    and call["caller"] == "load_native_lib"
+                    and not call["table"] and not call["getter"]):
+                continue
+            yield unit, call
+
+
+def _features(units, findings):
+    features = {}
+    for macro, name in (("REF_TYPES", "reference_types"), ("GC", "gc"),
+                        ("STRINGREF", "stringref"), ("MEMORY64", "memory64")):
+        values = {v for u in units for k, v in u["feature_macros"].items()
+                  if k in ("WASM_ENABLE_" + macro, "WAMR_BUILD_" + macro)}
+        if len(values) > 1 or not values <= {0, 1}:
+            findings.append(finding("unverified", "FEATURE_CONFIG",
+                                    f"unresolved or conflicting native settings for {macro}"))
+        features[name] = values == {1}
+    return features
+
+
+def _index(units, collection, key):
+    """Keep file-local symbols separate from external definitions."""
+    index = defaultdict(list)
+    for unit in units:
+        for item in unit[collection]:
+            if item.get("defined", True):
+                scope = unit["source"] if item.get("internal") else None
+                index[scope, item[key]].append((unit, item))
+    return index
+
+
+def _lookup(index, unit, name):
+    matches = index.get((unit["source"], name)) or index.get((None, name), [])
+    return matches[0] if len(matches) == 1 else (None, None)
+
+
+def providers(units):
+    rows, findings, owners = [], [], {}
+    features = _features(units, findings)
+    tables = _index(units, "tables", "name")
+    getters = _index(units, "getters", "function")
+    functions = _index(units, "functions", "name")
+    modified = {name for u in units for name in u["dynamic_tables"]}
+    for order, (unit, call) in enumerate(_registrations(units)):
+        def incomplete(code, message):
+            findings.append(finding("unverified", code, message, location=call["location"]))
+
+        if call["unresolved"] or (call["conditional"] and not call["count_guard"]):
+            incomplete("PROVIDER_DYNAMIC", "cannot determine registration at compile time")
+            continue
+        source, name, module, count = unit, call["table"], call["module"], call["count"]
+        if call["getter"]:
+            source, getter = _lookup(getters, unit, call["getter"])
+            if not getter or getter["unresolved"]:
+                incomplete("GETTER_UNRESOLVED", f"cannot resolve getter {call['getter']}")
+                continue
+            name = getter["table"]
+            module = module or getter["module"]
+            if count is None:
+                count = getter["count"]
+        source, table = _lookup(tables, source, name)
+        if not table or not module or count is None or not 0 <= count <= len(table["rows"]):
+            incomplete("PROVIDER_UNRESOLVED", f"cannot determine module, table or count for {name}")
+            continue
+        if table.get("dynamic") or (not table["internal"] and name in modified):
+            incomplete("TABLE_DYNAMIC", f"table {name} is modified at runtime")
+            continue
+        active = table["rows"][:count]
+        if len({r["name"] for r in active}) != count:
+            incomplete("DUPLICATE_PROVIDER", f"duplicate symbol in {name}")
+            continue
+        for symbol in active:
+            field = symbol["name"]
+            if not field:
+                incomplete("PROVIDER_ROW", f"unknown name in {name}")
+                continue
+            # Source order only determines precedence within one caller.
+            caller = unit["source"], call["caller"]
+            for lookup in (field, "_" + field):
+                if owners.setdefault((module, lookup), caller) != caller:
+                    incomplete("PROVIDER_ORDER", f"ambiguous order for {module}.{lookup}")
+                    break
+            owner, fn = _lookup(functions, source, symbol["function"])
+            rows.append(dict(symbol, module=module, field=field, table=name, order=order,
+                             mode=call["mode"], features=features, function=fn,
+                             unit=owner, target=source["target"]))
+    return rows, findings
+
+
+def resolve(imp, rows):
+    """WAMR tries the exact name then one underscore alias in each table, newest first."""
+    field = imp["field"]
+    matches = (r for r in rows if r["module"] == imp["module"]
+               and (field == r["field"] or field == "_" + r["field"]))
+    return max(matches, key=lambda r: (r["order"], field == r["field"]), default=None)

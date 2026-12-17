@@ -96,6 +96,7 @@ jobs:
         product-mini/platforms/linux/**
         samples/**
         !samples/workload/**
+        test-tools/struct-layout-checker/**
         tests/wamr-test-suites/**
         tests/unit/**
         tests/regression/**
@@ -479,6 +480,63 @@ jobs:
       # ref from the github context instead (empty on push/dispatch).
       ref: ${{ (github.event_name == 'pull_request_review' || github.event_name == 'pull_request') && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
 
+  check_wamr_api:
+    name: Wasm imports and native C layouts
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.PR_REF }}
+      - uses: ./.github/actions/install-wasi-sdk-wabt
+        with:
+          os: ubuntu-24.04
+          wasi_sdk_version: "29"
+      - name: Install Clang, LLVM and multilib
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-18 libclang-18-dev libclang-cpp18-dev llvm-18-dev g++-multilib python3-pytest
+      - name: Check native C registrations and linked imports
+        working-directory: test-tools/struct-layout-checker
+        run: |
+          cmake -S extractor -B build/extractor -DWAMR_LLVM_ROOT=/usr/lib/llvm-18
+          cmake --build build/extractor --parallel 2
+          export PATH="/usr/lib/llvm-18/bin:/opt/wabt/bin:/opt/wasi-sdk/bin:$PATH"
+          /usr/bin/python3 -m pytest -q tests
+      - name: Verify the matching sample through CMake
+        working-directory: samples/wasm-host-struct-consistent
+        run: |
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          python3 prepare_sample.py
+          cmake --build cmake_build/checker --target check_wamr_api
+
+  build_sample_struct_layout:
+    name: samples · wasm-host-struct-consistent
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.PR_REF }}
+
+      - name: install-wasi-sdk-wabt
+        uses: ./.github/actions/install-wasi-sdk-wabt
+        with:
+          os: ubuntu-22.04
+
+      - name: Exercise the layout mismatch on both x86 targets
+        working-directory: samples/wasm-host-struct-consistent
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y g++-multilib
+          for target in X86_64 X86_32; do
+            ./build.sh --target "$target"
+            ./run.sh --expect-mismatch
+          done
+
   # TODO: name this `spec · <running_mode> · <suite>` once the matrix carries
   # short labels for the test options. See section 3.5.
   test:
@@ -655,6 +713,8 @@ jobs:
         build_regression_tests,
         build_samples_wasm_c_api,
         build_samples_others,
+        check_wamr_api,
+        build_sample_struct_layout,
         test,
       ]
     runs-on: ubuntu-22.04

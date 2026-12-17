@@ -1,0 +1,213 @@
+"""Calling convention checks, including the actual WAMR signature checker."""
+import pathlib
+import shutil
+import subprocess
+
+import pytest
+
+from utils.paths import ROOT
+from utils.signatures import check_wrapper, decode
+
+
+def integer(size=4):
+    return {"kind": "int", "size": size, "spelling": "int"}
+
+
+def pointer(spelling="void *", pointee=None):
+    return {"kind": "pointer", "size": 8, "spelling": spelling,
+            "pointee": pointee or {"kind": "void", "size": 0}}
+
+
+def registration(signature="(i)i", params=None, result=None, mode="normal"):
+    return {"module": "env", "field": "foo", "signature": signature,
+            "mode": mode, "function": {"params": params if params is not None else
+            [pointer("wasm_exec_env_t"), integer()],
+            "result": result or integer(), "variadic": False, "defined": True}}
+
+
+def codes(rows):
+    return {x["code"] for x in rows}
+
+
+def test_decode_entire_signature_and_pointer_length():
+    shape = decode("(iI*~$fF)i")
+    assert shape["params"] == ["i32", "i64", "i32", "i32", "i32", "f32", "f64"]
+    assert shape["results"] == ["i32"]
+    assert shape["codes"] == ["i", "I", "*", "~", "$", "f", "F"]
+
+
+@pytest.mark.parametrize("sig", ["x", "(i", "(i))", "(~)i", "(i~)i", "(*)*", "()ii", "()v", "(i)itail"])
+def test_malformed_signatures(sig):
+    with pytest.raises(ValueError):
+        decode(sig)
+
+
+def test_missing_signatures_are_distinct():
+    assert decode(None)["state"] == "null"
+    assert decode("")["state"] == "empty"
+    assert decode("()")["state"] == "present"
+
+
+@pytest.mark.parametrize("typ", ["v128", "funcref", "unsupported"])
+def test_unsupported_import_is_incomplete(typ):
+    issues = check_wrapper(registration(), {"params": [typ], "results": ["i32"]})
+    assert any(f["status"] == "unverified" for f in issues)
+
+
+def test_wrapper_checks_environment_width_result_and_guest_independently():
+    assert not check_wrapper(registration())
+    assert "WRAPPER_ENV" in codes(check_wrapper(registration(params=[integer(), integer()])))
+    assert "WRAPPER_TYPE" in codes(check_wrapper(registration(params=[pointer("wasm_exec_env_t"), integer(8)])))
+    assert "WRAPPER_TYPE" in codes(check_wrapper(registration(result=integer(8))))
+    imp = {"params": ["i64"], "results": ["i32"]}
+    findings = check_wrapper(registration(), imp)
+    assert codes(findings) == {"IMPORT_TYPE"}
+    assert findings[0]["path"] == "param[0]"
+
+
+def test_missing_signature_compares_directly_and_never_converts_pointers():
+    imp = {"params": ["i32"], "results": ["i32"]}
+    assert not check_wrapper(registration(None), imp)
+    ptr_reg = registration(None, [pointer("wasm_exec_env_t"), pointer()])
+    assert any(x["status"] == "unverified" for x in check_wrapper(ptr_reg, imp))
+
+
+def test_raw_arguments_remain_unverified():
+    reg = registration("(iiiiiiii)i", [pointer("wasm_exec_env_t"), pointer("uint64_t *", integer(8))], {"kind": "void"}, "raw")
+    rows = check_wrapper(reg, {"params": ["i32"] * 8, "results": ["i32"]})
+    assert codes(rows) == {"RAW_ARGUMENTS"}
+    assert rows[0]["status"] == "unverified"
+
+
+@pytest.mark.parametrize("target,size,status", [
+    ("x86_64-pc-linux-gnu", 1, None),
+    ("x86_64-pc-linux-gnu", 4, "mismatch"),
+    ("arm-unknown-linux-gnueabi", 1, "unverified"),
+])
+def test_narrow_integer_target_rule(target, size, status):
+    reg = registration(params=[pointer("wasm_exec_env_t"), integer(1)])
+    reg["target"] = target
+    issues = check_wrapper(reg, {"params": ["i32"], "results": ["i32"],
+                                 "guest": {"params": [integer(size)]}})
+    assert [f["status"] for f in issues] == ([status] if status else [])
+
+
+def test_unknown_signature_is_not_a_null_signature():
+    reg = registration(None)
+    reg["signature_state"] = "unresolved"
+    assert "SIGNATURE_UNRESOLVED" in codes(check_wrapper(reg, {"params": ["i32"], "results": ["i32"]}))
+
+
+def test_string_annotation_requires_a_character_pointer():
+    reg = registration("($)i", [pointer("wasm_exec_env_t"), pointer("int *", integer())])
+    assert "WRAPPER_TYPE" in codes(check_wrapper(reg))
+
+
+def test_environment_pointer_alias_uses_canonical_identity():
+    env = pointer("my_env_alias")
+    env["canonical"] = "struct WASMExecEnv *"
+    assert not check_wrapper(registration(params=[env, integer()]))
+    env["canonical"] = "struct WASMExecEnvLookalike *"
+    assert "WRAPPER_ENV" in codes(check_wrapper(registration(params=[env, integer()])))
+
+
+def test_multivalue_and_unknown_reference_are_unverified():
+    rows = check_wrapper(registration(), {"params": ["i32"], "results": ["i32", "i32"]})
+    assert any(x["status"] == "unverified" for x in rows)
+
+
+def test_external_declaration_without_definition_remains_unverified():
+    reg = registration()
+    reg["function"]["defined"] = False
+    assert "WRAPPER_DEFINITION" in codes(check_wrapper(reg, {"params": ["i32"], "results": ["i32"]}))
+
+
+def test_extracted_reference_type_feature_controls_signature():
+    reg = registration("(r)r", [pointer("wasm_exec_env_t"), integer(8)], integer(8))
+    reg["features"] = {"reference_types": False}
+    assert "SIGNATURE" in codes(check_wrapper(reg))
+    reg["features"]["reference_types"] = True
+    assert not check_wrapper(reg)
+
+
+def test_nonstandard_calling_convention_stays_unverified():
+    reg = registration()
+    reg["function"]["calling_convention"] = "unsupported"
+    assert "WRAPPER_ABI" in codes(check_wrapper(reg))
+
+
+def test_gc_build_still_checks_numeric_signatures():
+    assert decode("(i)i", {"reference_types": True, "gc": True})["params"] == ["i32"]
+    with pytest.raises(ValueError, match="GC reference"):
+        decode("(r)r", {"reference_types": True, "gc": True})
+
+
+def test_missing_environment_with_reference_return_does_not_crash():
+    reg = registration("()r", [], integer(8))
+    reg["features"] = {"reference_types": True}
+    assert "WRAPPER_ENV" in codes(check_wrapper(reg))
+
+
+def test_bad_signature_retains_missing_definition_evidence():
+    reg = registration("bad")
+    reg["function"]["defined"] = False
+    issues = check_wrapper(reg)
+    assert codes(issues) == {"SIGNATURE", "WRAPPER_DEFINITION"}
+
+
+def test_linux_x86_64_narrow_slots_with_runtime_trampoline(tmp_path):
+    """Exercise signed, unsigned and boolean arguments in registers and on the stack."""
+    source = pathlib.Path(__file__).parent / "fixtures/trampoline.c"
+    asm = ROOT / "core/iwasm/common/arch/invokeNative_em64.s"
+    subprocess.run(["clang", "-O2", source, "-x", "assembler-with-cpp", asm,
+                    "-o", tmp_path / "trampoline"], check=True)
+    subprocess.run([tmp_path / "trampoline"], check=True)
+
+
+@pytest.fixture(scope="module")
+def wamr_checker(tmp_path_factory):
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.fail("native C compiler required for WAMR resolver cross-check")
+    source = (ROOT / "core/iwasm/common/wasm_native.c").read_text()
+    functions = source[source.index("static bool\ncompare_type_with_signature"):source.index("static bool\nregister_natives")]
+    harness = (pathlib.Path(__file__).parent / "fixtures/resolver_harness.c").read_text()
+    folder = tmp_path_factory.mktemp("wamr_resolver")
+    path = folder / "checker.c"
+    path.write_text(harness.replace("/* WAMR_RESOLVER_SOURCE */", functions))
+    binaries = {}
+    for enabled in (0, 1):
+        exe = folder / f"checker-{enabled}"
+        subprocess.run([cc, f"-DWASM_ENABLE_REF_TYPES={enabled}", path, "-o", exe], check=True)
+        binaries[enabled] = exe
+    return binaries
+
+
+@pytest.mark.parametrize("sig,params,result", [
+    ("(iI*~)i", "iIii", "i"), ("(ii*~)i", "iIii", "i"),
+    ("(iI*~)i", "iIii", "I"), ("(*)i", "i", "i"),
+    ("($)", "i", ""), ("(~)i", "i", "i"), ("(i~)", "ii", ""),
+    ("()", "", ""), ("()ii", "", "i"), ("()*", "", "i"),
+    ("(fF)F", "fF", "F"), ("(i)", "i", "i"),
+    ("", "iI", "I"), ("<NULL>", "iI", "I"),
+])
+def test_signature_matches_actual_wamr_checker(wamr_checker, sig, params, result):
+    rc = subprocess.run([wamr_checker[0], sig, params, result]).returncode
+    assert rc in (0, 1)
+    mapping = {"i": "i32", "I": "i64", "f": "f32", "F": "f64"}
+    try:
+        shape = decode(None if sig == "<NULL>" else sig)
+        tool_accepts = shape["state"] != "present" or (
+            shape["params"] == [mapping[c] for c in params]
+            and shape["results"] == [mapping[c] for c in result])
+    except ValueError:
+        tool_accepts = False
+    assert tool_accepts == (rc == 0)
+
+
+def test_reference_feature_matches_runtime(wamr_checker):
+    assert subprocess.run([wamr_checker[0], "(r)r", "r", "r"]).returncode == 1
+    with pytest.raises(ValueError):
+        decode("(r)r", {"reference_types": False})
+    assert subprocess.run([wamr_checker[1], "(r)r", "r", "r"]).returncode == 0
+    assert decode("(r)r", {"reference_types": True})["results"] == ["externref"]

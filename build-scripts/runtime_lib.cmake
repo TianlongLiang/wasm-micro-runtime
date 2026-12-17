@@ -378,3 +378,22 @@ set (source_all
 )
 
 set (WAMR_RUNTIME_LIB_SOURCE ${source_all})
+
+# Explicit analysis is run after compilation databases and generated headers exist.
+option (WAMR_CHECK_STRUCT_LAYOUT "Enable the check_wamr_api analysis target" OFF)
+if (WAMR_CHECK_STRUCT_LAYOUT)
+  set (CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  find_package (Python3 REQUIRED COMPONENTS Interpreter)
+  set (wamr_check_args lint)
+  if (WAMR_API_WASM)
+    set (wamr_check_args check --wasm "${WAMR_API_WASM}")
+    if (WAMR_API_GUEST_DB)
+      list (APPEND wamr_check_args --guest-db "${WAMR_API_GUEST_DB}")
+    endif ()
+  endif ()
+  add_custom_target (check_wamr_api
+    COMMAND "${Python3_EXECUTABLE}" "${WAMR_ROOT_DIR}/test-tools/struct-layout-checker/main.py"
+            ${wamr_check_args} --native-db "${CMAKE_BINARY_DIR}"
+    DEPENDS ${WAMR_API_DEPENDS} ${WAMR_API_WASM}
+    VERBATIM)
+endif ()

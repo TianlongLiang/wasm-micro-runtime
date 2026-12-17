@@ -20,6 +20,14 @@ validates that memory range before entry. The sample additionally limits each
 copy to the supplied length and zero-fills the rest of the native record.
 Pointer conversion preserves bytes and does not rearrange fields.
 
+## Directory layout
+
+Use [build.sh](build.sh) and [run.sh](run.sh) for the runtime example, or
+[prepare_sample.py](prepare_sample.py) for the build-time checker.
+[src/](src/) contains the native host and its registration table.
+Both workflows use the [same guest build](wasm-app/build.sh) and compile
+the record definitions in [shared/](shared/).
+
 ## Run the example
 
 Install CMake 3.14+, a native C compiler and wasi-sdk at `/opt/wasi-sdk` or set
@@ -60,3 +68,29 @@ with `-DWAMR_SAMPLE_SHORT_ENUMS=OFF`, rebuild, and run without
 `--expect-mismatch`. x86-32 still differs in natural alignment without short
 enums. Explicit packing alone cannot guarantee equal scalar widths, pointer
 meaning or byte order.
+
+## Check the API during the build
+
+Follow the [checker setup](../../test-tools/struct-layout-checker/README.md#build-the-checker)
+and put host Clang on `PATH`. Use wasi-sdk 29 at `/opt/wasi-sdk`, set
+`WASI_SDK_PATH` or pass `--wasi-sdk PATH`. Run from the sample directory.
+
+```sh
+python3 prepare_sample.py
+cmake --build cmake_build/checker --target check_wamr_api
+```
+
+The [build helper](utils/build.py) writes the host and guest compilation
+databases and `main.wasm` to `cmake_build/checker/`. The default build
+verifies three imports and two records on x86-64.
+
+To see the effect of a one-byte native enum, run the checker directly.
+
+```sh
+python3 prepare_sample.py --short-enums
+python3 ../../test-tools/struct-layout-checker/main.py check \
+  --native-db cmake_build/checker --wasm cmake_build/checker/main.wasm
+```
+
+Expect exit code `1` and field differences for `env.configure_device`.
+Run `python3 prepare_sample.py` again to restore the matching build.
