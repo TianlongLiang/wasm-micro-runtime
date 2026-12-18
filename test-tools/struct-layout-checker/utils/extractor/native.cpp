@@ -1,0 +1,1092 @@
+/*
+ * Copyright (C) 2026 Intel Corporation. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#include "facts.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Attr.h"
+#include "clang/AST/ParentMapContext.h"
+#include "clang/Frontend/CompilerInstance.h"
+#include "clang/Frontend/FrontendAction.h"
+#include "clang/Lex/Preprocessor.h"
+#include "clang/Tooling/Tooling.h"
+#include "clang/Basic/TargetInfo.h"
+#include "llvm/Support/raw_ostream.h"
+using namespace clang;
+namespace wamr {
+const Expr *
+strip(const Expr *e)
+{
+    while (e) {
+        if (auto *x = dyn_cast<CastExpr>(e))
+            e = x->getSubExpr();
+        else if (auto *x = dyn_cast<ParenExpr>(e))
+            e = x->getSubExpr();
+        else if (auto *x = dyn_cast<ConstantExpr>(e))
+            e = x->getSubExpr();
+        else
+            break;
+    }
+    return e;
+}
+const ValueDecl *
+reference(const Expr *e)
+{
+    e = strip(e);
+    if (auto *u = dyn_cast_or_null<UnaryOperator>(e))
+        return reference(u->getSubExpr());
+    if (auto *d = dyn_cast_or_null<DeclRefExpr>(e))
+        return d->getDecl();
+    return nullptr;
+}
+// Follow constant string aliases without confusing an empty string with NULL.
+static const StringLiteral *
+stringLiteral(const Expr *e, unsigned depth = 0)
+{
+    if (depth > 20)
+        return nullptr;
+    e = strip(e);
+    if (auto *literal = dyn_cast_or_null<StringLiteral>(e))
+        return literal;
+    if (auto *variable = dyn_cast_or_null<VarDecl>(reference(e)))
+        return stringLiteral(variable->getInit(), depth + 1);
+    return nullptr;
+}
+std::string
+stringValue(const Expr *e)
+{
+    auto *literal = stringLiteral(e);
+    return literal ? literal->getString().str() : "";
+}
+llvm::json::Value
+constant(ASTContext &ctx, const Expr *e)
+{
+    Expr::EvalResult result;
+    if (e && e->EvaluateAsInt(result, ctx)
+        && result.Val.getInt().isSignedIntN(64))
+        return result.Val.getInt().getSExtValue();
+    return nullptr;
+}
+static bool
+nativeType(QualType q)
+{
+    auto *r = q->getAs<RecordType>();
+    if (!r || r->getDecl()->getName() != "NativeSymbol")
+        return false;
+    auto *d = r->getDecl()->getDefinition();
+    if (!d)
+        return false;
+    std::vector<std::string> fields;
+    for (auto *f : d->fields())
+        fields.push_back(f->getNameAsString());
+    return fields
+           == std::vector<std::string>{ "symbol", "func_ptr", "signature",
+                                        "attachment" };
+}
+class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
+{
+    ASTContext &ctx;
+    llvm::json::Object &out;
+    std::map<std::string, const FunctionDecl *> funcs;
+    std::map<std::string, std::string> forwarders;
+    std::set<const RecordDecl *> records;
+    std::set<std::string> dynamicTables;
+    std::set<std::string> externalTables;
+    std::set<const ValueDecl *> unstable;
+    llvm::json::Array tables, calls, getters;
+    const FunctionDecl *caller = nullptr;
+    std::map<const ValueDecl *, const Expr *> aliases;
+    std::map<const ValueDecl *, std::string> getterAliases;
+    std::map<const ValueDecl *, std::map<std::string, const Expr *>> initFields;
+    std::string getterTable, getterModule;
+    llvm::json::Value getterCount = nullptr;
+    bool getterDynamic = false;
+    bool getterNeedsLayout = false;
+
+    // A parser using a substitute target cannot establish an arbitrary
+    // constant expression. In an array count the element size cancels.
+    bool portableCount(const Expr *expr, unsigned depth = 0,
+                       bool inEnum = false)
+    {
+        if (!expr || depth > 40)
+            return false;
+        expr = expr->IgnoreParens();
+        if (auto *cast = dyn_cast<CastExpr>(expr))
+            return portableCount(cast->getSubExpr(), depth + 1, inEnum);
+        if (auto *wrapped = dyn_cast<ConstantExpr>(expr))
+            return portableCount(wrapped->getSubExpr(), depth + 1, inEnum);
+        if (isa<IntegerLiteral, CharacterLiteral>(expr))
+            return true;
+        if (auto *ref = dyn_cast<DeclRefExpr>(expr)) {
+            if (auto *enumerator = dyn_cast<EnumConstantDecl>(ref->getDecl())) {
+                // Implicit enumerators depend on the preceding initializer.
+                const Expr *init = nullptr;
+                for (auto *decl : enumerator->getDeclContext()->decls()) {
+                    auto *e = dyn_cast<EnumConstantDecl>(decl);
+                    if (e && e->getInitExpr())
+                        init = e->getInitExpr();
+                    if (e == enumerator)
+                        return !init || portableCount(init, depth + 1, true);
+                }
+            }
+            auto *value = dyn_cast<VarDecl>(ref->getDecl());
+            return value && value->getType().isConstQualified()
+                   && portableCount(value->getInit(), depth + 1, inEnum);
+        }
+        if (auto *unary = dyn_cast<UnaryOperator>(expr))
+            return (unary->getOpcode() == UO_Plus
+                    || unary->getOpcode() == UO_Minus
+                    || unary->getOpcode() == UO_LNot
+                    || unary->getOpcode() == UO_Not)
+                   && portableCount(unary->getSubExpr(), depth + 1, inEnum);
+        auto *binary = dyn_cast<BinaryOperator>(expr);
+        if (!inEnum && binary && binary->getOpcode() == BO_Div) {
+            auto sizeType = [](const Expr *operand) -> QualType {
+                auto *size = dyn_cast<UnaryExprOrTypeTraitExpr>(
+                    operand->IgnoreParenImpCasts());
+                return size && size->getKind() == UETT_SizeOf
+                           ? size->getTypeOfArgument()
+                           : QualType();
+            };
+            auto numerator = sizeType(binary->getLHS());
+            auto denominator = sizeType(binary->getRHS());
+            if (!numerator.isNull() && !denominator.isNull())
+                if (auto *array = ctx.getAsConstantArrayType(numerator))
+                    return ctx.hasSameUnqualifiedType(array->getElementType(),
+                                                      denominator);
+        }
+        if (binary && !binary->isAssignmentOp() && !binary->isCommaOp())
+            return portableCount(binary->getLHS(), depth + 1, inEnum)
+                   && portableCount(binary->getRHS(), depth + 1, inEnum);
+        // ARRAY_SIZE implementations add a zero-valued type check. C type
+        // compatibility does not depend on object layout.
+        if (isa<TypeTraitExpr>(expr))
+            return true;
+        if (auto *size = dyn_cast<UnaryExprOrTypeTraitExpr>(expr)) {
+            if (inEnum || size->getKind() != UETT_SizeOf
+                || !size->isArgumentType())
+                return false;
+            auto loc = size->getArgumentTypeInfo()
+                           ->getTypeLoc()
+                           .getAs<ConstantArrayTypeLoc>();
+            return !loc.isNull()
+                   && loc.getTypePtr()->getElementType()->isCharType()
+                   && portableCount(loc.getSizeExpr(), depth + 1, inEnum);
+        }
+        return false;
+    }
+
+    void observeGetterCount(const Expr *expr)
+    {
+        auto value = constant(ctx, resolve(expr));
+        if (value.getAsInteger()) {
+            getterNeedsLayout |= !portableCount(expr);
+            getterCount = std::move(value);
+        }
+    }
+    // Return whether execution is conditional and whether every guard is
+    // count>0.
+    std::pair<bool, bool> executionGuards(const Stmt *child,
+                                          const Expr *count = nullptr)
+    {
+        bool conditional = false, countOnly = true;
+        for (unsigned depth = 0; depth < 100; ++depth) {
+            auto parents = ctx.getParents(*child);
+            if (parents.empty())
+                break;
+            auto *parent = parents[0].get<Stmt>();
+            if (!parent)
+                break;
+            if (auto *branch = dyn_cast<IfStmt>(parent)) {
+                if (child != branch->getCond()) {
+                    conditional = true;
+                    countOnly &=
+                        child == branch->getThen()
+                        && positiveCountGuard(branch->getCond(), count);
+                }
+            }
+            if (auto *binary = dyn_cast<BinaryOperator>(parent)) {
+                if (binary->isLogicalOp() && child == binary->getRHS()) {
+                    conditional = true;
+                    countOnly &= binary->getOpcode() == BO_LAnd
+                                 && positiveCountGuard(binary->getLHS(), count);
+                }
+            }
+            if (isa<WhileStmt, ForStmt, DoStmt, SwitchStmt,
+                    ConditionalOperator>(parent)) {
+                conditional = true;
+                countOnly = false;
+            }
+            child = parent;
+        }
+        return { conditional, conditional && countOnly };
+    }
+    bool referencesUnstable(const Stmt *stmt, unsigned depth = 0)
+    {
+        if (!stmt || depth > 30)
+            return false;
+        if (auto *d = dyn_cast<DeclRefExpr>(stmt))
+            if (unstable.count(d->getDecl()))
+                return true;
+        for (auto *child : stmt->children())
+            if (referencesUnstable(child, depth + 1))
+                return true;
+        return false;
+    }
+    std::string touchedTable(const Expr *e, unsigned depth = 0)
+    {
+        if (!e || depth > 30)
+            return "";
+        auto name = tableName(e);
+        if (!name.empty())
+            return name;
+        for (auto *child : e->children())
+            if (auto *expr = dyn_cast_or_null<Expr>(child)) {
+                name = touchedTable(expr, depth + 1);
+                if (!name.empty())
+                    return name;
+            }
+        return "";
+    }
+    const Expr *resolve(const Expr *e, unsigned n = 0)
+    {
+        if (n > 20)
+            return e;
+        e = strip(e);
+        auto *v = reference(e);
+        if (v) {
+            if (ctx.getAsArrayType(v->getType()))
+                return e;
+            if (aliases.count(v) && aliases[v] != e)
+                return resolve(aliases[v], n + 1);
+            if (auto *var = dyn_cast<VarDecl>(v))
+                if (var->hasInit() && var->getInit() != e)
+                    return resolve(var->getInit(), n + 1);
+        }
+        return e;
+    }
+    std::string tableName(const Expr *e)
+    {
+        e = resolve(e);
+        auto *v = reference(e);
+        if (!v)
+            return "";
+        QualType q = v->getType();
+        if (auto *a = ctx.getAsArrayType(q))
+            if (nativeType(a->getElementType()))
+                return v->getNameAsString();
+        return "";
+    }
+    std::string getterName(const Expr *e)
+    {
+        if (auto *d = reference(e))
+            if (getterAliases.count(d))
+                return getterAliases[d];
+        e = resolve(e);
+        if (auto *c = dyn_cast_or_null<CallExpr>(e))
+            if (auto *f = c->getDirectCallee())
+                return f->getNameAsString();
+        return "";
+    }
+    bool positiveCountGuard(const Expr *condition, const Expr *count)
+    {
+        auto *b = dyn_cast_or_null<BinaryOperator>(strip(condition));
+        if (!b || (b->getOpcode() != BO_GT && b->getOpcode() != BO_NE))
+            return false;
+        auto zero = constant(ctx, b->getRHS()).getAsInteger();
+        return zero && *zero == 0 && reference(b->getLHS())
+               && reference(b->getLHS()) == reference(count);
+    }
+    // Expand only a full walk over an immutable table, with one getter
+    // and registration per index. Arbitrary control flow stays dynamic.
+    bool emitModuleLoop(const CallExpr *call, const std::string &function,
+                        const Expr *module, const Expr *table,
+                        const Expr *count, const std::string &mode)
+    {
+        auto direct = [](const Expr *expression) -> const ValueDecl * {
+            // A cast can truncate the loop index or provider count.
+            auto *ref =
+                expression
+                    ? dyn_cast<DeclRefExpr>(expression->IgnoreParenImpCasts())
+                    : nullptr;
+            return ref ? ref->getDecl() : nullptr;
+        };
+        const Stmt *child = call;
+        const ForStmt *loop = nullptr;
+        for (unsigned depth = 0; depth < 20; ++depth) {
+            auto parents = ctx.getParents(*child);
+            if (parents.empty() || !parents[0].get<Stmt>())
+                return false;
+            child = parents[0].get<Stmt>();
+            if ((loop = dyn_cast<ForStmt>(child)))
+                break;
+        }
+        if (!loop)
+            return false;
+        auto *body = dyn_cast<CompoundStmt>(loop->getBody());
+        auto *init = dyn_cast_or_null<DeclStmt>(loop->getInit());
+        auto *condition =
+            dyn_cast_or_null<BinaryOperator>(strip(loop->getCond()));
+        auto *increment =
+            dyn_cast_or_null<UnaryOperator>(strip(loop->getInc()));
+        if (!body || !init || !init->isSingleDecl() || !condition
+            || condition->getOpcode() != BO_LT || !increment
+            || !increment->isIncrementOp())
+            return false;
+        auto *index = dyn_cast<VarDecl>(init->getSingleDecl());
+        if (!index || !index->getType()->isIntegerType()
+            || direct(condition->getLHS()) != index
+            || direct(increment->getSubExpr()) != index)
+            return false;
+        auto zero = constant(ctx, index->getInit()).getAsInteger();
+        auto bound = constant(ctx, condition->getRHS()).getAsInteger();
+        if (!zero || *zero != 0 || !bound || *bound < 1 || *bound > 4096)
+            return false;
+        if (ctx.getIntWidth(index->getType()) < 32
+            || index->getType().isVolatileQualified())
+            return false;
+        auto *nameLocal = dyn_cast_or_null<VarDecl>(direct(module));
+        auto *tableLocal = dyn_cast_or_null<VarDecl>(direct(table));
+        auto *countLocal = dyn_cast_or_null<VarDecl>(direct(count));
+        if (!nameLocal || !tableLocal || !countLocal
+            || !nameLocal->isLocalVarDecl() || !tableLocal->isLocalVarDecl()
+            || !countLocal->isLocalVarDecl() || nameLocal->isStaticLocal()
+            || tableLocal->isStaticLocal() || countLocal->isStaticLocal()
+            || nameLocal->getType().isVolatileQualified()
+            || tableLocal->getType().isVolatileQualified()
+            || countLocal->getType().isVolatileQualified())
+            return false;
+        auto pointerType = tableLocal->getType();
+        if (!pointerType->isPointerType()
+            || !nativeType(pointerType->getPointeeType()))
+            return false;
+        const Expr *nameValue = nullptr, *countValue = nullptr;
+        unsigned nameWrites = 0, countWrites = 0;
+        std::vector<const Stmt *> statements(body->body_begin(),
+                                             body->body_end());
+        if (statements.empty())
+            return false;
+        for (unsigned n = 0; n + 1 < statements.size(); ++n) {
+            auto *stmt = statements[n];
+            if (auto *decl = dyn_cast<DeclStmt>(stmt)) {
+                for (auto *item : decl->decls()) {
+                    auto *variable = dyn_cast<VarDecl>(item);
+                    if (!variable || variable->getType().isVolatileQualified())
+                        return false;
+                    if (variable == nameLocal) {
+                        nameValue = variable->getInit();
+                        ++nameWrites;
+                    }
+                    else if (variable == countLocal) {
+                        countValue = variable->getInit();
+                        countWrites += variable->hasInit();
+                    }
+                    else if (variable != tableLocal || variable->hasInit())
+                        return false;
+                }
+            }
+            else if (auto *assignment = dyn_cast<BinaryOperator>(stmt)) {
+                if (assignment->getOpcode() != BO_Assign)
+                    return false;
+                if (direct(assignment->getLHS()) == nameLocal) {
+                    nameValue = assignment->getRHS();
+                    ++nameWrites;
+                }
+                else if (direct(assignment->getLHS()) == countLocal) {
+                    countValue = assignment->getRHS();
+                    ++countWrites;
+                }
+                else
+                    return false;
+            }
+            else
+                return false;
+        }
+        if (nameWrites != 1 || countWrites != 1 || !nameValue || !countValue)
+            return false;
+        auto positive = [&](const Expr *condition) {
+            auto *ref = direct(condition);
+            if (ref == countLocal)
+                return true;
+            auto *test = dyn_cast_or_null<BinaryOperator>(strip(condition));
+            if (!test
+                || (test->getOpcode() != BO_GT && test->getOpcode() != BO_NE)
+                || direct(test->getLHS()) != countLocal)
+                return false;
+            auto zero = constant(ctx, test->getRHS()).getAsInteger();
+            return zero && *zero == 0;
+        };
+        const Stmt *last = statements.back();
+        auto failureCondition = [&](const Expr *condition) {
+            condition = condition->IgnoreParens();
+            if (auto *both = dyn_cast<BinaryOperator>(condition)) {
+                if (both->getOpcode() != BO_LAnd || !positive(both->getLHS()))
+                    return false;
+                condition = both->getRHS()->IgnoreParens();
+            }
+            auto *negation = dyn_cast<UnaryOperator>(condition);
+            return negation && negation->getOpcode() == UO_LNot
+                   && negation->getSubExpr()->IgnoreParenImpCasts() == call;
+        };
+        if (auto *branch = dyn_cast<IfStmt>(last)) {
+            if (branch->getElse() || !failureCondition(branch->getCond()))
+                return false;
+            const Stmt *failure = branch->getThen();
+            std::vector<const Stmt *> exits;
+            if (auto *block = dyn_cast<CompoundStmt>(failure))
+                exits.assign(block->body_begin(), block->body_end());
+            else
+                exits.push_back(failure);
+            if (exits.empty())
+                return false;
+            // Logging before exit may observe the name. It cannot modify
+            // or expose the provider pointer, count or loop index.
+            for (unsigned n = 0; n + 1 < exits.size(); ++n) {
+                auto *log = dyn_cast<CallExpr>(exits[n]);
+                if (!log || !log->getDirectCallee())
+                    return false;
+                for (auto *arg : log->arguments()) {
+                    if (direct(arg) != nameLocal
+                        && !isa<StringLiteral>(strip(arg)))
+                        return false;
+                }
+            }
+            auto *exit = exits.back();
+            if (auto *ret = dyn_cast<ReturnStmt>(exit)) {
+                auto value = constant(ctx, ret->getRetValue()).getAsInteger();
+                if (!value || *value != 0)
+                    return false;
+            }
+            else if (auto *jump = dyn_cast<GotoStmt>(exit)) {
+                // The failure label must be outside the registration loop.
+                auto *target = jump->getLabel()->getStmt();
+                const Stmt *parent = target;
+                bool inside = false;
+                for (unsigned d = 0; d < 100 && parent; ++d) {
+                    if (parent == loop)
+                        inside = true;
+                    auto ps = ctx.getParents(*parent);
+                    parent = ps.empty() ? nullptr : ps[0].get<Stmt>();
+                }
+                if (inside
+                    || ctx.getSourceManager().isBeforeInTranslationUnit(
+                        target->getBeginLoc(), loop->getEndLoc()))
+                    return false;
+            }
+            else if (!isa<BreakStmt>(exit))
+                return false;
+        }
+        else if (last != call)
+            return false;
+        auto *name =
+            dyn_cast_or_null<MemberExpr>(nameValue->IgnoreParenImpCasts());
+        auto *getter = dyn_cast<CallExpr>(countValue->IgnoreParenImpCasts());
+        auto *member =
+            getter ? dyn_cast_or_null<MemberExpr>(strip(getter->getCallee()))
+                   : nullptr;
+        if (!name || !member || getter->getNumArgs() != 1
+            || !ctx.hasSameUnqualifiedType(countLocal->getType(),
+                                           getter->getType()))
+            return false;
+        auto *address =
+            dyn_cast_or_null<UnaryOperator>(strip(getter->getArg(0)));
+        if (!address || address->getOpcode() != UO_AddrOf
+            || direct(address->getSubExpr()) != tableLocal)
+            return false;
+        auto *names =
+            dyn_cast_or_null<ArraySubscriptExpr>(strip(name->getBase()));
+        auto *getters =
+            dyn_cast_or_null<ArraySubscriptExpr>(strip(member->getBase()));
+        if (!names || !getters || direct(names->getIdx()) != index
+            || direct(getters->getIdx()) != index)
+            return false;
+        auto *array = dyn_cast_or_null<VarDecl>(reference(names->getBase()));
+        if (!array || reference(getters->getBase()) != array
+            || !array->hasGlobalStorage())
+            return false;
+        auto *type = ctx.getAsConstantArrayType(array->getType());
+        auto *record =
+            type ? type->getElementType()->getAs<RecordType>() : nullptr;
+        auto *values = dyn_cast_or_null<InitListExpr>(strip(array->getInit()));
+        if (!type || !record || !type->getElementType().isConstQualified()
+            || type->getSize().getLimitedValue() != (uint64_t)*bound || !values)
+            return false;
+        if (values->isSyntacticForm() && values->getSemanticForm())
+            values = values->getSemanticForm();
+        if (values->getNumInits() != (uint64_t)*bound)
+            return false;
+        int nameIndex = -1, getterIndex = -1, fieldIndex = 0;
+        for (auto *field : record->getDecl()->fields()) {
+            if (field == name->getMemberDecl())
+                nameIndex = fieldIndex;
+            if (field == member->getMemberDecl())
+                getterIndex = fieldIndex;
+            ++fieldIndex;
+        }
+        if (nameIndex < 0 || getterIndex < 0)
+            return false;
+        std::vector<std::pair<std::string, std::string>> entries;
+        for (auto *value : values->inits()) {
+            auto *row = dyn_cast_or_null<InitListExpr>(strip(value));
+            if (!row
+                || row->getNumInits()
+                       <= (unsigned)std::max(nameIndex, getterIndex))
+                return false;
+            auto moduleName = stringValue(row->getInit(nameIndex));
+            auto *fn = dyn_cast_or_null<FunctionDecl>(
+                reference(row->getInit(getterIndex)));
+            if (moduleName.empty() || !fn)
+                return false;
+            entries.emplace_back(moduleName, fn->getNameAsString());
+        }
+        auto guards = executionGuards(loop);
+        bool needsLayout = !portableCount(index->getInit())
+                           || !portableCount(condition->getRHS());
+        for (auto &entry : entries)
+            calls.push_back(llvm::json::Object{
+                { "caller", caller ? caller->getNameAsString() : "" },
+                { "function", function },
+                { "module", entry.first },
+                { "table", nullptr },
+                { "count", nullptr },
+                { "mode", mode },
+                { "getter", entry.second },
+                { "location", location(ctx, call->getExprLoc()) },
+                { "conditional", guards.first },
+                { "count_guard", guards.second },
+                { "count_needs_layout", needsLayout },
+                { "unresolved", false } });
+        return true;
+    }
+    // Require a single unconditional call, with all three original parameters
+    // in their original positions. A matching prototype alone proves nothing.
+    bool forwardsRegistration(const CallExpr *call)
+    {
+        if (!caller || caller->getNumParams() != 3 || call->getNumArgs() != 3)
+            return false;
+        auto *body = dyn_cast_or_null<CompoundStmt>(caller->getBody());
+        if (!body || body->size() != 1)
+            return false;
+        const Stmt *stmt = body->body_front();
+        if (auto *ret = dyn_cast<ReturnStmt>(stmt))
+            stmt = ret->getRetValue();
+        auto *expr = dyn_cast_or_null<Expr>(stmt);
+        if (!expr || expr->IgnoreParenImpCasts() != call)
+            return false;
+        for (unsigned i = 0; i < 3; ++i) {
+            auto *arg = call->getArg(i);
+            auto *ref = dyn_cast<DeclRefExpr>(arg->IgnoreParenImpCasts());
+            if (!ref || ref->getDecl() != caller->getParamDecl(i)
+                || !ctx.hasSameUnqualifiedType(arg->getType(), ref->getType()))
+                return false;
+        }
+        return true;
+    }
+
+    // The public full-init call supplies the initializer. The runner's plugin
+    // loader receives its table at runtime. Recognize the exact member triples
+    // from one object, independent of the checkout directory.
+    bool indirectRegistration(const CallExpr *call)
+    {
+        if (!caller || call->getNumArgs() != 3)
+            return false;
+        auto name = caller->getNameAsString();
+        bool init = name == "wasm_runtime_full_init_internal";
+        if (!init && name != "load_native_lib")
+            return false;
+        const char *fields[] = { init ? "native_module_name" : "module_name",
+                                 "native_symbols", "n_native_symbols" };
+        const ValueDecl *base = nullptr;
+        for (unsigned i = 0; i < 3; ++i) {
+            auto *m =
+                dyn_cast<MemberExpr>(call->getArg(i)->IgnoreParenImpCasts());
+            if (!m || m->getMemberDecl()->getName() != fields[i])
+                return false;
+            auto *ref =
+                dyn_cast<DeclRefExpr>(m->getBase()->IgnoreParenImpCasts());
+            if (!ref || (base && ref->getDecl() != base))
+                return false;
+            base = ref->getDecl();
+        }
+        if (!base || !base->getType()->isPointerType())
+            return false;
+        if (!init)
+            return base->getType()->getPointeeType().getAsString()
+                   == "struct native_lib";
+        return caller->getNumParams() == 1 && caller->getParamDecl(0) == base
+               && !initFields.count(base) && !unstable.count(base);
+    }
+
+    void emitCall(const CallExpr *c, const std::string &function,
+                  const Expr *module, const Expr *table, const Expr *count,
+                  const std::string &mode, bool initUnknown = false)
+    {
+        if (mode != "candidate" && !initUnknown
+            && emitModuleLoop(c, function, module, table, count, mode))
+            return;
+        std::string tn = tableName(table), gn = getterName(table);
+        llvm::json::Object item{
+            { "caller", caller ? caller->getNameAsString() : "" },
+            { "function", function },
+            { "module", nullptr },
+            { "table", nullptr },
+            { "count", constant(ctx, resolve(count)) },
+            { "mode", mode },
+            { "getter", nullptr },
+            { "location", location(ctx, c->getExprLoc()) }
+        };
+        auto [conditional, countGuard] = executionGuards(c, count);
+        item["conditional"] = conditional;
+        item["count_guard"] = countGuard;
+        if (item["count"].getAsInteger() && !portableCount(count))
+            item["count_needs_layout"] = true;
+        item["unresolved"] = initUnknown || referencesUnstable(module)
+                             || referencesUnstable(table)
+                             || referencesUnstable(count);
+        std::string mn = stringValue(resolve(module));
+        if (!mn.empty())
+            item["module"] = mn;
+        if (!tn.empty())
+            item["table"] = tn;
+        if (!gn.empty())
+            item["getter"] = gn;
+        calls.push_back(std::move(item));
+    }
+
+  public:
+    FactsVisitor(ASTContext &ctx, llvm::json::Object &out)
+      : ctx(ctx)
+      , out(out)
+    {
+    }
+    bool TraverseFunctionDecl(FunctionDecl *f)
+    {
+        auto *previous = caller;
+        caller = f;
+        getterDynamic = false;
+        getterNeedsLayout = false;
+        getterTable.clear();
+        getterModule.clear();
+        getterCount = nullptr;
+        bool ok = RecursiveASTVisitor::TraverseFunctionDecl(f);
+        if (!getterTable.empty() && f->hasBody()) {
+            llvm::json::Object g{
+                { "function", f->getNameAsString() },
+                { "table", getterTable },
+                { "count", std::move(getterCount) },
+                { "module", getterModule.empty()
+                                ? llvm::json::Value(nullptr)
+                                : llvm::json::Value(getterModule) },
+                { "internal", f->getFormalLinkage() == Linkage::Internal },
+                { "location", location(ctx, f->getLocation()) }
+            };
+            g["unresolved"] = getterDynamic;
+            if (getterNeedsLayout)
+                g["count_needs_layout"] = true;
+            getters.push_back(std::move(g));
+        }
+        caller = previous;
+        return ok;
+    }
+    bool VisitStmt(Stmt *statement)
+    {
+        getterDynamic |=
+            isa<IfStmt, ForStmt, WhileStmt, DoStmt, SwitchStmt>(statement);
+        return true;
+    }
+    bool VisitFunctionDecl(FunctionDecl *f)
+    {
+        if (f->isImplicit())
+            return true;
+        auto key = f->getNameAsString();
+        if (!funcs.count(key) || f->isThisDeclarationADefinition()
+            || (!f->hasBody()
+                && (f->hasAttr<WebAssemblyImportModuleAttr>()
+                    || f->hasAttr<WebAssemblyImportNameAttr>())))
+            funcs[key] = f;
+        return true;
+    }
+    bool VisitRecordDecl(RecordDecl *r)
+    {
+        if (r->isCompleteDefinition() && !r->isDependentType())
+            records.insert(cast<RecordDecl>(r->getCanonicalDecl()));
+        return true;
+    }
+    bool VisitVarDecl(VarDecl *v)
+    {
+        if (auto *array = ctx.getAsArrayType(v->getType()))
+            if (nativeType(array->getElementType())
+                && v->getFormalLinkage() == Linkage::External)
+                externalTables.insert(v->getNameAsString());
+        if (v->hasInit()) {
+            aliases[v] = v->getInit();
+            if (auto *l = dyn_cast_or_null<InitListExpr>(strip(v->getInit()))) {
+                if (auto *r = v->getType()->getAs<RecordType>()) {
+                    auto *d = r->getDecl()->getDefinition();
+                    if (d) {
+                        unsigned i = 0;
+                        for (auto *f : d->fields()) {
+                            if (i < l->getNumInits())
+                                initFields[v][f->getNameAsString()] =
+                                    l->getInit(i);
+                            ++i;
+                        }
+                    }
+                }
+            }
+        }
+        auto *a = ctx.getAsArrayType(v->getType());
+        if (!a || !nativeType(a->getElementType()) || !v->hasInit())
+            return true;
+        auto *list = dyn_cast_or_null<InitListExpr>(strip(v->getInit()));
+        if (!list)
+            return true;
+        if (list->isSyntacticForm() && list->getSemanticForm())
+            list = list->getSemanticForm();
+        llvm::json::Array rows;
+        unsigned extent = list->getNumInits();
+        if (auto *fixed = ctx.getAsConstantArrayType(v->getType()))
+            extent = fixed->getSize().getLimitedValue();
+        for (unsigned i = 0; i < extent; ++i) {
+            auto *e = i < list->getNumInits() ? list->getInit(i)
+                                              : list->getArrayFiller();
+            auto *row = dyn_cast_or_null<InitListExpr>(strip(e));
+            llvm::json::Object item{ { "index", i },
+                                     { "name", nullptr },
+                                     { "function", nullptr },
+                                     { "signature", nullptr },
+                                     { "signature_state", "unresolved" },
+                                     { "location",
+                                       e ? location(ctx, e->getExprLoc())
+                                         : location(ctx, v->getLocation()) } };
+            if (row && row->getNumInits() >= 3) {
+                auto name = stringValue(row->getInit(0));
+                if (!name.empty())
+                    item["name"] = name;
+                auto *f =
+                    dyn_cast_or_null<FunctionDecl>(reference(row->getInit(1)));
+                if (f)
+                    item["function"] = f->getNameAsString();
+                else
+                    item["reason"] = "function pointer is not a statically "
+                                     "resolved declaration";
+                const Expr *signature = strip(row->getInit(2));
+                if (auto *literal = stringLiteral(signature)) {
+                    auto text = literal->getString().str();
+                    item["signature"] = text;
+                    item["signature_state"] =
+                        text.empty() ? "empty" : "present";
+                }
+                else if (signature->isNullPointerConstant(
+                             ctx, Expr::NPC_ValueDependentIsNotNull)) {
+                    item["signature_state"] = "null";
+                }
+            }
+            else
+                item["reason"] = "nonconstant native symbol row";
+            rows.push_back(std::move(item));
+        }
+        tables.push_back(llvm::json::Object{
+            { "name", v->getNameAsString() },
+            { "internal", v->getFormalLinkage() != Linkage::External },
+            { "rows", std::move(rows) },
+            { "location", location(ctx, v->getLocation()) } });
+        return true;
+    }
+    bool VisitBinaryOperator(BinaryOperator *b)
+    {
+        if (!b->isAssignmentOp())
+            return true;
+        auto *lhs = strip(b->getLHS());
+        auto touched = touchedTable(lhs);
+        if (!touched.empty())
+            dynamicTables.insert(touched);
+        if (auto *d = dyn_cast_or_null<DeclRefExpr>(lhs)) {
+            if (executionGuards(b).first || referencesUnstable(b->getRHS()))
+                unstable.insert(d->getDecl());
+            aliases[d->getDecl()] = b->getRHS();
+        }
+        if (auto *m = dyn_cast_or_null<MemberExpr>(lhs)) {
+            if (auto *base = reference(m->getBase())) {
+                initFields[base][m->getMemberDecl()->getNameAsString()] =
+                    b->getRHS();
+                if (executionGuards(b).first || referencesUnstable(b->getRHS()))
+                    unstable.insert(base);
+            }
+        }
+        if (auto *u = dyn_cast_or_null<UnaryOperator>(lhs))
+            if (u->getOpcode() == UO_Deref && caller) {
+                if (isa_and_nonnull<ParmVarDecl>(reference(u->getSubExpr()))) {
+                    std::string t = tableName(b->getRHS());
+                    if (!t.empty())
+                        getterTable = t;
+                    auto m = stringValue(resolve(b->getRHS()));
+                    if (!m.empty())
+                        getterModule = m;
+                    observeGetterCount(b->getRHS());
+                }
+            }
+        return true;
+    }
+    bool VisitUnaryOperator(UnaryOperator *u)
+    {
+        if (u->isIncrementDecrementOp()) {
+            if (auto *v = reference(u->getSubExpr()))
+                unstable.insert(v);
+            auto table = touchedTable(u->getSubExpr());
+            if (!table.empty())
+                dynamicTables.insert(table);
+        }
+        return true;
+    }
+    bool VisitReturnStmt(ReturnStmt *r)
+    {
+        if (!caller || !r->getRetValue())
+            return true;
+        auto t = tableName(r->getRetValue());
+        if (!t.empty()) {
+            getterTable = t;
+        }
+        observeGetterCount(r->getRetValue());
+        return true;
+    }
+    bool VisitCallExpr(CallExpr *c)
+    {
+        auto *f = c->getDirectCallee();
+        if (!f)
+            return true;
+        std::string name = f->getNameAsString();
+        bool fullInit = name == "wasm_runtime_full_init";
+        bool registration = name == "wasm_runtime_register_natives"
+                            || name == "wasm_native_register_natives"
+                            || name == "wasm_runtime_register_natives_raw"
+                            || name == "wasm_native_register_natives_raw"
+                            || fullInit;
+        if (registration && !fullInit) {
+            if (forwardsRegistration(c)) {
+                forwarders[caller->getNameAsString()] =
+                    name.find("_raw") == std::string::npos ? "normal" : "raw";
+                return true;
+            }
+            if (indirectRegistration(c))
+                return true;
+        }
+        // A definition in another translation unit can establish whether
+        // this is a forwarder. Preserve the call site and its source order.
+        bool candidate =
+            !registration && c->getNumArgs() == 3 && f->getNumParams() == 3
+            && c->getArg(0)->getType()->isPointerType()
+            && c->getArg(1)->getType()->isPointerType()
+            && nativeType(c->getArg(1)->getType()->getPointeeType())
+            && c->getArg(2)->getType()->isIntegerType();
+        bool getter = f->getReturnType()->isPointerType()
+                      && nativeType(f->getReturnType()->getPointeeType());
+        for (auto *p : f->parameters()) {
+            auto q = p->getType();
+            if (q->isPointerType() && q->getPointeeType()->isPointerType()
+                && nativeType(q->getPointeeType()->getPointeeType()))
+                getter = true;
+        }
+        for (unsigned i = 0; i < c->getNumArgs(); i++) {
+            auto *address =
+                dyn_cast_or_null<UnaryOperator>(strip(c->getArg(i)));
+            auto *variable = address && address->getOpcode() == UO_AddrOf
+                                 ? reference(address->getSubExpr())
+                                 : nullptr;
+            if (variable && variable->getType()->isPointerType()
+                && nativeType(variable->getType()->getPointeeType()))
+                getterAliases[variable] = name;
+            if (registration
+                || (candidate && i == 1 && !tableName(c->getArg(i)).empty()))
+                continue;
+            auto table = touchedTable(c->getArg(i));
+            if (!table.empty())
+                dynamicTables.insert(table);
+            if (getter || !variable)
+                continue;
+            bool zeroInit = false;
+            if (name == "memset" && i == 0 && c->getNumArgs() == 3) {
+                auto zero = constant(ctx, c->getArg(1)).getAsInteger();
+                auto extent = constant(ctx, c->getArg(2)).getAsInteger();
+                zeroInit = zero && *zero == 0 && extent
+                           && !variable->getType()->isIncompleteType()
+                           && *extent
+                                  == ctx.getTypeSizeInChars(variable->getType())
+                                         .getQuantity();
+            }
+            if (zeroInit) {
+                initFields.erase(variable);
+                unstable.erase(variable);
+            }
+            else
+                unstable.insert(variable);
+        }
+        if (candidate)
+            emitCall(c, name, c->getArg(0), c->getArg(1), c->getArg(2),
+                     "candidate");
+        if (registration && !fullInit && c->getNumArgs() >= 3)
+            emitCall(c, name, c->getArg(0), c->getArg(1), c->getArg(2),
+                     name.find("_raw") != std::string::npos ? "raw" : "normal");
+        if (fullInit && c->getNumArgs()) {
+            auto *v = reference(c->getArg(0));
+            if (v && initFields.count(v)) {
+                auto &fields = initFields[v];
+                if (fields.count("native_symbols"))
+                    emitCall(c, name, fields["native_module_name"],
+                             fields["native_symbols"],
+                             fields["n_native_symbols"], "normal",
+                             unstable.count(v));
+            }
+        }
+        return true;
+    }
+    void finish()
+    {
+        llvm::json::Array fs, rs;
+        for (auto [name, f] : funcs) {
+            auto fact = functionFact(ctx, f);
+            if (forwarders.count(name))
+                fact["registration_forwarder"] = forwarders[name];
+            fact["memory_evidence"] = memoryFacts(ctx, f);
+            fs.push_back(std::move(fact));
+        }
+        std::vector<const RecordDecl *> sorted(records.begin(), records.end());
+        std::sort(sorted.begin(), sorted.end(), [&](auto *a, auto *b) {
+            return recordId(ctx, a) < recordId(ctx, b);
+        });
+        for (auto *r : sorted)
+            rs.push_back(recordFact(ctx, r));
+        out["target"] = ctx.getTargetInfo().getTriple().str();
+        out["endian"] = ctx.getTargetInfo().isBigEndian() ? "big" : "little";
+        llvm::json::Array dynamic;
+        for (auto &name : dynamicTables)
+            if (externalTables.count(name))
+                dynamic.push_back(name);
+        out["dynamic_tables"] = std::move(dynamic);
+        for (auto &table : tables)
+            if (auto name = table.getAsObject()->getString("name"))
+                if (dynamicTables.count(name->str())) {
+                    (*table.getAsObject())["dynamic"] = true;
+                    (*table.getAsObject())["reason"] =
+                        "table storage is modified or passed to an unanalyzed "
+                        "function";
+                }
+        out["functions"] = std::move(fs);
+        out["records"] = std::move(rs);
+        out["tables"] = std::move(tables);
+        out["registration_calls"] = std::move(calls);
+        out["getters"] = std::move(getters);
+    }
+};
+class Consumer : public ASTConsumer
+{
+    llvm::json::Object &out;
+    Preprocessor &preprocessor;
+
+    std::optional<bool> macroBoolean(IdentifierInfo *identifier,
+                                     unsigned depth = 0)
+    {
+        if (depth > 20)
+            return std::nullopt;
+        auto *macro =
+            preprocessor.getMacroDefinition(identifier).getMacroInfo();
+        if (!macro || macro->isFunctionLike())
+            return std::nullopt;
+        const Token *value = nullptr;
+        for (const auto &token : macro->tokens()) {
+            if (token.is(tok::l_paren) || token.is(tok::r_paren))
+                continue;
+            if (value)
+                return std::nullopt;
+            value = &token;
+        }
+        if (!value)
+            return std::nullopt;
+        if (value->is(tok::identifier))
+            return macroBoolean(value->getIdentifierInfo(), depth + 1);
+        if (!value->is(tok::numeric_constant))
+            return std::nullopt;
+        std::string spelling = preprocessor.getSpelling(*value);
+        while (!spelling.empty()
+               && (spelling.back() == 'u' || spelling.back() == 'U'
+                   || spelling.back() == 'l' || spelling.back() == 'L'))
+            spelling.pop_back();
+        uint64_t integer;
+        if (llvm::StringRef(spelling).getAsInteger(0, integer))
+            return std::nullopt;
+        return integer != 0;
+    }
+
+  public:
+    explicit Consumer(llvm::json::Object &o, Preprocessor &pp)
+      : out(o)
+      , preprocessor(pp)
+    {
+    }
+    void HandleTranslationUnit(ASTContext &ctx) override
+    {
+        if (ctx.getLangOpts().CPlusPlus) {
+            auto id = ctx.getDiagnostics().getCustomDiagID(
+                DiagnosticsEngine::Error,
+                "the API checker accepts C sources only");
+            ctx.getDiagnostics().Report(id);
+            return;
+        }
+        FactsVisitor visitor(ctx, out);
+        visitor.TraverseDecl(ctx.getTranslationUnitDecl());
+        if (!ctx.getDiagnostics().hasErrorOccurred()) {
+            visitor.finish();
+            llvm::json::Object features;
+            for (auto name :
+                 { "WASM_ENABLE_REF_TYPES", "WASM_ENABLE_GC",
+                   "WASM_ENABLE_STRINGREF", "WASM_ENABLE_MEMORY64",
+                   "WAMR_BUILD_REF_TYPES", "WAMR_BUILD_GC",
+                   "WAMR_BUILD_STRINGREF", "WAMR_BUILD_MEMORY64" }) {
+                auto *identifier = preprocessor.getIdentifierInfo(name);
+                if (preprocessor.getMacroDefinition(identifier)
+                        .getMacroInfo()) {
+                    auto value = macroBoolean(identifier);
+                    features[name] = value ? llvm::json::Value((int)*value)
+                                           : llvm::json::Value(nullptr);
+                }
+            }
+            out["feature_macros"] = std::move(features);
+        }
+    }
+};
+class Action : public ASTFrontendAction
+{
+    llvm::json::Object &out;
+
+  public:
+    explicit Action(llvm::json::Object &o)
+      : out(o)
+    {
+    }
+    std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &compiler,
+                                                   llvm::StringRef) override
+    {
+        return std::make_unique<Consumer>(out, compiler.getPreprocessor());
+    }
+};
+class Factory : public tooling::FrontendActionFactory
+{
+    llvm::json::Object &out;
+
+  public:
+    explicit Factory(llvm::json::Object &o)
+      : out(o)
+    {
+    }
+    std::unique_ptr<FrontendAction> create() override
+    {
+        return std::make_unique<Action>(out);
+    }
+};
+}
+std::unique_ptr<clang::tooling::FrontendActionFactory>
+makeFactAction(llvm::json::Object &out)
+{
+    return std::make_unique<wamr::Factory>(out);
+}

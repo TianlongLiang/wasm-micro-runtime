@@ -1,0 +1,117 @@
+"""Read trusted C build commands for discovery and compile-only measurements."""
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import shlex
+
+from .path_mapping import map_paths, parse_mappings
+
+
+@dataclass
+class Command:
+    compiler: str
+    source: Path
+    flags: list
+    cwd: Path
+
+
+def _flags(args, source, cwd, output=None):
+    """Preserve build semantics without overwriting the build's outputs."""
+    flags = []
+    explicit_output = any(a in ("-o", "--output") or a.startswith("--output=") for a in args)
+    args = iter(args)
+    seen = False
+    for arg in args:
+        if arg in ("-o", "-MT", "-MF", "-MQ", "-MJ", "--output", "-serialize-diagnostics"):
+            if next(args, None) is None:
+                raise ValueError(f"missing argument to {arg}")
+        elif arg in ("-MD", "-MMD", "-MP", "-c", "-S", "-fsyntax-only",
+                     "-fstack-usage", "-fcallgraph-info", "-gsplit-dwarf", "-save-stats",
+                     "--coverage", "-fprofile-arcs", "-ftest-coverage"):
+            continue
+        elif arg.startswith(("-MT", "-MF", "-MQ", "-MJ", "--output=",
+                             "-fcallgraph-info=", "-gsplit-dwarf=", "-save-stats=")):
+            continue
+        elif arg.startswith("-o") and not explicit_output:
+            # Avoid silently discarding vendor options that begin with -o.
+            if arg[2:] != output and not arg.endswith((".o", ".obj")):
+                raise ValueError(f"ambiguous output option {arg}, use -o FILE")
+        elif (arg.startswith(("@", "-Wp,", "-fplugin", "-fpass-plugin", "-save-temps",
+                              "-fdump-", "-ftime-trace", "-foptimization-record-file",
+                              "-fdiagnostics-file", "-fprofile-note", "-Xclang", "-Wa,",
+                              "-aux-info", "-dumpdir", "-dumpbase", "-fopt-info", "-fsave-optimization-record",
+                              "--serialize-diagnostics", "-dependency-file", "-fmodules-cache-path",
+                              "-fdiagnostics-format=", "-fprofile-generate", "-fdiagnostics-add-output"))
+              or arg in ("-M", "-MM", "-E", "--", "-Xpreprocessor", "-Xassembler")):
+            raise ValueError(f"cannot replay compiler option {arg}")
+        elif not arg.startswith("-") and (cwd / arg).resolve() == source:
+            seen = True
+        else:
+            flags.append(arg)
+    if not seen:
+        raise ValueError(f"{source} missing from its compile command")
+    return flags
+
+
+def language(source, args):
+    """Recognize C and already preprocessed C, respecting explicit -x."""
+    explicit = None
+    options = iter(args)
+    for arg in options:
+        if arg == "-x":
+            explicit = next(options)
+        elif arg.startswith("-x"):
+            explicit = arg[2:]
+    if explicit and explicit != "none":
+        return explicit
+    if source.suffix in (".cpp", ".cxx", ".C", ".cc", ".ii", ".c++", ".CPP"):
+        return "c++"
+    return {".c": "c", ".i": "cpp-output"}.get(source.suffix)
+
+
+def has_line_markers(contents):
+    return re.search(rb'^[ \t]*#[ \t]+1[ \t]+"', contents, re.M) is not None
+
+
+def _matches_target(target, entry, args):
+    output = entry.get("output")
+    if not output:
+        for i, arg in enumerate(args):
+            if arg in ("-o", "--output"):
+                output = args[i + 1]
+            elif arg.startswith("--output="):
+                output = arg.partition("=")[2]
+            elif arg.startswith("-o") and arg.endswith((".o", ".obj")):
+                output = arg[2:]
+    parts = Path((output or "").replace("\\", "/")).parts
+    return any(a == "CMakeFiles" and b == target + ".dir" for a, b in zip(parts, parts[1:]))
+
+
+def commands(database, selected=None, target=None, path_maps=()):
+    path = Path(database)
+    if path.is_dir():
+        path /= "compile_commands.json"
+    result = {}
+    mappings = parse_mappings(path_maps)
+    for entry in json.loads(path.read_text()):
+        if mappings:
+            entry = map_paths(entry, mappings)
+        cwd = Path(entry["directory"])
+        source = (cwd / entry["file"]).resolve()
+        if selected and source != Path(selected).resolve():
+            continue
+        compiler, *args = entry.get("arguments") or shlex.split(entry["command"])
+        if target and not _matches_target(target, entry, args):
+            continue
+        lang = language(source, args)
+        if lang and "++" in lang:
+            raise ValueError(f"C++ source not checked: {source}. Select a C build target")
+        if lang not in ("c", "cpp-output"):
+            continue
+        if not cwd.is_absolute() or source in result:
+            raise ValueError(f"{source} requires an absolute directory and one command")
+        result[source] = Command(compiler, source, _flags(args, source, cwd, entry.get("output")), cwd)
+    if not result:
+        raise ValueError(f"no C command for {selected or target or path}")
+    return list(result.values())
