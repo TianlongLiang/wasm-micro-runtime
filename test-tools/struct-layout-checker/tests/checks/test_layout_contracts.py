@@ -1,0 +1,136 @@
+"""Typed comparisons must catch differences hidden by equal byte layouts."""
+import copy
+
+from utils.checks.compare import compare_record
+
+
+def integer(size=4, signed=False):
+    return {"kind": "int", "size": size, "align": size, "signed": signed,
+            "spelling": "unsigned int"}
+
+
+def record(fields=None, **kw):
+    return {"id": "a:1", "name": "T", "spelling": "struct T", "size": 8,
+            "align": 4, "endian": "little", "union": False,
+            "fields": fields if fields is not None else [
+                {"name": "value", "offset": 0, "type": integer()}], **kw}
+
+
+def codes(g, n, **options):
+    return {f["code"] for f in compare_record(g, n, **options)}
+
+
+def test_scalar_category_and_signedness():
+    guest = record()
+    native = copy.deepcopy(guest)
+    native["fields"][0]["type"]["kind"] = "float"
+    assert "LAYOUT_TYPE" in codes(guest, native)
+    native["fields"][0]["type"] = integer(signed=True)
+    assert "LAYOUT_SIGNEDNESS" in codes(guest, native)
+
+
+def test_array_extents_hidden_by_padding():
+    guest = record([{"name": "bytes", "offset": 0, "type": {
+        "kind": "array", "size": 3, "count": 3, "element": integer(1)}}])
+    native = copy.deepcopy(guest)
+    native["fields"][0]["type"].update(size=4, count=4)
+    assert "LAYOUT_EXTENT" in codes(guest, native)
+
+
+def test_missing_nested_record_is_unverified():
+    guest = record([{"name": "inner", "offset": 0,
+                     "type": {"kind": "record", "record": "missing", "size": 4}}])
+    results = compare_record(guest, copy.deepcopy(guest))
+    assert any(f["status"] == "unverified" and f["code"] == "LAYOUT_EVIDENCE"
+               for f in results)
+
+
+def test_unmeasured_bitfields_remain_unverified():
+    guest = record()
+    guest["fields"][0]["bit_width"] = 3
+    assert "LAYOUT_UNSUPPORTED" in codes(guest, copy.deepcopy(guest))
+
+
+def test_alignment_endian_enum_and_missing_field():
+    guest = record()
+    native = copy.deepcopy(guest)
+    native.update(align=8, endian="big", fields=[])
+    assert {"LAYOUT_ALIGNMENT", "LAYOUT_ENDIAN", "LAYOUT_FIELD"} <= codes(guest, native)
+    guest["fields"][0]["type"].update(kind="enum", values={"OK": 1})
+    native = copy.deepcopy(guest)
+    native["fields"][0]["type"]["values"] = {"OK": 2}
+    assert "LAYOUT_ENUM" in codes(guest, native)
+
+
+def test_iovec_field_mapping_and_offset_representation():
+    guest = record([{"name": "buf", "offset": 0, "type": {
+        "kind": "pointer", "size": 4, "pointee": integer(1)}},
+                    {"name": "buf_len", "offset": 4, "type": integer()}])
+    native = record([{"name": "buf_offset", "offset": 0, "type": integer()},
+                     {"name": "buf_len", "offset": 4, "type": integer()}])
+    assert "LAYOUT_FIELD" in codes(guest, native)
+    assert compare_record(guest, native, offset_fields={"buf_offset"}) == []
+    native["fields"][0]["type"]["signed"] = True
+    assert "LAYOUT_REPRESENTATION" in codes(guest, native, offset_fields={"buf_offset"})
+
+
+def test_embedded_recursive_pointer_needs_explicit_representation():
+    guest = record([{"name": "next", "offset": 0, "type": {
+        "kind": "pointer", "size": 4, "pointee": {"kind": "record", "record": "a:1"}}}])
+    assert "LAYOUT_POINTER" in codes(guest, copy.deepcopy(guest))
+
+
+def test_missing_alignment_is_unverified():
+    guest = record(align=None)
+    findings = compare_record(guest, copy.deepcopy(guest))
+    assert any(f["code"] == "LAYOUT_EVIDENCE" for f in findings)
+
+
+def test_union_members_match_by_name_without_modeling_selection():
+    guest = record(
+        [
+            {"name": "raw", "offset": 0, "type": integer(8)},
+            {"name": "level", "offset": 0, "type": dict(integer(), kind="float")},
+        ]
+    )
+    guest["union"] = True
+    native = copy.deepcopy(guest)
+    native["fields"].reverse()
+    checked = []
+    assert compare_record(guest, native, checked=checked) == []
+    assert checked[0]["union_layout_only"] is True
+
+
+def test_union_and_struct_never_match_even_for_one_member():
+    guest = record()
+    guest["union"] = True
+    native = copy.deepcopy(guest)
+    native["union"] = False
+    assert "LAYOUT_TYPE" in codes(guest, native)
+
+
+def test_union_member_changes_are_reported_by_name():
+    guest = record(
+        [
+            {"name": "raw", "offset": 0, "type": integer(8)},
+            {"name": "other", "offset": 0, "type": integer()},
+        ]
+    )
+    guest["union"] = True
+    native = copy.deepcopy(guest)
+    native["fields"][0]["type"]["signed"] = True
+    native["fields"][1]["name"] = "new"
+    results = compare_record(guest, native)
+    assert any(f["code"] == "LAYOUT_FIELD" and f["path"] == "other" for f in results)
+    assert any(f["code"] == "LAYOUT_FIELD" and f["path"] == "new" for f in results)
+    assert any(f["code"] == "LAYOUT_SIGNEDNESS" and f["path"] == "raw" for f in results)
+
+
+def test_union_cannot_inherit_struct_pointer_offset_evidence():
+    guest = record([{"name": "p", "offset": 0, "type": {"kind": "pointer", "size": 4}}])
+    guest["union"] = True
+    native = copy.deepcopy(guest)
+    native["fields"][0]["type"] = integer()
+    assert any(
+        f["code"] == "LAYOUT_TYPE" for f in compare_record(guest, native, offset_fields={"p"})
+    )

@@ -1,0 +1,162 @@
+"""Compare typed guest and native memory representations."""
+from ..report import finding
+
+
+def compare_record(guest, native, path="", *, guest_records=None, native_records=None,
+                   offset_fields=(), checked=None):
+    """Compare nested fields and count a complete comparison even if it differs."""
+    findings = []
+    current_locations = {}
+    union_layout = False
+    union_schema = False
+
+    def issue(status, code, path, expected=None, actual=None, message=None):
+        findings.append(finding(status, code, message or
+                                f"guest={expected!r} native={actual!r}",
+                                path=path, expected=expected, actual=actual,
+                                **current_locations))
+
+    def equal(code, path, g, n):
+        if g is None or n is None:
+            issue("unverified", "LAYOUT_EVIDENCE", path, g, n)
+        elif g != n:
+            issue("mismatch", code, path, g, n)
+
+    def typ(g, n, path, offset=False):
+        equal("LAYOUT", path, g.get("size"), n.get("size"))
+        gk, nk = g.get("kind"), n.get("kind")
+        if offset:
+            if (gk != "pointer" or nk != "int" or g.get("size") != 4
+                    or n.get("size") != 4 or n.get("signed") is not False):
+                issue("mismatch", "LAYOUT_REPRESENTATION", path,
+                      "wasm32 pointer -> unsigned 32-bit offset", (g, n))
+            return
+        if gk != nk:
+            issue("mismatch", "LAYOUT_TYPE", path, gk, nk)
+            return
+        if gk in ("int", "enum"):
+            equal("LAYOUT_SIGNEDNESS", path, g.get("signed"), n.get("signed"))
+            if gk == "enum":
+                equal("LAYOUT_ENUM", path, g.get("values"), n.get("values"))
+        elif gk == "bool":
+            if g.get("size") != 1 or n.get("size") != 1:
+                issue("unverified", "LAYOUT_UNSUPPORTED", path,
+                      message="Boolean representation outside supported byte bool")
+        elif gk == "float":
+            # These Clang targets use IEEE f32 and f64.
+            if g.get("size") not in (4, 8) or n.get("size") not in (4, 8):
+                issue("unverified", "LAYOUT_UNSUPPORTED", path,
+                      message="Floating point format outside supported f32/f64")
+        elif gk == "array":
+            equal("LAYOUT_EXTENT", path, g.get("count"), n.get("count"))
+            if not isinstance(g.get("count"), int) or g["count"] <= 0:
+                issue("unverified", "LAYOUT_UNSUPPORTED", path,
+                      message="Flexible or unknown array extent")
+            typ(g.get("element", {}), n.get("element", {}), path + "[]")
+        elif gk == "record":
+            gr = (guest_records or {}).get(g.get("record"))
+            nr = (native_records or {}).get(n.get("record"))
+            if gr is None or nr is None:
+                issue("unverified", "LAYOUT_EVIDENCE", path,
+                      message="Nested record declaration unavailable")
+            else:
+                rec(gr, nr, path)
+        elif gk == "pointer":
+            issue("unverified", "LAYOUT_POINTER", path,
+                  message="Embedded address has no observed application-offset conversion")
+        else:
+            issue("unverified", "LAYOUT_UNSUPPORTED", path, gk, nk)
+
+    def rec(g, n, path, offsets=()):
+        nonlocal union_layout, union_schema
+        previous_locations = dict(current_locations)
+        current_locations.update(guest_location=g.get("location"),
+                                 native_location=n.get("location"))
+        if g.get("probe_error") or n.get("probe_error"):
+            issue("unverified", "LAYOUT_EVIDENCE", path,
+                  message="; ".join(str(r["probe_error"]) for r in (g, n) if r.get("probe_error")))
+            current_locations.clear()
+            current_locations.update(previous_locations)
+            return
+        is_union = bool(g.get("union") or n.get("union"))
+        if g.get("anonymous_union") or n.get("anonymous_union"):
+            issue("unverified", "LAYOUT_UNSUPPORTED", path,
+                  message="Promoted anonymous union members need independent union layout evidence")
+        elif bool(g.get("union")) != bool(n.get("union")):
+            issue("mismatch", "LAYOUT_TYPE", path,
+                  "union" if g.get("union") else "struct",
+                  "union" if n.get("union") else "struct")
+        elif is_union:
+            union_layout = True
+            union_schema |= bool(g.get("guest_schema") or n.get("guest_schema"))
+        for key, code in (("size", "LAYOUT"), ("align", "LAYOUT_ALIGNMENT"),
+                          ("endian", "LAYOUT_ENDIAN")):
+            equal(code, path + ("." + key if path else key), g.get(key), n.get(key))
+        gfields = g.get("fields")
+        nfields = n.get("fields")
+        if gfields is None or nfields is None:
+            issue("unverified", "LAYOUT_EVIDENCE", path, gfields, nfields)
+            current_locations.clear()
+            current_locations.update(previous_locations)
+            return
+        if len(gfields) != len(nfields):
+            issue("mismatch", "LAYOUT_FIELD", path, len(gfields), len(nfields))
+        if is_union:
+            if any(not f["name"] for f in [*gfields, *nfields]):
+                issue("unverified", "LAYOUT_EVIDENCE", path,
+                      message="Union member names are required")
+            by_name = {f["name"]: f for f in nfields}
+            if len(by_name) != len(nfields) or len({f["name"] for f in gfields}) != len(gfields):
+                issue("unverified", "LAYOUT_EVIDENCE", path,
+                      message="Duplicate union member names")
+            pairs = []
+            for gf in gfields:
+                name = gf["name"]
+                if name in by_name:
+                    pairs.append((gf, by_name.pop(name)))
+                else:
+                    issue("mismatch", "LAYOUT_FIELD", path + "." + name if path else name,
+                          "present", "missing")
+            for name in by_name:
+                issue("mismatch", "LAYOUT_FIELD", path + "." + name if path else name,
+                      "missing", "present")
+        else:
+            pairs = zip(gfields, nfields)
+        for gf, nf in pairs:
+            name = gf["name"]
+            child_path = path + "." + name if path else name
+            if not name or not nf["name"]:
+                issue("unverified", "LAYOUT_EVIDENCE", child_path,
+                      message="Anonymous field")
+            offset = not is_union and nf["name"] in offsets and gf["type"]["kind"] == "pointer"
+            if not offset:
+                equal("LAYOUT_FIELD", child_path, name, nf["name"])
+            if "bit_width" in gf or "bit_width" in nf:
+                if any(key not in f for f in (gf, nf)
+                       for key in ("bit_width", "bit_mask", "bit_one")):
+                    issue("unverified", "LAYOUT_UNSUPPORTED", child_path,
+                          message="Bitfield representation requires compiler object measurements")
+                    continue
+                equal("LAYOUT_TYPE", child_path, gf["type"].get("kind"), nf["type"].get("kind"))
+                for key in ("bit_width", "bit_mask", "bit_one"):
+                    equal("LAYOUT_BITFIELD", child_path + "." + key, gf.get(key), nf.get(key))
+                equal("LAYOUT_SIGNEDNESS", child_path,
+                      gf["type"].get("signed"), nf["type"].get("signed"))
+                if gf["type"].get("kind") == nf["type"].get("kind") == "enum":
+                    equal("LAYOUT_ENUM", child_path,
+                          gf["type"].get("values"), nf["type"].get("values"))
+                continue
+            equal("LAYOUT", child_path, gf.get("offset"), nf.get("offset"))
+            typ(gf["type"], nf["type"], child_path, offset)
+        current_locations.clear()
+        current_locations.update(previous_locations)
+
+    rec(guest, native, path, offset_fields)
+    if checked is not None and not any(f["status"] == "unverified" for f in findings):
+        checked.append({"path": path, "guest": guest.get("name"), "native": native.get("name"),
+                        "guest_size": guest.get("size"), "native_size": native.get("size")})
+        if union_layout:
+            checked[-1]["union_layout_only"] = True
+            checked[-1]["union_member_coverage"] = (
+                "guest-declarations" if union_schema else "both-declarations")
+    return findings

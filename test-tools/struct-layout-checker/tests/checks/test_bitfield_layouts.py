@@ -1,0 +1,285 @@
+"""Read bitfield representation and promoted anonymous members from real objects."""
+
+import copy
+import shutil
+
+import pytest
+
+from utils.compiler.commands import Command
+from utils.compiler.layouts import measure_records
+from utils.checks.compare import compare_record
+from ..ast_helpers import extract
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_bitfields_are_measured_under_the_actual_build_flags(tmp_path, compiler):
+    unit = extract(
+        tmp_path,
+        "struct Data { unsigned first:3; signed second:5; unsigned :0; unsigned tail:2; };",
+    )
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(
+        shutil.which(compiler), tmp_path / "fixture.c", ["-Wall", "-Wextra", "-Werror"], tmp_path
+    )
+    actual = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert [f["bit_width"] for f in actual["fields"]] == [3, 5, 2]
+    assert [f["type"]["signed"] for f in actual["fields"]] == [False, True, False]
+    assert compare_record(actual, actual) == []
+    changed = copy.deepcopy(actual)
+    changed["fields"][0]["bit_mask"] = "ff"
+    assert any(f["status"] == "mismatch" for f in compare_record(actual, changed))
+
+
+def test_anonymous_struct_fields_are_probed_by_promoted_names(tmp_path):
+    unit = extract(
+        tmp_path, "struct Data { char tag; struct { unsigned value; unsigned bits:3; }; };"
+    )
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
+    actual = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert [f["name"] for f in actual["fields"]] == ["tag", "value", "bits"]
+    assert actual["fields"][1]["offset"] == 4
+    assert compare_record(actual, actual) == []
+
+
+def test_probe_failure_is_local_comparison_evidence():
+    bad = {"probe_error": "unsupported record", "location": "native.c:3"}
+    report = compare_record({"size": 4, "fields": []}, bad)
+    assert len(report) == 1 and report[0]["status"] == "unverified"
+    assert "unsupported record" in report[0]["message"]
+
+
+def test_native_default_bitfield_signedness_is_measured(tmp_path):
+    unit = extract(tmp_path, "struct Data { int value:5; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
+    signed = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    command.flags = ["-funsigned-bitfields"]
+    unsigned = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert signed["fields"][0]["type"]["signed"] is True
+    assert unsigned["fields"][0]["type"]["signed"] is False
+    assert any(f["code"] == "LAYOUT_SIGNEDNESS" for f in compare_record(signed, unsigned))
+
+
+def test_native_bit_width_and_position_are_measured(tmp_path):
+    unit = extract(tmp_path, "struct Data { unsigned a:3; unsigned b:5; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
+    first = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    (tmp_path / "fixture.c").write_text("struct Data { unsigned a:4; unsigned b:4; };")
+    other = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert [f["bit_width"] for f in other["fields"]] == [4, 4]
+    assert any(f["code"] == "LAYOUT_BITFIELD" for f in compare_record(first, other))
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_one_bit_signed_and_full_width_fields_compile_with_warnings_as_errors(tmp_path, compiler):
+    unit = extract(tmp_path, "struct Data { signed a:1; unsigned b:32; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(
+        shutil.which(compiler), tmp_path / "fixture.c", ["-Wall", "-Wextra", "-Werror"], tmp_path
+    )
+    result = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert [f["bit_width"] for f in result["fields"]] == [1, 32]
+
+
+def test_anonymous_union_stays_unverified(tmp_path):
+    unit = extract(tmp_path, "struct Data { union { unsigned a; unsigned b; }; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
+    result = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert any(f["status"] == "unverified" for f in compare_record(result, result))
+
+
+def test_reversed_field_order_changes_object_masks(tmp_path):
+    unit = extract(tmp_path, "struct Data { unsigned a:4; unsigned b:4; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
+    first = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    (tmp_path / "fixture.c").write_text("struct Data { unsigned b:4; unsigned a:4; };")
+    second = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert first["size"] == second["size"]
+    assert first["fields"][0]["bit_mask"] != second["fields"][0]["bit_mask"]
+    assert any(f["code"] == "LAYOUT_BITFIELD" for f in compare_record(first, second))
+
+
+def test_enum_bitfield_constants_are_compiler_measured(tmp_path):
+    unit = extract(tmp_path, "enum E { LOW=1,HIGH=3 }; struct Data { enum E value:3; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
+    first = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    (tmp_path / "fixture.c").write_text("enum E { LOW=1,HIGH=4 }; struct Data { enum E value:3; };")
+    second = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert any(f["code"] == "LAYOUT_ENUM" for f in compare_record(first, second))
+
+
+def test_big_endian_bitfields_are_read_without_target_execution(tmp_path):
+    unit = extract(tmp_path, "struct Data { unsigned a:3; unsigned b:5; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(
+        shutil.which("clang"),
+        tmp_path / "fixture.c",
+        ["--target=armeb-none-eabi", "-ffreestanding"],
+        tmp_path,
+    )
+    result = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert result["endian"] == "big"
+    assert [f["bit_width"] for f in result["fields"]] == [3, 5]
+    assert result["fields"][0]["bit_mask"].startswith("e0")
+
+
+EVENT = """
+#pragma pack(push, 4)
+typedef struct {
+ unsigned event_id;
+ unsigned kind;
+ union { unsigned long long raw; struct { unsigned short x,y; } point; float level; } payload;
+} Event;
+#pragma pack(pop)
+"""
+
+
+def test_nested_union_layout_is_measured_without_active_member_model(tmp_path):
+    unit = extract(tmp_path, EVENT, mode="guest", flags=("--target=wasm32",))
+    top = next(r for r in unit["records"] if r["name"] == "Event")
+    guest_command = Command(
+        "/opt/wasi-sdk/bin/clang", tmp_path / "fixture.c", ["--target=wasm32"], tmp_path
+    )
+    native_command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
+    guest = measure_records(unit, {top["id"]}, guest_command)
+    native = measure_records(unit, {top["id"]}, native_command)
+    assert guest[top["id"]]["size"] == native[top["id"]]["size"] == 16
+    checked = []
+    assert (
+        compare_record(
+            guest[top["id"]],
+            native[top["id"]],
+            guest_records=guest,
+            native_records=native,
+            checked=checked,
+        )
+        == []
+    )
+    assert checked[0]["union_layout_only"] is True
+    assert checked[0]["union_member_coverage"] == "both-declarations"
+    native[next(k for k, r in native.items() if r["union"])]["guest_schema"] = True
+    checked = []
+    assert (
+        compare_record(
+            guest[top["id"]],
+            native[top["id"]],
+            guest_records=guest,
+            native_records=native,
+            checked=checked,
+        )
+        == []
+    )
+    assert checked[0]["union_member_coverage"] == "guest-declarations"
+
+
+def test_native_struct_cannot_masquerade_as_a_one_member_union(tmp_path):
+    text = "typedef union { unsigned x; } Payload;"
+    unit = extract(tmp_path, text)
+    rec = next(r for r in unit["records"] if r["name"] == "Payload")
+    command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
+    guest = measure_records(unit, {rec["id"]}, command)
+    (tmp_path / "fixture.c").write_text(text.replace("union", "struct"))
+    native = measure_records(unit, {rec["id"]}, command)
+    assert guest[rec["id"]]["size"] == native[rec["id"]]["size"] == 4
+    assert native[rec["id"]]["union"] == 0
+    assert any(
+        f["code"] == "LAYOUT_TYPE" for f in compare_record(guest[rec["id"]], native[rec["id"]])
+    )
+
+
+def test_enum_changes_inside_a_union_still_mismatch(tmp_path):
+    text = "enum Mode { LOW=1,HIGH=2 }; union Payload { enum Mode mode; unsigned raw; };"
+    unit = extract(tmp_path, text)
+    rec = next(r for r in unit["records"] if r["name"] == "Payload")
+    command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
+    guest = measure_records(unit, {rec["id"]}, command)
+    (tmp_path / "fixture.c").write_text(text.replace("HIGH=2", "HIGH=3"))
+    native = measure_records(unit, {rec["id"]}, command)
+    assert any(
+        f["code"] == "LAYOUT_ENUM" for f in compare_record(guest[rec["id"]], native[rec["id"]])
+    )
+
+
+def test_union_member_offset_changes_are_not_ignored():
+    g = {
+        "union": True,
+        "size": 8,
+        "align": 8,
+        "endian": "little",
+        "fields": [
+            {"name": "value", "offset": 0, "type": {"kind": "int", "size": 4, "signed": False}}
+        ],
+    }
+    n = copy.deepcopy(g)
+    n["fields"][0]["offset"] = 4
+    assert any(f["code"] == "LAYOUT" for f in compare_record(g, n))
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_signed_conversion_warnings_do_not_disable_bitfield_measurements(tmp_path, compiler):
+    unit = extract(tmp_path, "struct Data { unsigned small:3; signed negative:5; _Bool ready:1; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(
+        shutil.which(compiler),
+        tmp_path / "fixture.c",
+        ["-Wsign-conversion", "-Wconversion", "-Werror"],
+        tmp_path,
+    )
+    actual = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert [f["bit_width"] for f in actual["fields"]] == [3, 5, 1]
+    assert compare_record(actual, actual) == []
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_invalid_bool_width_is_rejected_by_build_compiler(tmp_path, compiler):
+    import subprocess
+
+    source = tmp_path / "bool.c"
+    source.write_text("struct Data { _Bool ready:3; };")
+    result = subprocess.run(
+        [compiler, "-c", str(source), "-o", str(tmp_path / "bool.o")],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_sign_conversion_in_application_source_remains_an_error(tmp_path, compiler):
+    unit = extract(tmp_path, "struct Data { unsigned value:3; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    source = tmp_path / "fixture.c"
+    source.write_text(source.read_text() + "\nunsigned application_value = -1;\n")
+    command = Command(shutil.which(compiler), source, ["-Wsign-conversion", "-Werror"], tmp_path)
+    with pytest.raises(ValueError, match="compiler probe failed"):
+        measure_records(unit, {rec["id"]}, command)
+
+
+def test_bool_bitfield_with_nonstandard_declared_width_is_unverified(tmp_path):
+    unit = extract(tmp_path, "struct Data { _Bool ready:1; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    # Retain a compiler extension's declared width rather than treating the
+    # all-ones value of _Bool as proof of the storage occupied by the field.
+    rec["fields"][0]["bit_width"] = 3
+    command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
+    with pytest.raises(ValueError, match="declared width"):
+        measure_records(unit, {rec["id"]}, command)
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_strict_bitfields_in_preprocessed_inputs(tmp_path, compiler):
+    import subprocess
+
+    unit = extract(tmp_path, "struct Data { unsigned value:3; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    source = tmp_path / "fixture.c"
+    generated = tmp_path / "fixture.i"
+    subprocess.run([compiler, "-E", str(source), "-o", str(generated)], check=True)
+    command = Command(shutil.which(compiler), generated, ["-Wsign-conversion", "-Werror"], tmp_path)
+    actual = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert actual["fields"][0]["bit_width"] == 3

@@ -20,6 +20,14 @@ validates that memory range before entry. The sample additionally limits each
 copy to the supplied length and zero-fills the rest of the native record.
 Pointer conversion preserves bytes and does not rearrange fields.
 
+## Directory layout
+
+Use [build.sh](build.sh) and [run.sh](run.sh) for the runtime example, or
+[prepare_sample.py](prepare_sample.py) for the build-time checker. The Python build logic lives in [utils/](utils/).
+[src/](src/) contains the native host and its registration table.
+Both workflows use the [same guest build](wasm-app/build.sh) and compile
+the record definitions in [shared/](shared/).
+
 ## Run the example
 
 Install CMake 3.14+, a native C compiler and wasi-sdk at `/opt/wasi-sdk` or set
@@ -60,3 +68,38 @@ with `-DWAMR_SAMPLE_SHORT_ENUMS=OFF`, rebuild, and run without
 `--expect-mismatch`. x86-32 still differs in natural alignment without short
 enums. Explicit packing alone cannot guarantee equal scalar widths, pointer
 meaning or byte order.
+
+## Check the API during the build
+
+Follow the [checker setup](../../test-tools/struct-layout-checker/README.md#build-the-checker)
+and put host Clang on `PATH`. Use wasi-sdk 29 at `/opt/wasi-sdk`, set
+`WASI_SDK_PATH` or pass `--wasi-sdk PATH`. Run from the sample directory.
+
+```sh
+python3 prepare_sample.py
+cmake --build cmake_build/checker --target check_wamr_layout check_wamr_api
+```
+
+The [build helper](utils/build.py) writes the host and guest compilation
+databases and `main.wasm` to `cmake_build/checker/`. It defaults to Clang.
+Use `python3 prepare_sample.py --cc gcc` to build the host with GCC.
+
+`check_wamr_layout` uses the two build compilers to measure shared records
+without running the guest or host. The checker discovers `sensor_report` and
+`device_report` from guest imports and probes them in [native_impl.c](src/native_impl.c).
+It skips the scalar-only `print_int` import. `check_wamr_api` also verifies
+registrations and wrappers for all three imports. Both checks pass on the
+default x86-64 build.
+
+To see the effect of a one-byte native enum, run the checker directly.
+
+```sh
+python3 prepare_sample.py --cc gcc --short-enums
+python3 ../../test-tools/struct-layout-checker/main.py check \
+  --native-db cmake_build/checker --wasm cmake_build/checker/main.wasm
+```
+
+Expect exit code `1` and differences for `env.configure_device`. On x86-64,
+the record shrinks from 48 to 40 bytes and the checker reports the changed
+width of `status` and offsets of `channel` and `calibration`.
+Run `python3 prepare_sample.py` again to restore the matching build.

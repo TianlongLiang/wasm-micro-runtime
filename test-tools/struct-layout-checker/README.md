@@ -1,6 +1,31 @@
-# WAMR C and Wasm compiler support
+# WAMR C import and layout checker
 
-The [C++ helper](utils/extractor/) uses Clang to read C declarations, registration tables and wrapper bodies. LLVM reads the imports of a linked Wasm module. The [Python compiler modules](utils/compiler/) replay the compiler commands, generate temporary layout probes and read their results from object files. Probes require no target execution or debug information.
+Check a linked wasm32 module against the C sources for its guest and WAMR host.
+The checker matches function imports to static `NativeSymbol` registrations,
+checks the signature and C wrapper, then compares the types and layouts of
+shared data. Each build's C compiler measures its own record layouts. These
+checks need no annotations in application code, debug information, emulator
+or execution on target hardware.
+
+## Directory layout
+
+| Path | Purpose |
+| --- | --- |
+| [main.py](main.py) | Run `check`, `layout` or `lint`. |
+| [utils/audit.py](utils/audit.py) | Match imports and coordinate the checks. |
+| [utils/compiler/](utils/compiler/) | Read build commands, discover declarations and measure layouts. |
+| [utils/extractor/](utils/extractor/) | C++ helper for Clang declarations and LLVM Wasm imports. |
+| [utils/checks/](utils/checks/) | Resolve registrations and compare signatures, memory use and fields. |
+| [utils/report.py](utils/report.py) | Produce text or JSON reports and exit codes. |
+| [utils/waivers.py](utils/waivers.py) | Apply exact exceptions and check for unused entries. |
+| [tests/compiler/](tests/compiler/) | Exercise compiler discovery and compile-only measurements. |
+| [tests/checks/](tests/checks/) | Check registration, signature, pointer and layout rules. |
+| [tests/integration/](tests/integration/) | Run the CLI against linked apps and Linux runtime builds. |
+| [tests/fixtures/](tests/fixtures/) | C inputs for the runtime and calling convention tests. |
+| [requirements.txt](requirements.txt) | Python dependencies for running the tests. |
+
+The CLI uses the Python standard library and can run from any directory.
+The examples below use paths relative to the checker directory.
 
 ## Build the checker
 
@@ -16,6 +41,195 @@ cmake --build build --parallel 2
 export PATH="/usr/lib/llvm-18/bin:$PATH"
 ```
 
+The [record layout sample](../../samples/wasm-host-struct-consistent/README.md#check-the-api-during-the-build)
+shows how to build a matching guest and host, then introduce a layout mismatch.
+
+## Check a build
+
+Use trusted compilation databases from the same build as the linked module.
+The checker runs the recorded compiler and reads the current C files. Rebuild
+after changing sources, headers or flags. Select one command per C source for
+a single target. A directory means its `compile_commands.json`.
+The default guest database is `guest_commands.json` beside the host database.
+
+```sh
+python3 main.py check --native-db host --wasm host/app.wasm
+python3 main.py check --native-db host --guest-db guest --wasm guest/app.wasm --format json
+python3 main.py lint --native-db host
+```
+
+`check` covers the linked function imports. `lint` checks all static registrations
+against native wrappers without a guest. Both use Clang
+to analyze native declarations and registration code. For native GCC builds,
+GCC preprocesses the source first. The resulting C and target options must
+still be understood by the Clang helper. Guest discovery requires Clang 18–21.
+The checker accepts C sources, generated `.i` files and explicit `-x c` inputs. It recognizes line markers from `clang -E` in generated C and avoids including expanded headers twice. A C++ command in the selection makes the check incomplete.
+
+Exit code `1` means at least one confirmed mismatch, even if other findings are incomplete. Exit code `2` means invalid input or incomplete evidence without a confirmed mismatch. Exit code `0` means the selected scope passed. Both CMake targets fail on either nonzero status. When registration discovery is incomplete, an unresolved lookup cannot prove that a provider is missing.
+
+### Reviewed exceptions
+
+Pass `--waivers FILE` to review intentional unverified findings or warnings. Match the exact `module.field`, code and parameter path in a JSON array. Include a nonempty reason. For example, an application that forwards a guest pointer unchanged can use this entry after confirming who owns and reads the buffer.
+
+```json
+[{"import":"msg.demo_msg_post","code":"LAYOUT_POINTER","path":"param[0].data","reason":"The receiver reads the guest address unchanged"}]
+```
+
+Accepted findings retain their original status and reason in the JSON `waived` array and appear as `WAIVED` in text. An import accepted only by waiver has status `waived`. Confirmed mismatches and findings without an import remain active. Malformed, duplicate and unused entries cause an incomplete result. Exit 1 still wins if a mismatch is present.
+
+### CMake integration
+
+For CMake, enable `WAMR_CHECK_STRUCT_LAYOUT` to add the explicit `check_wamr_api`
+target. It runs lint unless `WAMR_API_WASM` names a linked module. Use
+`WAMR_API_GUEST_DB` for a separate guest database and `WAMR_API_DEPENDS` for
+build prerequisites. Setting both `WAMR_API_WASM` and `WAMR_API_LAYOUT_SOURCE`
+adds the separate `check_wamr_layout` target described below.
+
+The checker follows direct registration forwarders across C files when the body passes the module, symbol table and count unchanged. Include both the definition and call sites in the selected database. The WAMR sources can live in a different checkout. Dynamic plugin contents, buffer bounds, pointer lifetimes and source freshness remain outside this check.
+
+## Check an embedded SDK
+
+Point the checker at the guest build directory and the linked app. Use
+`--guest-target` to select the exact `CMakeFiles/<target>.dir/` component
+in the object output path. `--native-target` applies the same filter on the
+host side. Include all registration, getter, helper and wrapper sources
+needed by the application. A target containing just the executable's sources
+can omit library registrations.
+
+```sh
+python3 main.py check --guest-db apps/build --guest-target camera \
+  --wasm apps/build/camera.wasm --native-db firmware/build --format json
+```
+
+### Check multiple apps together
+
+Repeat `--guest-target` and `--wasm` in matching order to check several apps from the same guest database. Each app keeps its own declarations and flags. The checker analyzes the native database once and measures the combined native record set once per source, with no persistent cache. Use one invocation per native configuration.
+
+```sh
+python3 main.py check --native-db firmware/build --native-target runtime_lib \
+  --guest-db apps/build --guest-target vision --wasm apps/build/vision.wasm \
+  --guest-target sensor --wasm apps/build/sensor.wasm --format json
+```
+
+The JSON `modules` array contains one report per app in argument order. The top level reports shared native coverage, invocation-wide waiver errors and the overall exit code. A missing guest module leaves other reports intact. A mismatch in any app returns 1. A waiver must match at least one eligible finding across the invocation and applies to every exact match.
+
+### Release flags and SDK conventions
+
+Use the release configuration, including the logging mode. The checker drops
+side outputs such as stack usage, split DWARF and coverage files. It disables
+explicit `-flto` only for temporary probes so the compiler emits readable
+objects. Keep the build's own object files and linked module unchanged.
+
+When optimization introduces a libc call such as `env.calloc`, `check` can use a matching external declaration from a guest system header even if no source calls it. This fallback requires an exact match in the registered libc-builtin table. Ordinary import declarations and typed facades take priority. `layout` cannot establish native provider identity and does not use this fallback.
+
+A wrapper can take a `void *` or byte pointer and cast it to a single record type. The checker follows direct conversions and one unchanged local, then measures that record. A separate definition triggers `PRIVATE_RECORD_COPY`, a nonfatal warning. Waiving the warning leaves every layout check active. Conflicting casts, reassigned aliases and unexplained pointer uses remain unverified. A typed guest facade may supply a trailing 32-bit `sizeof` argument for its final record pointee.
+
+The checker recognizes direct typed forwarding calls, including float and
+double arguments and a local result returned unchanged. A raw i32 import
+behind a pointer conversion needs a typed facade to verify the pointee.
+For wasm32 C variadic imports the final argument buffer requires a converted
+byte pointer. This checks the call shape only, leaving format strings and
+individual variadic values outside the check.
+
+The checker can follow a full walk over a constant table, including a count assigned to an existing local and guards such as `count && !register(...)`. The failure path may log the module name and leave by returning failure, breaking or jumping to cleanup. Partial loops, modified operands and unknown getters remain unverified.
+
+Keep native scalar parameters for `i` slots 32 bits wide for portable wrappers. Narrow arguments remain unverified outside the supported Linux x86-64 calling convention.
+
+A helper call can establish the representation of a buffer even in a dead branch or when its result is ignored. The checker does not prove that validation runs or succeeds before use.
+
+Native preprocessed inputs can lose WAMR feature macros. `FEATURE_CONFIG` reports the affected inputs and keeps reference-dependent signatures unverified. Prefer the original native C commands when available. Statistics output options are stripped and explicit diagnostic output destinations are rejected. Vendor listing options remain untested, so use private build outputs when validating a new toolchain.
+
+### MetaWare ARC and Windows build paths
+
+Experimental `ccac` support targets little-endian ILP32 ARC. The checker runs
+`ccac -E` and `-dM`, adds declarations for the ARC intrinsics and asks Clang
+to analyze the preprocessed C using an Arm ILP32 target. It measures native
+wrapper scalar types, scalar pointees and record layouts by compiling the
+original source with `ccac`. Supported counts include integer literals, layout-independent enum constants and array lengths computed by dividing the array size by its element size. Layout-dependent enum initializers and unknown bounds remain unresolved. This cannot prove the ARC calling convention or resolve arbitrary wrapper control flow.
+
+A failed scalar measurement, including a parameter with an unnameable enum type, gives `WRAPPER_EVIDENCE` for the affected wrapper. Other wrappers still get measured. A `__CCAC__` macro without a value is sufficient to identify the compiler when its target settings also match.
+
+For a Windows database replayed on Linux or WSL, explicitly map the source tree, toolchain paths and compiler executable to matching local files. The longest matching prefix wins. Windows drive prefixes match case-insensitively. POSIX paths retain case sensitivity. Mapping covers `-idirafter`, `-isysroot` and `-B` and preserves macro definitions and escapes. The database stays unchanged.
+
+```sh
+python3 main.py check --guest-db apps/build --guest-target camera \
+  --wasm apps/build/camera.wasm --native-db firmware/build \
+  --native-path-map 'C:/work=/mnt/c/work' \
+  --native-path-map 'D:/mw/bin/ccac.exe=/opt/mw/bin/ccac'
+```
+
+Prefer entries with an `arguments` array. Use direct compiler invocations
+and absolute local paths. Check that any files referenced by build macros,
+generated headers or environment variables are available.
+The checker does not expand response files or rewrite macro values.
+The ARC discovery tests use a restricted 32-bit compiler driver.
+
+## Check shared layouts with a cross compiler
+
+Use `layout` when Clang cannot parse the native build. Select a native C file
+that sees the shared types under the settings used by the application.
+Omit `--native-source` if the native database has a single C command.
+
+```sh
+python3 main.py layout --native-db host --native-source src/native_impl.c \
+  --guest-db guest --wasm guest/app.wasm --format json
+```
+
+Python follows typed record pointers from the linked guest imports into nested
+records and arrays. The native source must expose the same type, field and
+enumerator names. No field list is required. Imports without a typed record
+parameter are skipped. Zero checked records gives exit code `2`.
+
+To cover records used outside import parameters, supply `--shared-header`
+with a physical header included by the guest. Each named record defined
+there is checked for each selected guest translation unit. Repeat
+`--native-source TYPE=FILE` when a top-level record needs a different
+native command. Nested members use the command for their containing record.
+
+```sh
+python3 main.py layout --guest-db apps/build --guest-target camera \
+  --wasm apps/build/camera.wasm --native-db firmware/build \
+  --shared-header sdk/messages.h --native-source src/vision.c \
+  --native-source Message=src/messages.c
+```
+
+The JSON report lists these additional comparisons under `shared_records`.
+An unsupported record produces a local finding and leaves other comparisons in the report. A confirmed mismatch anywhere in that report gives exit code `1`.
+
+The report covers the guest-selected fields. It cannot detect extra native
+fields that fit in padding, distinguish an enum from its compatible integer
+type, or establish which wrapper uses the types. Use `check` for native
+registration, signature and pointer-conversion checks.
+
+### How measurements work
+
+For both `check` and `layout`, Python appends constant expressions to temporary
+copies of the relevant C sources. It runs the recorded compilers in their
+build directories with the original target flags, defines and include paths.
+The probes compile to temporary objects. Python reads sizes, alignments,
+offsets, array lengths, scalar types, enum values and byte order directly from
+the objects. The JSON coverage counts include nested records in
+`guest_records_probed` and `native_records_probed`. `records_checked` counts
+the shared parameters compared.
+
+`layout` skips native compiler version and target queries. It needs a driver
+that supports `-iquote`, `-c` and `-o`, with ordinary object data, eight-bit
+bytes and 64-bit `unsigned long long`. The generated C uses `offsetof`,
+`_Alignof` and `_Generic`. Arrays also require `__typeof__` and
+`__builtin_types_compatible_p`. Named bitfields use initialized objects
+to measure occupied bits and bit order. Anonymous structs use the promoted
+member names. Flexible arrays and promoted anonymous unions remain unverified.
+
+The checker rejects nonstandard Boolean bitfield widths. Conversion diagnostics are relaxed only inside generated bitfield initializers, preserving `-Werror` on application code.
+
+Union payloads are checked for layout only. The probes use `__builtin_classify_type` to distinguish unions from structs. Members are matched by name and compared recursively, so reordering a union alone is harmless. `check` compares both member lists. `layout` can check only the guest-declared names. See `union_layout_only` and `union_member_coverage` on the record in JSON output. The checker does not prove which member is active.
+
+Use direct compiler commands with explicit arguments. The checker strips
+standard output and dependency paths and rejects response files and several
+options with side effects. Avoid builds whose declarations depend on the
+temporary source name, such as via `__BASE_FILE__`. Unsupported fields, compiler
+errors and missing or ambiguous object data yield an incomplete check.
+
 ## Run the tests
 
 Build the extractor as above and install wasi-sdk 29 at `/opt/wasi-sdk`,
@@ -27,3 +241,9 @@ commands in a Python virtual environment.
 python3 -m pip install -r requirements.txt
 python3 -m pytest -q tests
 ```
+
+To run one part of the suite, pass its directory to pytest, for example `python3 -m pytest -q tests/compiler`.
+
+## How the extractor works
+
+Python coordinates compiler replay, probes, comparisons and reports. The [Clang and LLVM helper](utils/extractor/) evaluates full-width enum values and registration counts, maps nested C initializers to their fields, and reads import types from the linked module. The [native declaration tests](tests/compiler/test_native_ast.py) and [linked guest tests](tests/integration/test_api_e2e.py) cover constants wider than 64 bits and initializers with omitted braces.

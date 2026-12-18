@@ -1,0 +1,247 @@
+"""Replay the application's release flags and choose a CMake target."""
+
+import json
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from ..paths import ROOT, TOOL_DIR
+from .cli_helpers import build_sample, build_guest, build_native, invoke, link_guest
+
+
+def rebuild_guest(build, flags):
+    db = build / "guest_commands.json"
+    (entry,) = json.loads(db.read_text())
+    args = entry["arguments"]
+    args[1:1] = flags
+    subprocess.run(args, cwd=build, check=True)
+    db.write_text(json.dumps([entry]))
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_lto_and_stack_usage_on_both_sides(tmp_path, compiler):
+    build_sample(tmp_path)
+    flags = ["-flto", "-fstack-usage", "-Os"]
+    build_native(
+        tmp_path,
+        *flags,
+        "-fshort-enums",
+        "-I" + str(ROOT / "core/iwasm/include"),
+        compiler=compiler,
+    )
+    rebuild_guest(tmp_path, flags)
+    link_guest(tmp_path)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    result = invoke(tmp_path)
+    assert result["exit_code"] == 1, result
+    assert any(f["path"] == "param[0].status" for f in result["findings"])
+    assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+
+def test_probe_does_not_touch_gcc_side_outputs(tmp_path):
+    build_sample(tmp_path)
+    build_native(
+        tmp_path,
+        "-fcallgraph-info=su",
+        "-fstack-usage",
+        "-gsplit-dwarf",
+        "-g",
+        "--coverage",
+        "-fprofile-arcs",
+        "-ftest-coverage",
+        "-I" + str(ROOT / "core/iwasm/include"),
+    )
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    result = invoke(tmp_path)
+    assert result["exit_code"] == 0, result
+    assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+
+def test_target_filter_selects_exact_output_directory(tmp_path):
+    build_sample(tmp_path)
+    for db in ["guest_commands.json", "compile_commands.json"]:
+        path = tmp_path / db
+        (entry,) = json.loads(path.read_text())
+        alt = dict(
+            entry,
+            arguments=entry["arguments"] + ["-fno-such-flag"],
+            output="CMakeFiles/my_app.dir/x.o",
+        )
+        entry["arguments"][-1] = "nested/CMakeFiles/app.dir/source.o"
+        path.write_text(json.dumps([entry, alt]))
+    assert invoke(tmp_path)["exit_code"] == 2
+    args = [
+        sys.executable,
+        TOOL_DIR / "main.py",
+        "check",
+        "--wasm",
+        "main.wasm",
+        "--guest-target",
+        "app",
+        "--native-target",
+        "app",
+    ]
+    proc = subprocess.run(args, cwd=tmp_path, capture_output=True, text=True)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert "verified=3" in proc.stdout
+    assert subprocess.run([*args[:-1], "unknown"], cwd=tmp_path).returncode == 2
+
+
+@pytest.mark.parametrize("suffix,flags", [(".i", []), (".generated", ["-x", "c"])])
+def test_generated_guest_sources(tmp_path, suffix, flags):
+    build_sample(tmp_path)
+    source = tmp_path / ("guest" + suffix)
+    if suffix == ".i":
+        subprocess.run(
+            ["/opt/wasi-sdk/bin/clang", "--target=wasm32", "-E", "guest.c", "-o", source],
+            cwd=tmp_path,
+            check=True,
+        )
+    else:
+        source.write_text((tmp_path / "guest.c").read_text())
+    build_guest(source, tmp_path, "wasm32", *flags)
+    result = invoke(tmp_path)
+    assert result["exit_code"] == 0, result
+    assert result["coverage"]["records_checked"] == 2
+
+
+def test_mixed_cpp_database_must_not_pass_as_c(tmp_path):
+    build_sample(tmp_path)
+    path = tmp_path / "compile_commands.json"
+    (entry,) = json.loads(path.read_text())
+    path.write_text(
+        json.dumps([entry, dict(entry, file="other.cpp", arguments=["clang++", "-c", "other.cpp"])])
+    )
+    result = invoke(tmp_path)
+    assert result["exit_code"] == 2
+    assert "other.cpp" in result["findings"][0]["message"]
+
+
+@pytest.mark.skipif(not shutil.which("arm-none-eabi-gcc"), reason="Arm cross GCC unavailable")
+def test_arm_gcc_layout_with_ilp32(tmp_path):
+    source = tmp_path / "guest.c"
+    header = "typedef struct { unsigned tag; long value; } Event;\n"
+    source.write_text(
+        header + "extern int send(Event *); int run(void) {Event e = {0}; return send(&e);}"
+    )
+    (tmp_path / "native.c").write_text(header)
+    build_guest(source, tmp_path, "wasm32")
+    build_native(
+        tmp_path, "-ffreestanding", "-mcpu=cortex-m4", "-mthumb", compiler="arm-none-eabi-gcc"
+    )
+    result = invoke(tmp_path, "layout")
+    assert result["exit_code"] == 0, result
+    assert result["imports"][0]["records"][0]["native_size"] == 8
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_preprocessed_native_preserves_layout_and_registration(tmp_path, compiler):
+    build_sample(tmp_path)
+    subprocess.run(
+        [compiler, "-I" + str(ROOT / "core/iwasm/include"), "-E", "native.c", "-o", "native.i"],
+        cwd=tmp_path,
+        check=True,
+    )
+    args = [compiler, "-fshort-enums", "-c", "native.i", "-o", "native.o"]
+    subprocess.run(args, cwd=tmp_path, check=True)
+    (tmp_path / "compile_commands.json").write_text(
+        json.dumps([{"directory": str(tmp_path), "file": "native.i", "arguments": args}])
+    )
+    result = invoke(tmp_path)
+    assert result["exit_code"] == 1, result
+    assert result["coverage"]["providers"] == 3
+    assert any(f["path"] == "param[0].status" for f in result["findings"])
+    assert any(f["code"] == "FEATURE_CONFIG" for f in result["findings"])
+
+
+@pytest.mark.parametrize("mutation", [None, "short"])
+def test_preprocessed_text_compiled_as_c_matches_plain_records(tmp_path, mutation):
+    build_sample(tmp_path, mutation)
+    guest = tmp_path / "guest.c"
+    guest.write_text("#include <stddef.h>\n" + guest.read_text())
+    build_guest(guest, tmp_path, "wasm32")
+    plain = invoke(tmp_path)
+    generated = tmp_path / "app_gen.i"
+    subprocess.run(
+        ["/opt/wasi-sdk/bin/clang", "--target=wasm32", "-E", guest, "-o", generated],
+        check=True,
+    )
+    build_guest(generated, tmp_path, "wasm32", "-Oz", "-flto", "-x", "c")
+    result = invoke(tmp_path)
+    assert result["exit_code"] == plain["exit_code"] == int(mutation == "short"), result
+    assert result["coverage"]["records_checked"] == 2
+    assert {i["field"]: i["records"] for i in result["imports"]} == {
+        i["field"]: i["records"] for i in plain["imports"]
+    }
+    if mutation:
+        assert any(f["path"] == "param[0].status" for f in result["findings"])
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+@pytest.mark.parametrize("explicit_c", [False, True])
+def test_preprocessed_native_cannot_silently_lose_feature_configuration(
+    tmp_path, compiler, explicit_c
+):
+    from utils.compiler.discovery import read_units
+    from utils.checks.bindings import providers
+
+    build_sample(tmp_path)
+    source = tmp_path / "native.c"
+    source.write_text("#define WASM_ENABLE_REF_TYPES 1\n" + source.read_text())
+    generated = tmp_path / "native.i"
+    subprocess.run(
+        [
+            compiler,
+            "-I" + str(ROOT / "core/iwasm/include"),
+            "-E",
+            str(source),
+            "-o",
+            str(generated),
+        ],
+        check=True,
+    )
+    arguments = [
+        compiler,
+        *(["-x", "c"] if explicit_c else []),
+        "-c",
+        str(generated),
+        "-o",
+        "native.o",
+    ]
+    (tmp_path / "compile_commands.json").write_text(
+        json.dumps([{"directory": str(tmp_path), "file": str(generated), "arguments": arguments}])
+    )
+    rows, errors = providers(read_units(tmp_path, "native"))
+    assert len(rows) == 3
+    assert any(f["code"] == "FEATURE_CONFIG" and "native.i" in f["message"] for f in errors)
+
+
+def test_lost_reference_configuration_cannot_become_a_signature_mismatch():
+    from utils.checks.bindings import _features
+    from utils.checks.signatures import check_wrapper
+
+    diagnostics = []
+    features = _features(
+        [{"source": "native.i", "feature_macros": {}, "feature_macros_lost": True}], diagnostics
+    )
+    registration = {"signature": "(r)i", "features": features, "function": None}
+    errors = check_wrapper(registration)
+    assert any(f["code"] == "FEATURE_CONFIG" for f in errors)
+    assert not any(f["status"] == "mismatch" for f in errors)
+    registration["features"] = {"reference_types": False}
+    assert any(f["status"] == "mismatch" for f in check_wrapper(registration))
+
+
+def test_unresolved_feature_macro_cannot_become_a_signature_mismatch():
+    from utils.checks.bindings import _features
+    from utils.checks.signatures import check_wrapper
+
+    diagnostics = []
+    features = _features(
+        [{"source": "native.c", "feature_macros": {"WASM_ENABLE_REF_TYPES": None}}], diagnostics
+    )
+    errors = check_wrapper({"signature": "(r)i", "features": features, "function": None})
+    assert any(f["code"] == "FEATURE_CONFIG" for f in errors)
+    assert not any(f["status"] == "mismatch" for f in errors)
