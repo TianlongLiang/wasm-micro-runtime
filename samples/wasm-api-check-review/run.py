@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Reproduce the checker review items with a dummy SDK, without running app code."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from utils.build import HERE
+from utils.scenarios import run_scenarios
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wasi-cc", default="/opt/wasi-sdk/bin/clang")
+    parser.add_argument("--native-cc", default=shutil.which("clang") or "clang")
+    parser.add_argument("--ccac", default=os.environ.get("CCAC"),
+                        help="optional MetaWare ccac for C8")
+    parser.add_argument("--build", type=Path, default=HERE / "build",
+                        help="build directory, reused without deleting existing files")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="print the full checker reports")
+    options = parser.parse_args(argv)
+    try:
+        results, reports = run_scenarios(options.build.resolve(), options.wasi_cc,
+                                         options.native_cc, options.ccac)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(error, file=sys.stderr)
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            print(error.stderr, file=sys.stderr)
+        return 2
+    for result in results:
+        print(f"{result['state']:<10} {result['id']:<10} {result['title']}")
+        if result["state"] == "CHANGED" or options.verbose:
+            print("           observed:", json.dumps(result["observed"]))
+    if options.verbose:
+        print(json.dumps(reports, indent=2))
+    # FIXED and OK are expected outcomes as the checker improves.
+    return int(any(r["state"] == "CHANGED" for r in results))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

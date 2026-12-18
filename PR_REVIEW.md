@@ -98,3 +98,400 @@ Both CMake targets fail on either nonzero result. Use the CLI with `--format jso
 - The checker supports C guests targeting wasm32. Native discovery supports Clang and compatible GCC builds. [Experimental MetaWare ARC support](test-tools/struct-layout-checker/README.md#metaware-arc-and-windows-build-paths) uses the recorded compiler for preprocessing and measurements and a compatible Clang data model for parsing.
 - A separate native record definition can produce `PRIVATE_RECORD_COPY` even if its layout currently matches. The checker still compares the fields. The layout-only command cannot enumerate extra native fields that occupy padding.
 - Union comparisons cover member layouts. Active member selection, buffer bounds, pointer lifetimes, dynamic plugins and the freshness of the supplied builds remain outside scope. Narrow integer parameters on unsupported calling conventions and ambiguous pointer roles stay unverified.
+
+## Review of the squashed branch
+
+This section reviews the six commits `e14f7458..e42620b1` against an earlier review of this checker. That review listed sixteen findings and ten enhancements, E1–E10. This review combined a code review of the extractor and the Python checks, the test suite, both existing samples and a run on a production firmware and its Wasm SDK. A [dummy SDK](samples/wasm-api-check-review/README.md) with neutral names reproduces every new item, so the items can be checked without access to that code base.
+
+### Verdict
+
+Keep the design and the branch. Every earlier item is fixed or much improved. The suite passes: 387 passed and 1 skipped with LLVM 18. On the firmware, the checker now uses the unchanged release commands on both sides and checks 19 apps in one run in about two minutes. It measures the real defect from the earlier review as a layout difference.
+
+The checker is not ready to gate a build yet. On the unchanged firmware, one common registration-loop shape (C1) leaves the firmware's own providers unresolved. Private record copies, which the checker now follows, give false mismatches when their enumerators use another prefix (V5). There are two soundness holes (V1, V2) and two ways to get a false `MISSING_PROVIDER` (V3, V4).
+
+Fix V1–V5, C1 and C8 before the checker gates a build. Then fix P1–P4 and the coverage items.
+
+### Status of the earlier items
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| E1. Generated, already preprocessed guest sources compiled with `-x c` | Fixed for `clang -E` output with line markers | On the firmware, 1,264 guest records were probed from message-ID logging sources. Output from `clang -E -P` still fails ([C7](#c7-generated-sources-without-line-markers)). |
+| E2. Registration loops of the usual shape | Mostly fixed | Locals declared before the loop, an assigned count, a `count &&` guard, `goto`, `return 0` and `break` exits, and enum, `sizeof` and Zephyr `ARRAY_SIZE` bounds resolve, also under `ccac`. Unsafe variants stay dynamic. A logging macro in the failure branch and several harmless variants also stay dynamic ([C1](#c1-more-registration-loop-shapes)). |
+| E3. WAMR forwarders recognized by meaning, not by path | Fixed | The checker ran from another WAMR checkout than the firmware's copy. A project forwarder called with constants resolves. Some variants do not ([C10](#c10-more-forwarder-shapes)). |
+| E4. A `void *` parameter cast to a record | Fixed for explicit casts | The cast record is compared, and `PRIVATE_RECORD_COPY` names the copy. Implicit conversions ([C2](#c2-implicit-conversions-of-erased-pointers)) and scalar pointees ([C3](#c3-conversions-to-scalar-pointer-types)) are not followed. A cast whose result is passed on as `void *` is trusted ([V2](#v2-a-cast-is-trusted-when-its-result-is-passed-on-as-void-)). |
+| E5. Unions | Fixed for named unions | 29 union cases and the firmware's event record pass. Anonymous unions stay unsupported ([C5](#c5-anonymous-unions)). |
+| E6. Reviewed waivers | Fixed | One entry accepted the same embedded-address finding in all 19 apps. Unused, duplicate and malformed entries are reported. Findings without an import cannot be waived ([P4](#p4-feature_config-cannot-be-waived)). |
+| E7. Exit 1 whenever a mismatch exists | Fixed | This also holds across modules and over waiver errors. |
+| E8. Several apps in one run | Fixed | 19 apps took 2 min 5 s and 635 MB in one run. The earlier version needed about 70 s per app. Reports stay separate, and a broken app does not affect the others. |
+| E9. Calls introduced by the compiler | Fixed | The `env.calloc` import that LTO creates from `malloc` and `memset` verifies against libc-builtin. |
+| E10. Smaller items | Fixed, except as noted | A `_Bool` bitfield with a declared width other than 1 is rejected. The earlier example does not compile with Clang or GCC. Path maps match drive letters case-insensitively, keep `-D` values, map `-idirafter`, `-isysroot` and `-B`, and decode Windows quoting. Bitfield probes pass under `-Wconversion -Wsign-conversion -Werror`. `ccac` discovery accepts a `__CCAC__` without a value and isolates a failed wrapper measurement. `-save-stats` is dropped and `-save-temps` is rejected, but Clang's double-dash spellings pass through ([P3](#p3-clang-double-dash-side-outputs-leak-into-the-build-directory)). Helper validation is documented as representation evidence only. |
+| Findings 1–16 | Fixed | LTO (1), the `ccac` route (2), the WASI socket signatures (3), target selection (4), facades with float arguments or a local result (5, 6), libc and variadic imports (7, 8), table-driven registration (9), release side outputs (11), bitfields and anonymous structs (12), helper evidence (13), the shared heap (14), duplicate raw declarations (15) and generated sources (16) work. Narrow integer parameters (10) stay unverified outside Linux x86-64, as documented. |
+
+### Evaluation on an embedded firmware and Wasm SDK
+
+The guest side has 19 apps in one CMake tree, built with wasi-sdk, `-Oz -flto -fstack-usage` and message-ID logging. In that logging mode, a build step preprocesses each app source, replaces every log format string with a numeric ID and compiles the generated file with `-x c`. The native side is a Zephyr application built with MetaWare `ccac` for ARCv2 HS. Its compilation database was generated on Windows and used unchanged, with `--native-target` and `--native-path-map`. The local `ccac` is an older release than the one named in the database. The checker ran from this branch, not from the firmware's own copy of WAMR.
+
+| Run | Result |
+| --- | --- |
+| `lint`, unchanged firmware | Exit 2 with 54 providers. The firmware's registration loop gives `PROVIDER_DYNAMIC`, because its failure branch logs through a macro ([C1](#c1-more-registration-loop-shapes)). |
+| `check`, 19 apps, unchanged firmware | 42 of 287 imports verified. The other 245 are unverified because the registrations are incomplete. |
+| `lint`, the loop's log statement removed or moved into a function | 160 providers. No signature mismatch. Eight narrow wrapper parameters stay unverified. |
+| `check`, 19 apps in one run, same change | 218 imports verified, 22 mismatches and 47 unverified. 1,264 guest records probed and 38 record comparisons. |
+| The same run with one waiver entry | 19 findings waived. Six apps exit 0. |
+| One app built without message-ID logging | `MISSING_PROVIDER` for the log import. This is correct, because the guest and native configurations differ. `env.calloc` verifies. |
+| One native service's wrappers rewritten with explicit casts | The four imports blocked by C2 are now compared. Three give more renamed-enumerator mismatches ([V5](#v5-renamed-enumerators-in-a-private-copy-give-a-false-mismatch)). One stops at anonymous unions ([C5](#c5-anonymous-unions)) and gets a path-spelling warning ([P2](#p2-the-same-header-reached-through-different-paths)). |
+
+The 22 mismatches:
+
+| Imports | Cause | Verdict |
+| ---: | --- | --- |
+| 6 | A wrapper casts a byte pointer to a private, unpacked copy of a packed shared record. The checker reports alignment 1 for the guest and 4 for the native copy. | Real. This is the defect from the earlier review, now measured instead of reported as a category mismatch. |
+| 15 | Wrappers cast `void *` to a native service's copies of shared records. The enumerators use another prefix with the same values. One record also has two plain `char` arrays. | False for the enumerators ([V5](#v5-renamed-enumerators-in-a-private-copy-give-a-false-mismatch)). Correct but unhelpful for `char` ([P1](#p1-plain-char-signedness-needs-its-own-finding)). |
+| 1 | An app declares an import by hand under the wrong module. | Real. The firmware's existing import check also catches it. |
+
+The 47 unverified imports:
+
+| Imports | Cause | Item |
+| ---: | --- | --- |
+| 19 | A record field holds a guest address that the native side forwards unchanged. | Intended. One waiver entry covers it. |
+| 14 | A `void *` parameter converted implicitly to a record pointer. | [C2](#c2-implicit-conversions-of-erased-pointers) |
+| 8 | Narrow native wrapper parameters. | Finding 10, a code change in the firmware |
+| 5 | A pointer parameter that the production configuration does not use. | [C4](#c4-unused-pointer-parameters) |
+| 1 | A `void *` parameter converted to a scalar pointer type. | [C3](#c3-conversions-to-scalar-pointer-types) |
+
+### New items
+
+| ID | Severity | Summary | Sample |
+| --- | --- | --- | --- |
+| [V1](#v1-a-changed-getter-table-is-verified-against-the-original-wrapper) | Unsound | A table returned by a getter and changed before registration is verified against the original wrapper. | Yes |
+| [V2](#v2-a-cast-is-trusted-when-its-result-is-passed-on-as-void-) | Unsound | A record cast is trusted when its result is passed on as `void *`. | Yes |
+| [V3](#v3-registration-through-a-function-outside-the-database) | False mismatch | Registration through a function outside the database gives `MISSING_PROVIDER`. | Yes |
+| [V4](#v4-a-native-selection-without-registrations-gives-exit-1) | False mismatch | A native selection without registrations gives `MISSING_PROVIDER` for every import. | Yes |
+| [V5](#v5-renamed-enumerators-in-a-private-copy-give-a-false-mismatch) | False mismatch | Renamed enumerators in a private copy give `LAYOUT_ENUM`. | Yes |
+| [V6](#v6-a-union-parameter-with-a-converted-member) | False mismatch, rare | A union parameter whose member the wrapper converts gives `LAYOUT_TYPE`. | No |
+| [P1](#p1-plain-char-signedness-needs-its-own-finding) | Noise | Plain `char` signedness differs between wasm32 and Arm or ARC. | Yes |
+| [P2](#p2-the-same-header-reached-through-different-paths) | Noise | The same header reached through `..` gives `PRIVATE_RECORD_COPY`. | Yes |
+| [P3](#p3-clang-double-dash-side-outputs-leak-into-the-build-directory) | Side effect | Clang's `--save-temps` leaves probe files in the build directory. | Yes |
+| [P4](#p4-feature_config-cannot-be-waived) | Blocks exit 0 | `FEATURE_CONFIG` on preprocessed native inputs cannot be waived. | No |
+| [C1](#c1-more-registration-loop-shapes) | Blocks the firmware | A logging macro in the loop's failure branch disables the loop. | Yes |
+| [C2](#c2-implicit-conversions-of-erased-pointers) | Coverage | Implicit `void *` conversions are not followed. | Yes |
+| [C3](#c3-conversions-to-scalar-pointer-types) | Coverage | Conversions to scalar pointer types are not followed. | Yes |
+| [C4](#c4-unused-pointer-parameters) | Coverage | An unused pointer parameter stays unverified. | Yes |
+| [C5](#c5-anonymous-unions) | Coverage | Anonymous unions are not measured. | Yes |
+| [C6](#c6-a-facade-that-passes-the-size-of-a-scalar-pointee) | Coverage | A facade that passes `sizeof` of a scalar pointee is not recognized. | Yes |
+| [C7](#c7-generated-sources-without-line-markers) | Coverage | Generated sources without line markers fail every probe. | Yes |
+| [C8](#c8-ccac-prints-its-banner-into-preprocessed-output) | Breaks `ccac` | `ccac -E` without `-Hnocopyr` prints a banner that Clang parses. | With `--ccac` |
+| [C9](#c9-ccac-getter-counts-held-in-a-local) | Coverage, regression | A `ccac` getter that returns its count through a local is unresolved. | No |
+| [C10](#c10-more-forwarder-shapes) | Coverage | Chained and some typed forwarders are not recognized. | No |
+| [C11](#c11-cmake-targets-cannot-pass-the-options-a-firmware-needs) | Integration | The CMake targets cannot pass target, waiver or path-map options. | No |
+
+Run the [review sample](samples/wasm-api-check-review/README.md) from the repository root. Each item prints `REPRODUCED` today and `FIXED` once the proposed change lands.
+
+```sh
+cd samples/wasm-api-check-review
+python3 run.py --wasi-cc /opt/wasi-sdk/bin/clang --native-cc clang-18
+```
+
+#### V1. A changed getter table is verified against the original wrapper
+
+```c
+/* native/register_patch.c */
+NativeSymbol *natives;
+uint32_t count = get_port_natives(&natives);
+
+/* Select an implementation at startup. Entry 1 is demo_app_port_get_name. */
+natives[1].func_ptr = (void *)port_get_name_v2;   /* takes another record */
+if (!wasm_runtime_register_natives("port", natives, count))
+    return false;
+```
+
+The checker verifies `demo_app_port_get_name` against `port_get_name`, but WAMR calls `port_get_name_v2`. A write through a named table makes that table dynamic. A write through the pointer returned by a getter does not, because `touchedTable` and `tableName` in `native.cpp` ignore getter aliases. Two related paths are also missed:
+
+- A defined helper that is not a forwarder can change the table it receives. `_registrations` in `bindings.py` looks up only named tables.
+- `VisitCallExpr` returns for a call through a function pointer before it visits the arguments. A table passed to such a call is not marked, and a registration made through it is invisible. On its own, such a registration gives a false `MISSING_PROVIDER`.
+
+**Fix.** Treat a pointer obtained from a getter like the named table it aliases. Any write through it, or any escape to a function that is not a proven forwarder, makes the table dynamic. Treat a table passed to an indirect call as escaped. Treat a registration call through a function pointer as unresolved.
+
+#### V2. A cast is trusted when its result is passed on as `void *`
+
+```c
+/* native/port.c */
+int port_submit(wasm_exec_env_t exec_env, void *info, uint32_t size)
+{
+    if (!info || size != sizeof(demo_frame_info_t))
+        return -1;
+    return svc_store((const demo_frame_info_t *)info, size);   /* svc_store(const void *, uint32_t) */
+}
+```
+
+The checker compares the guest record with `demo_frame_info_t` and verifies the import. The cast has no effect: `svc_store` receives `const void *` and reads the buffer with another layout. The same happens when a validating helper reads the pointer as another record, or when `memcpy` copies from the typed local into another record.
+
+**Fix.** Count a record cast only when every use of its value keeps the record type: member access, dereference, a local of the same type used the same way, or an argument whose parameter has that record pointer type. A conversion back to `void *`, to a character pointer or to another record pointer makes the parameter unverified. Treat a cast inside a validating helper the same way.
+
+#### V3. Registration through a function outside the database
+
+```c
+/* native/register_extern.c: sdk_register_module comes from a prebuilt library. */
+bool sdk_register_module(const char *name, NativeSymbol *natives, uint32_t count);
+
+NativeSymbol *natives;
+uint32_t count = get_port_natives(&natives);
+
+if (!sdk_register_module("port", natives, count))
+    return false;
+```
+
+With a named table, this gives `PROVIDER_UNRESOLVED`. With a table from a getter, the call is dropped without a finding, because `_registrations` in `bindings.py` checks only `call["table"]`. The registrations then count as complete, and every import of the module becomes `MISSING_PROVIDER`, exit 1.
+
+**Fix.** Report `PROVIDER_UNRESOLVED` for an unresolved helper whenever it receives a table or a getter result.
+
+#### V4. A native selection without registrations gives exit 1
+
+If the native selection contains no registration at all, every import becomes `MISSING_PROVIDER` and the run exits 1. Before this branch it exited 2. `_audit` in `audit.py` adds `NO_COVERAGE` "no static native providers", and `_check_module` does not count `NO_COVERAGE` as incomplete registrations. The usual cause is a wrong `--native-target` or a missing registration file, not a missing provider.
+
+**Fix.** Treat zero providers as incomplete registrations.
+
+#### V5. Renamed enumerators in a private copy give a false mismatch
+
+```c
+/* shared/port_types.h, included by the guest */
+typedef enum { DEMO_PORT_SLOW = 0, DEMO_PORT_FAST = 1 } demo_port_speed_t;
+
+/* native/svc_types.h, the native service's own copy */
+typedef enum { SVC_PORT_SLOW = 0, SVC_PORT_FAST = 1 } svc_port_speed_t;
+```
+
+Since the checker follows casts to private copies (E4), it compares their enumerators by name. A copy that uses its own prefix always gives `LAYOUT_ENUM`, although the widths and values agree. On the firmware, this caused all 15 mismatches of one native service.
+
+**Fix.** When the two enum types are separate definitions, remove from each type the longest common prefix of its enumerator names that ends in `_`. Pair the enumerators by the remaining suffix. Verify if the width, the signedness and the value of every pair agree. Report a mismatch if a value, the width or the signedness differs. Report unverified if the values agree but the suffixes cannot be paired. In the example, both sides reduce to `SLOW` and `FAST`. On the firmware, this rule paired all 19 renamed enum fields, with 2 to 24 enumerators each, and every value agreed.
+
+#### V6. A union parameter with a converted member
+
+```c
+/* guest */
+typedef union { uint32_t value; char *ptr; } demo_arg_t;
+/* native */
+typedef union { uint32_t value; uint32_t ptr; } demo_arg_t;
+/* wrapper, registered as "(*)i" */
+char *text = wasm_runtime_addr_app_to_native(inst, arg->ptr);
+```
+
+The same members in a struct verify, because the checker accepts a guest pointer field that the wrapper converts as an application offset. In a union they give `LAYOUT_TYPE`, because `compare.py` disables the offset rule for union members.
+
+**Fix.** Apply the embedded-offset rule to union members as to struct fields.
+
+#### P1. Plain `char` signedness needs its own finding
+
+Plain `char` is signed on wasm32 and x86, and unsigned by default on Arm, AArch64 and ARC. A `char` array in a shared record therefore gives `LAYOUT_SIGNEDNESS` on those native targets, although both sides compile the same declaration. The finding is correct, because values above 127 differ. But it appears on every text field, gives no cause, and a waiver cannot accept a mismatch. On the firmware, it affected two name fields in five apps.
+
+**Fix.** When both sides declare plain `char`, report a dedicated code such as `CHAR_SIGNEDNESS`. Name the remedies in the message: build the guest with `-funsigned-char` to match the native target, or use `unsigned char` or `uint8_t` in shared records. Report it once per record, not once per import. Consider an unverified status for `char` arrays, which usually hold text or bytes, while scalar `char` fields stay mismatches.
+
+#### P2. The same header reached through different paths
+
+`check_memory` in `contracts.py` decides that a record is a separate copy when the location strings differ. The same header reached as `app/../../sdk/include/types.h` on the native side and as `sdk/cmake/../include/types.h` on the guest side gives `PRIVATE_RECORD_COPY`. CMake often produces such paths. On the firmware, one wrapper rewritten with an explicit cast got this warning for the shared definition. The sample adds `-I native/../shared` before the usual include path.
+
+**Fix.** Compare the resolved real paths, after path mapping, together with the line and column.
+
+#### P3. Clang double-dash side outputs leak into the build directory
+
+`commands.py` drops `-save-stats` and rejects `-save-temps`, each with its `=` forms. Clang also accepts `--save-temps` and `--save-stats`. These spellings pass through, and the probe compiles leave `wamr_probe_<hex>.bc`, `.i`, `.s` or `.stats` in the build directory of the recorded command. GCC 15's `-fdiagnostics-set-output=` also passes through. It was not tested.
+
+**Fix.** Normalize the double-dash spellings before filtering. Consider dropping `-save-temps` instead of rejecting it, because it does not change the generated code.
+
+#### P4. `FEATURE_CONFIG` cannot be waived
+
+A preprocessed native input loses WAMR's feature macros, and the checker adds one `FEATURE_CONFIG` finding without an import. Waivers require an import, so a native build that compiles generated `.i` files can never exit 0. This happens even when no registration uses an `r` (externref) signature, which `signatures.py` already checks for each registration.
+
+**Fix.** Attach the finding to the registrations whose signatures depend on the lost macros, or drop it when none do.
+
+#### C1. More registration loop shapes
+
+```c
+#define DEMO_LOG_ERR(...)                          \
+    do {                                           \
+        if (demo_log_level >= 1)                   \
+            demo_log_write(__func__, __VA_ARGS__); \
+    } while (0)
+
+for (uint32_t i = 0; i < MOD_NUM; i++) {
+    const char *name = modules[i].name;
+
+    count = modules[i].get_natives(&natives);
+    if (count && !wasm_runtime_register_natives(name, natives, count)) {
+        DEMO_LOG_ERR("cannot register %s", name);
+        goto fail;
+    }
+}
+```
+
+Before the final exit, the loop matcher accepts only direct calls whose arguments are the module name or string literals. Logging macros, including Zephyr's `LOG_ERR`, expand to a statement block, so the whole loop gives `PROVIDER_DYNAMIC`. On the firmware, this one line hid 106 of the 160 providers. These shapes also stay dynamic:
+
+- `return -1;` or `return;` as the exit;
+- log arguments other than the name;
+- the index declared before the loop;
+- `modules[i].name` passed directly to the registration;
+- `NativeSymbol *natives = NULL;` inside the loop;
+- a `size_t` count, `== false`, or `i != MOD_NUM`;
+- rows of `{name, table, count}` without a getter;
+- a forwarder called inside the loop.
+
+**Fix.** Before the final exit of the failure branch, accept any statements that do not register natives, directly or through a function in the selection, do not assign the index or the registration operands, contain no label, and do not jump back into the loop. These statements run only after a failed registration, and the loop is left in every case. Accept any `return` as an exit. Accept the variants above when they do not change which modules are registered.
+
+**Workaround.** Move the logging into a function that takes the module name. On the firmware, this resolved all 160 providers.
+
+#### C2. Implicit conversions of erased pointers
+
+```c
+int port_open(wasm_exec_env_t exec_env, void *cfg, uint32_t size)
+{
+    const demo_frame_info_t *info = cfg;   /* implicit conversion */
+    ...
+}
+
+int port_read_info(wasm_exec_env_t exec_env, void *out, uint32_t size)
+{
+    ...
+    return svc_read_info(out);             /* svc_read_info(demo_frame_info_t *) */
+}
+```
+
+Only `VisitCStyleCastExpr` in `memory.cpp` records a cast. The two implicit forms above are idiomatic C and give `MEMORY_ROLE` "Erased native pointee has no single observed record type". With explicit casts (`-DDEMO_EXPLICIT_CASTS` in the sample), all three wrappers of this kind verify. On the firmware, this covered 14 unverified imports.
+
+**Fix.** Treat the implicit conversion from `void *` to a record pointer, in a local's initializer and in a call argument, like an explicit cast. Apply the same single-type rule and the V2 rule.
+
+#### C3. Conversions to scalar pointer types
+
+A wrapper that receives `const void *` and passes it on as `const int16_t *` stays unverified, even with explicit casts. Record casts are limited to record pointees.
+
+**Fix.** Accept scalar pointee types, and compare their size, alignment and signedness with the guest's.
+
+#### C4. Unused pointer parameters
+
+```c
+int port_set_rate(wasm_exec_env_t exec_env, void *rate, uint32_t size)
+{
+#ifdef DEMO_PORT_HAS_RATE
+    ...
+#else
+    return 0;
+#endif
+}
+```
+
+In the selected configuration, the native side does not access the memory, so there is no layout to compare. The checker reports `MEMORY_ROLE` unverified. On the firmware, this affected five imports.
+
+**Fix.** Verify a pointer parameter that has no use in the compiled body, and state in the report that the native side does not access the pointee.
+
+#### C5. Anonymous unions
+
+```c
+typedef struct {
+    uint32_t kind;
+    union {
+        struct { uint8_t addr; uint8_t speed; } i2c;
+        struct { uint32_t hz; uint8_t mode; } spi;
+    };
+} demo_bus_cfg_t;
+```
+
+The record gives `LAYOUT_UNSUPPORTED` "Promoted anonymous union members need independent union layout evidence". On the firmware, the records of two imports contain anonymous unions.
+
+**Fix.** Measure each promoted member through the enclosing record with `offsetof`, `sizeof` and `_Alignof` on the member. Check that all members of one anonymous union share one offset. Compare each member recursively, and compare the offset of the next field and the size of the enclosing record.
+
+#### C6. A facade that passes the size of a scalar pointee
+
+```c
+static inline int demo_app_port_set_gain(const uint32_t *gain)
+{
+    return (int)demo_port_set_gain((int32_t)(uintptr_t)gain, (int32_t)sizeof(*gain));
+}
+```
+
+`records.cpp` accepts an extra `sizeof` argument only for a record pointee, so this facade is not recognized, and the checker falls back to the raw import.
+
+**Fix.** Accept any complete object type as the pointee.
+
+#### C7. Generated sources without line markers
+
+E1 detects preprocessed text by its `# 1 "` line markers. A generator that runs `clang -E -P`, or that emits `#line` directives, produces text without them. The probe then includes `stddef.h` a second time, and every record fails with `LAYOUT_EVIDENCE`. With two units of which one lacks markers, the false "conflicting guest C declarations" from the earlier review comes back. A native `-P` input also loses its feature macros without a `FEATURE_CONFIG` finding.
+
+**Fix.** `probe.py` already has a prelude without headers for marked input. It uses `__builtin_offsetof` and `(char)-1` instead of `offsetof` and `CHAR_MIN`. Use it for every input. Every record probe already needs GNU builtins such as `__builtin_classify_type`.
+
+#### C8. `ccac` prints its banner into preprocessed output
+
+```text
+$ ccac -E demo.c
+DesignWare ARC C/C++ Compiler W-2024.09 (build 002) (LLVM 17.0.7)
+(c) Copyright 2013-2024 Synopsys Corporation
+# 1 "demo.c"
+```
+
+Without `-Hnocopyr`, `ccac -E` writes its banner to standard output. Clang then parses the banner as C, and the run ends with `INPUT` "unknown type name 'DesignWare'". The firmware's commands contain `-Hnocopyr`, so the firmware run was not affected. With a stock driver, two of the three `ccac` scenarios of the [embedded SDK sample](samples/wasm-api-check-findings/README.md#test-metaware-ccac-manually) fail.
+
+**Fix.** Add `-Hnocopyr` to the checker's own `ccac -E` and `-dM` runs, or drop all text before the first line marker.
+
+#### C9. `ccac` getter counts held in a local
+
+```c
+uint32_t get_port_natives(NativeSymbol **natives)
+{
+    uint32_t n = sizeof(port_natives) / sizeof(port_natives[0]);
+
+    *natives = port_natives;
+    return n;
+}
+```
+
+Under `ccac`, a count must not depend on the layout. The earlier version followed the local `n` to its initializer. This branch does not. It sets `count_needs_layout` and reports the getter as unresolved.
+
+**Fix.** Resolve locals that are assigned once before the portability test.
+
+#### C10. More forwarder shapes
+
+These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
+
+- a forwarder that calls another forwarder;
+- a module parameter typed `char *` instead of `const char *`, because the parameter types must match exactly;
+- a forwarder that returns `void` and discards the result with a `(void)` cast.
+
+**Fix.** Resolve forwarder chains, compare parameter types without qualifiers, and accept forwarders that return nothing.
+
+#### C11. CMake targets cannot pass the options a firmware needs
+
+`check_wamr_api` and `check_wamr_layout` pass one `--wasm`, an optional `--guest-db` and the build directory as `--native-db`. The firmware run needed `--native-target`, one `--guest-target` per app, `--waivers`, `--native-path-map` and `--format json`. A firmware built on Windows also cannot run the Linux extractor in its own build.
+
+**Fix.** Add a list variable, for example `WAMR_API_ARGS`, and append it to both commands. Document a separate Linux CI step for builds hosted elsewhere.
+
+#### Documentation and smaller items
+
+- The [checker README](test-tools/struct-layout-checker/README.md) says that the loop's failure path may log the module name. This holds only for a direct call (C1).
+- The checker README wraps paragraphs across lines. The other Markdown files use one line per paragraph.
+- `tests/compiler/test_imports.py` fails when `wat2wasm` is not on `PATH`. It should be skipped.
+- The `WAMR_API_EXTRACTOR` override in `llvm.py` is not documented.
+- The `layout` compiler requirements do not mention `__builtin_classify_type`, which every record probe now uses.
+- The JSON shape changes with a second `--wasm`: `imports` moves into `modules`, and the coverage of each module has no `native_records_probed`. `version` stays 1. A native input error in a multi-app run returns a flat report without `modules`. The `waived` key appears only with `--waivers`.
+- `layout --wasm a --wasm b` reports the `--guest-target` pairing error instead of "layout requires exactly one --wasm".
+- An exception outside the handled input errors escapes as a traceback with exit 1, which reads as a mismatch.
+- Native findings are copied into every module, so one unresolved registration makes every app exit 2. This is correct, but the README should say so.
+- Probe compiles and extractor runs time out after 120 s. A large preprocessed unit on a slow file system can reach this limit.
+- With `-Werror`, Clang's `-Wassign-enum` breaks probes of enum bitfields, and `-Wmissing-variable-declarations` breaks every probe.
+- Case folding in path maps can change the length of a prefix, for example with `ß`.
+- In `ccac` builds, `__builtin_choose_expr`, `_Generic` and array extents computed from `sizeof` can hide a layout-dependent count from `portableCount`. This is unlikely in real code.
+
+### Pipeline integration, updated
+
+1. **Guest database.** Configure the release guest tree with `CMAKE_EXPORT_COMPILE_COMMANDS=ON`. No side build is needed. Keep the outputs of the extra configure in its own build directory. A guest SDK configure can also regenerate ignored files inside its source tree, so run it in CI and not in a developer's tree.
+2. **Native database.** Use the firmware's own database with `--native-target` and `--native-path-map`. The checker can run from any WAMR checkout. Keep `-Hnocopyr` in `ccac` commands until C8 is fixed.
+3. **One invocation.** Pass every app with `--guest-target` and `--wasm`, and use `--format json`.
+4. **Waivers.** Keep a reviewed waiver file for intended embedded addresses.
+5. **Gate.** After V5, fail on exit 1. After C1–C5 and the firmware's own fixes, also fail on exit 2.
+6. **Where to run.** For a firmware built on Windows, run the checker as a separate Linux CI step until C11 is fixed.
+
+After these items, the remaining unverified results on the firmware would be the waived addresses and its narrow wrapper parameters. The hand-written layout asserts can then be removed for every record that `check` or `--shared-header` measures.
+
+### How this review was checked
+
+- The suite passed with LLVM 18 and `wat2wasm` on `PATH`: 387 passed and 1 skipped. `lint` on WAMR's Linux build found 262 providers and no findings.
+- The [embedded SDK sample](samples/wasm-api-check-findings/README.md) passed all 11 standard scenarios. With a stock `ccac`, two of its three MetaWare scenarios failed (C8). With `-Hnocopyr` added through a wrapper script, all three passed.
+- The [review sample](samples/wasm-api-check-review/README.md) reproduces 18 items and passes 7 controls with Clang 18 as the native compiler, including C8 with `ccac`. With GCC, all items except P3 reproduce.
+- Two separate reviews covered the extractor and the Python checks. Every unsound or false-mismatch item above was reproduced.
