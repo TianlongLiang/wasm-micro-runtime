@@ -3,6 +3,7 @@
 from ..compiler.path_mapping import source_position
 from ..reporting.findings import finding
 from .compare import compare_record
+from .signatures import registration_signature
 
 SCALAR_KINDS = {"int", "float", "enum", "bool"}
 
@@ -15,12 +16,6 @@ def _scalar_record(typ, endian):
         "endian": endian,
         "fields": [{"name": "value", "offset": 0, "type": typ}],
     }
-
-
-def _codes(signature):
-    if not isinstance(signature, str) or ")" not in signature:
-        return []
-    return list(signature[1 : signature.index(")")])
 
 
 def _check_length(mapping, index, codes, native, guest, add):
@@ -58,55 +53,102 @@ def _byte_pointer(typ, allow_void):
     )
 
 
-def _roles(nparams, gparams, codes, evidence):
-    """Use compiler body observations and WAMR byte-length signatures.
-
-    Conflicting observations remain unresolved. Typed record and scalar
-    declarations always retain their layout checks.
-    """
-    observations = {}
-    for item in evidence:
-        if "param" in item and item.get("kind") != "typed_reinterpretation":
-            observations.setdefault(item["param"], []).append(item)
-    result = {}
-    for index, (nt, gt) in enumerate(zip(nparams, gparams)):
-        mapping = None
-        if codes[index : index + 2] == ["*", "~"] and all(_byte_pointer(t, True) for t in (nt, gt)):
-            mapping = {"kind": "buffer", "length_param": index + 1, "units": "bytes"}
-        candidates = observations.get(index, [])
-        if any(c.get("kind") == "record_cast" for c in candidates):
-            # A byte length alone cannot supersede a typed access.
-            mapping = None
-        if candidates and all(c == candidates[0] for c in candidates):
-            candidate = candidates[0]
-            kind = candidate.get("kind")
-            if kind == "buffer" and all(_byte_pointer(t, True) for t in (nt, gt)):
-                mapping = candidate
-            elif kind == "unused_pointer" and all(t.get("kind") == "pointer" for t in (nt, gt)):
-                mapping = candidate
-            elif kind == "opaque_handle" and all(
-                t.get("kind") == "pointer" and t.get("pointee", {}).get("kind") == "void"
-                for t in (nt, gt)
-            ):
-                mapping = candidate
-            elif kind == "record_array" and all(
-                t.get("pointee", {}).get("kind") == "record" for t in (nt, gt)
-            ):
-                mapping = candidate
-            elif (
-                kind == "offset"
-                and nt.get("kind") == "int"
-                and nt.get("size") == 4
-                and gt.get("kind") == "pointer"
-                and gt.get("size") == 4
-            ):
-                mapping = candidate
-        if mapping:
-            result[index] = mapping
-    return result
+def _role(native, guest, codes, index, observations):
+    """Use consistent body evidence before falling back to the *~ byte contract."""
+    pair = native, guest
+    byte_buffer = all(_byte_pointer(t, True) for t in pair)
+    if observations and all(item == observations[0] for item in observations):
+        item = observations[0]
+        kind = item.get("kind")
+        if kind == "buffer" and byte_buffer:
+            return item
+        if kind == "unused_pointer" and all(t.get("kind") == "pointer" for t in pair):
+            return item
+        if kind == "opaque_handle" and all(
+            t.get("kind") == "pointer" and t.get("pointee", {}).get("kind") == "void" for t in pair
+        ):
+            return item
+        if kind == "record_array" and all(
+            t.get("pointee", {}).get("kind") == "record" for t in pair
+        ):
+            return item
+        if (
+            kind == "offset"
+            and native.get("kind") == "int"
+            and guest.get("kind") == "pointer"
+            and native.get("size") == guest.get("size") == 4
+        ):
+            return item
+    if (
+        byte_buffer
+        and codes[index : index + 2] == ["*", "~"]
+        and not any(e.get("kind") == "record_cast" for e in observations)
+    ):
+        return {"kind": "buffer", "length_param": index + 1, "units": "bytes"}
+    return {}
 
 
-def check_memory(registration, guest_function, native_unit, guest_unit):
+def _pointer_issue(native, guest, code, declaration, path):
+    if not native or not guest:
+        return finding(
+            "unverified", "MEMORY_EVIDENCE", "Both native and guest declarations are required", path
+        )
+    if guest.get("variadic_buffer"):
+        if code != "*" or not _byte_pointer(native, True):
+            return finding(
+                "mismatch",
+                "MEMORY_ROLE",
+                "wasm32 variadic arguments require a converted byte buffer",
+                path,
+            )
+        return None
+    if code not in ("*", "$"):
+        return None
+    if (
+        declaration.get("raw_import")
+        and native["kind"] == "pointer"
+        and guest["kind"] == "int"
+        and guest.get("size") == 4
+    ):
+        message = (
+            "Raw import bypasses the recognized typed facades"
+            if declaration.get("facade_bypassed")
+            else "Raw i32 import has no typed facade for this pointer"
+        )
+        return finding("unverified", "MEMORY_ROLE", message, path)
+    if native["kind"] != "pointer" or guest["kind"] != "pointer":
+        return finding(
+            "mismatch",
+            "MEMORY_ROLE",
+            "Converted pointer signature disagrees with declaration role",
+            path,
+        )
+    if code == "$" and not all(_byte_pointer(t, False) for t in (native, guest)):
+        return finding(
+            "mismatch", "MEMORY_ROLE", "String conversion requires byte-compatible pointers", path
+        )
+    return None
+
+
+def _different_definition(guest, native, guest_unit, native_unit):
+    return guest.get("name") != native.get("name") or (
+        guest.get("location")
+        and native.get("location")
+        and source_position(guest_unit, guest["location"])
+        != source_position(native_unit, native["location"])
+    )
+
+
+def _matches_element(mapping, pointee, record):
+    spelling = " ".join(
+        part
+        for part in pointee.get("spelling", "").split()
+        if part not in ("const", "volatile", "restrict")
+    )
+    return mapping.get("native") in (spelling, record.get("name"), record.get("spelling"))
+
+
+def check_memory(registration, guest_function, native_unit, guest_unit, signature=None):
     """Compare C declarations using pointer roles observed in the wrapper.
 
     A role describes representation and never proves bounds or lifetime.
@@ -117,9 +159,19 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
     native = registration.get("function")
     native_params = native.get("params", [])[1:] if native else []
     guest_params = guest_function.get("params", []) if guest_function else []
-    codes = _codes(registration.get("signature"))
+    codes = (signature or registration_signature(registration)).codes
     evidence = (native or {}).get("memory_evidence", [])
-    mappings = _roles(native_params, guest_params, codes, evidence)
+    observations = {}
+    offsets_by_record = {}
+    reinterpreted = set()
+    for item in evidence:
+        if "offset_param" in item:
+            uses = offsets_by_record.setdefault((item["offset_param"], item["record"]), {})
+            uses.setdefault(item["offset_field"], set()).add(item.get("offset_use"))
+        elif item.get("kind") == "typed_reinterpretation":
+            reinterpreted.add(item["param"])
+        elif "param" in item:
+            observations.setdefault(item["param"], []).append(item)
 
     def add(status, code, path, message, **extra):
         findings.append(finding(status, code, message, path=path, **extra))
@@ -133,17 +185,37 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
             )
         )
 
-    def compare_records(guest_record, native_record, path, index):
+    def compare_records(gp, np, path, index, mapping, inferred):
+        guest_record = guest_records.get(gp.get("record"))
+        native_record = native_records.get(np.get("record"))
         if guest_record is None or native_record is None:
+            message = (
+                "Inferred record definition unavailable"
+                if inferred
+                else "Record declaration unavailable or ambiguous"
+            )
+            add("unverified", "MEMORY_EVIDENCE", path, message)
+            return
+        if inferred and _different_definition(guest_record, native_record, guest_unit, native_unit):
             add(
-                "unverified", "MEMORY_EVIDENCE", path, "Record declaration unavailable or ambiguous"
+                "warning",
+                "PRIVATE_RECORD_COPY",
+                path,
+                "Erased native pointer uses a separate record definition",
+                native_location=native_record.get("location"),
+                guest_location=guest_record.get("location"),
+            )
+        if mapping.get("kind") == "record_array" and not _matches_element(
+            mapping, np, native_record
+        ):
+            add(
+                "unverified",
+                "MEMORY_EVIDENCE",
+                path,
+                "Validation element type differs from the wrapper pointee",
             )
             return
-        # Accept a guest pointer as an offset only where this wrapper translates it.
-        uses = {}
-        for item in evidence:
-            if item.get("offset_param") == index and item["record"] == native_record["id"]:
-                uses.setdefault(item["offset_field"], set()).add(item.get("offset_use"))
+        uses = offsets_by_record.get((index, native_record["id"]), {})
         offsets = {name for name, kinds in uses.items() if kinds != {"write"}}
         incomplete = {
             name
@@ -166,12 +238,7 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
     result = (guest_function or {}).get("result", {})
     if result.get("kind") == "pointer":
         native_result = (native or {}).get("result", {})
-        pointee = result.get("pointee", {})
-        byte_result = (
-            pointee.get("kind") == "void"
-            or pointee.get("kind") == "int"
-            and pointee.get("size") == 1
-        )
+        byte_result = _byte_pointer(result, allow_void=True)
         offset_result = any(e.get("kind") == "result_offset" for e in evidence)
         if not (
             offset_result
@@ -193,67 +260,17 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
         nt = native_params[index] if index < len(native_params) else {}
         gt = guest_params[index] if index < len(guest_params) else {}
         code = codes[index] if index < len(codes) else None
-        mapping = mappings.get(index, {})
         nk, gk = nt.get("kind"), gt.get("kind")
-        if not mapping and nk != "pointer" and gk != "pointer" and code not in ("*", "$"):
+        if nk != "pointer" and gk != "pointer" and code not in ("*", "$"):
             continue
-        if not native or not guest_function or not nt or not gt:
-            add(
-                "unverified",
-                "MEMORY_EVIDENCE",
-                path,
-                "Both native and guest declarations are required",
-            )
+        issue = _pointer_issue(nt, gt, code, guest_function, path)
+        if issue:
+            findings.append(issue)
             continue
         if gt.get("variadic_buffer"):
-            if code != "*" or not _byte_pointer(nt, allow_void=True):
-                add(
-                    "mismatch",
-                    "MEMORY_ROLE",
-                    path,
-                    "wasm32 variadic arguments require a converted byte buffer",
-                )
             continue
-        if (
-            guest_function.get("raw_import")
-            and code in ("*", "$")
-            and nk == "pointer"
-            and gk == "int"
-            and gt.get("size") == 4
-        ):
-            add(
-                "unverified",
-                "MEMORY_ROLE",
-                path,
-                "Raw import bypasses the recognized typed facades"
-                if guest_function.get("facade_bypassed")
-                else "Raw i32 import has no typed facade for this pointer",
-            )
-            continue
-        # A registration converting an i32 offset into a data pointer requires
-        # the guest declaration to establish a pointer role too.
-        if code in ("*", "$") and (nk != "pointer" or gk != "pointer"):
-            add(
-                "mismatch",
-                "MEMORY_ROLE",
-                path,
-                "Converted pointer signature disagrees with declaration role",
-            )
-            continue
-        if code == "$" and not all(_byte_pointer(t, False) for t in (nt, gt)):
-            add(
-                "mismatch",
-                "MEMORY_ROLE",
-                path,
-                "String conversion requires byte-compatible pointers",
-            )
-            continue
-        casts = [
-            e
-            for e in evidence
-            if e.get("kind") in ("record_cast", "unresolved_cast") and e.get("param") == index
-        ]
-        if any(e["kind"] == "unresolved_cast" for e in casts):
+        observed = observations.get(index, [])
+        if any(e.get("kind") == "unresolved_cast" for e in observed):
             add(
                 "unverified",
                 "MEMORY_ROLE",
@@ -261,9 +278,7 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
                 "Native typed access has conflicting or incomplete evidence",
             )
             continue
-        if any(
-            e.get("kind") == "typed_reinterpretation" and e.get("param") == index for e in evidence
-        ):
+        if index in reinterpreted:
             # Continue the declared comparison so confirmed mismatches survive.
             add(
                 "unverified",
@@ -271,6 +286,7 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
                 path,
                 "The wrapper or its helper reinterprets a typed native pointer",
             )
+        mapping = _role(nt, gt, codes, index, observed)
         kind = mapping.get("kind")
         if mapping:
             _check_length(mapping, index, codes, native_params, guest_params, add)
@@ -282,25 +298,18 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
                 "Native wrapper does not access this pointee in the selected configuration",
             )
             continue
-        if kind == "opaque_handle":
+        casts = [e for e in observed if e.get("kind") == "record_cast"]
+        if kind in ("opaque_handle", "buffer") or (code == "$" and not casts):
             continue
+
+        # Choose the effective pointee once. Declared, translated and inferred
+        # pointers share comparisons but have different evidence requirements.
+        gp = gt.get("pointee", {})
+        np = nt.get("pointee", {})
+        inferred = False
         if kind == "offset":
-            gp, observed = gt.get("pointee", {}), mapping.get("native_type", {})
-            if gp.get("kind") == "record" and observed.get("kind") == "record":
-                compare_records(
-                    guest_records.get(gp.get("record")),
-                    native_records.get(observed.get("record")),
-                    path,
-                    index,
-                )
-            elif gp.get("kind") in SCALAR_KINDS and observed.get("kind") in SCALAR_KINDS:
-                compare_scalars(gp, observed, path)
-            else:
-                add("unverified", "MEMORY_EVIDENCE", path, "Typed offset pointee unavailable")
-            continue
-        if kind == "buffer" or (code == "$" and not casts):
-            continue
-        if nk != "pointer" or gk != "pointer":
+            np = mapping.get("native_type", {})
+        elif nk != "pointer" or gk != "pointer":
             add(
                 "unverified",
                 "MEMORY_ROLE",
@@ -308,9 +317,8 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
                 "Integer pointer facade has no observed typed address conversion",
             )
             continue
-        np, gp = nt.get("pointee", {}), gt.get("pointee", {})
-        if (
-            _byte_pointer(nt, allow_void=True)
+        elif (
+            _byte_pointer(nt, True)
             and gp.get("kind") in SCALAR_KINDS | {"record"}
             and (casts or not all(_byte_pointer(t, False) for t in (nt, gt)))
         ):
@@ -322,72 +330,34 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
                     "Erased native pointee has no single observed type",
                 )
                 continue
-            observed = casts[0]["native_type"]
-            if gp.get("kind") in SCALAR_KINDS or observed.get("kind") in SCALAR_KINDS:
-                if all(t.get("kind") in SCALAR_KINDS for t in (gp, observed)):
-                    compare_scalars(gp, observed, path)
-                else:
-                    add(
-                        "mismatch",
-                        "MEMORY_ROLE",
-                        path,
-                        "Guest and inferred native pointee categories disagree",
-                    )
-                continue
-            native_record = native_records.get(observed.get("record"))
-            guest_record = guest_records.get(gp.get("record"))
-            if native_record and guest_record:
-                if native_record.get("name") != guest_record.get("name") or (
-                    native_record.get("location")
-                    and guest_record.get("location")
-                    and source_position(native_unit, native_record["location"])
-                    != source_position(guest_unit, guest_record["location"])
-                ):
-                    add(
-                        "warning",
-                        "PRIVATE_RECORD_COPY",
-                        path,
-                        "Erased native pointer uses a separate record definition",
-                        native_location=native_record.get("location"),
-                        guest_location=guest_record.get("location"),
-                    )
-                compare_records(guest_record, native_record, path, index)
-            else:
-                add("unverified", "MEMORY_EVIDENCE", path, "Inferred record definition unavailable")
-            continue
-        if not kind and "void" in (np.get("kind"), gp.get("kind")):
+            np = casts[0]["native_type"]
+            inferred = True
+
+        kinds = {gp.get("kind"), np.get("kind")}
+        if kinds <= SCALAR_KINDS:
+            compare_scalars(gp, np, path)
+        elif kinds == {"record"}:
+            compare_records(gp, np, path, index, mapping, inferred)
+        elif kind == "offset":
+            add("unverified", "MEMORY_EVIDENCE", path, "Typed offset pointee unavailable")
+        elif inferred and kinds & SCALAR_KINDS:
+            add(
+                "mismatch",
+                "MEMORY_ROLE",
+                path,
+                "Guest and inferred native pointee categories disagree",
+            )
+        elif inferred:
+            add("unverified", "MEMORY_EVIDENCE", path, "Inferred record definition unavailable")
+        elif not kind and "void" in kinds:
             add(
                 "unverified",
                 "MEMORY_ROLE",
                 path,
                 "Erased pointee has no usable C type or observed memory role",
             )
-        elif np.get("kind") == "record" or gp.get("kind") == "record":
-            if np.get("kind") != "record" or gp.get("kind") != "record":
-                add("mismatch", "MEMORY_ROLE", path, "Guest and native pointee categories disagree")
-                continue
-            native_record = native_records.get(np.get("record"))
-            spelling = " ".join(
-                part
-                for part in np.get("spelling", "").split()
-                if part not in ("const", "volatile", "restrict")
-            )
-            if (
-                kind == "record_array"
-                and native_record
-                and mapping.get("native")
-                not in (spelling, native_record.get("name"), native_record.get("spelling"))
-            ):
-                add(
-                    "unverified",
-                    "MEMORY_EVIDENCE",
-                    path,
-                    "Validation element type differs from the wrapper pointee",
-                )
-                continue
-            compare_records(guest_records.get(gp.get("record")), native_record, path, index)
-        elif np.get("kind") in SCALAR_KINDS and gp.get("kind") in SCALAR_KINDS:
-            compare_scalars(gp, np, path)
+        elif "record" in kinds:
+            add("mismatch", "MEMORY_ROLE", path, "Guest and native pointee categories disagree")
         else:
             add("unverified", "MEMORY_ROLE", path, "Unsupported C pointee type")
     return findings, checked

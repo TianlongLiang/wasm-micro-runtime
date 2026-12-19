@@ -43,6 +43,9 @@ def test_void_buffer_infers_length_from_signature():
     assert memory(reg, guest, records, records)[0] == []
     reg["signature"] = "(*i)i"
     assert any(f["status"] == "unverified" for f in memory(reg, guest, records, records)[0])
+    # A malformed signature cannot prove a byte buffer from its prefix.
+    reg["signature"] = "(*~)invalid"
+    assert any(f["code"] == "MEMORY_ROLE" for f in memory(reg, guest, records, records)[0])
 
 
 def test_scalar_offset_observation_compares_width():

@@ -64,50 +64,83 @@ def native_sources(args):
     return selected
 
 
-def measure_units(functions, coverage, side, *, headers=(), sources=None):
-    """Use each unit's compiler, or a native source for the guest schema."""
+def _root_groups(functions, headers=(), *, native=False):
+    """Batch distinct roots by translation unit, including opt-in header records."""
     groups = {}
     for fn, unit in functions:
         if fn:
             _, keys = groups.setdefault(unit["source"], (unit, set()))
-            keys.update(roots(fn, native=side == "native"))
+            keys.update(roots(fn, native=native))
     for key, unit in headers:
         groups.setdefault(unit["source"], (unit, set()))[1].add(key)
+    return [(unit, keys) for unit, keys in groups.values() if keys]
 
-    count = 0
-    used = set()
-    for unit, keys in groups.values():
-        if not keys:
-            continue
-        if sources is None:
+
+class Measurements:
+    """Per-invocation compiler results, separate from the original AST facts."""
+
+    def __init__(self, functions, headers=(), *, native=False):
+        self._units = {}
+        self._measured = set()
+        for unit, keys in _root_groups(functions, headers, native=native):
+            source = unit["source"]
             facts = _batch(unit, keys, unit["_command"])
-            unit["_measured_record_ids"] = {
-                key for key, rec in facts.items() if "probe_error" not in rec
-            }
-            count += len(unit["_measured_record_ids"])
-            # A forward declaration has an id but no record definition in
-            # the AST. Preserve its failed probe for the corresponding import.
+            # Keep failed probes as well, including forward declarations
+            # with no definition in the original list.
             records = {r["id"]: r for r in unit["records"]}
             records.update(facts)
-            unit["records"] = list(records.values())
-            continue
+            self._units[source] = dict(unit, records=list(records.values()))
+            self._measured.update(
+                (source, key) for key, r in facts.items() if "probe_error" not in r
+            )
 
-        # Keep the whole nested record graph tied to the command for its root.
+    def unit(self, unit):
+        return self._units.get(unit["source"], unit)
+
+    @property
+    def count(self):
+        return len(self._measured)
+
+    def count_for(self, rows):
+        """Count only measured records reachable by this app's native wrappers."""
+        functions = ((r["function"], r["unit"]) for r in rows if r and r["mode"] != "raw")
+        reached = set()
+        for unit, pending in _root_groups(functions, native=True):
+            source = unit["source"]
+            records = {r["id"]: r for r in self.unit(unit)["records"]}
+            while pending:
+                key = pending.pop()
+                if (source, key) in reached:
+                    continue
+                reached.add((source, key))
+                for field in records.get(key, {}).get("fields", []):
+                    typ = field["type"]
+                    while typ.get("kind") == "array":
+                        typ = typ.get("element", {})
+                    if typ.get("kind") == "record":
+                        pending.add(typ["record"])
+        return len(reached & self._measured)
+
+
+def measure_portable(declarations, headers, sources):
+    """Measure the guest schema with the native command selected for each root."""
+    portable = {}
+    count = 0
+    used = set()
+    for unit, keys in _root_groups(declarations, headers):
         records = {r["id"]: r for r in unit["records"]}
         batches = defaultdict(set)
-        unit["_portable"] = {}
         for key in keys:
             name = records[key]["name"]
             group = name if name in sources else ""
             used.add(group)
             if "probe_error" in records[key]:
-                unit["_portable"][key] = {key: {"id": key}}
-                continue
-            if group not in sources:
+                portable[unit["source"], key] = {key: {"id": key}}
+            elif group not in sources:
                 error = f"no --native-source selected for {name}"
-                unit["_portable"][key] = {key: {"id": key, "probe_error": error}}
-                continue
-            batches[group].add(key)
+                portable[unit["source"], key] = {key: {"id": key, "probe_error": error}}
+            else:
+                batches[group].add(key)
         for group, ids in batches.items():
             command = sources[group]
             facts = _batch(unit, ids, command)
@@ -115,41 +148,10 @@ def measure_units(functions, coverage, side, *, headers=(), sources=None):
                 record["location"] = str(command.source)
                 record["guest_schema"] = True
             count += sum("probe_error" not in r for r in facts.values())
+            # Nested records must use the same command as their root.
             for key in ids:
-                unit["_portable"][key] = facts
-    if sources:
-        unused = set(sources) - used - {""}
-        if unused:
-            raise ValueError("unknown --native-source record: " + ", ".join(sorted(unused)))
-    coverage[("native" if sources else side) + "_records_probed"] = count
-
-
-def native_probe_count(rows):
-    """Count measured records reachable from these rows, sharing native work."""
-    selected = {}
-    for row in rows:
-        if not row or row["mode"] == "raw" or not row.get("function"):
-            continue
-        unit = row["unit"]
-        _, keys = selected.setdefault(id(unit), (unit, set()))
-        keys.update(roots(row["function"], native=True))
-    count = 0
-    for unit, pending in selected.values():
-        records = {r["id"]: r for r in unit["records"]}
-        reached = set()
-
-        def visit(typ):
-            if typ.get("kind") == "record":
-                pending.add(typ["record"])
-            elif typ.get("kind") == "array":
-                visit(typ.get("element", {}))
-
-        while pending:
-            key = pending.pop()
-            if key in reached:
-                continue
-            reached.add(key)
-            for field in records.get(key, {}).get("fields", []):
-                visit(field["type"])
-        count += len(reached & unit.get("_measured_record_ids", set()))
-    return count
+                portable[unit["source"], key] = facts
+    unused = set(sources) - used - {""}
+    if unused:
+        raise ValueError("unknown --native-source record: " + ", ".join(sorted(unused)))
+    return portable, count

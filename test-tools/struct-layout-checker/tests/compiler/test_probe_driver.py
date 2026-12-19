@@ -6,7 +6,11 @@ import subprocess
 
 import pytest
 
+from utils.compiler.batches import Measurements
+from utils.compiler.commands import Command
 from utils.compiler.probe import measure
+
+from ..ast_helpers import extract
 
 
 @pytest.mark.parametrize(
@@ -214,3 +218,13 @@ def test_quoted_header_builtin_file_name_matches_the_original_build(tmp_path, co
     expanded = subprocess.check_output([compiler, "-E", "-P", token], cwd=tmp_path, text=True)
     name = expanded.split('sizeof("')[1].split('"')[0]
     assert measure(compiler, token, [], tmp_path, ["sizeof(struct Packet)"])[1] == [len(name) + 1]
+
+
+def test_measurements_leave_discovered_layouts_unchanged(tmp_path):
+    unit = extract(tmp_path, "struct Data { char a; int b; };")
+    unit["_command"] = Command("clang", tmp_path / "fixture.c", ["-fpack-struct=1"], tmp_path)
+    record = next(r for r in unit["records"] if r["name"] == "Data")
+    measured = Measurements([], headers=[(record["id"], unit)])
+    assert measured.count == 1
+    assert next(r for r in measured.unit(unit)["records"] if r["name"] == "Data")["size"] == 5
+    assert record["size"] == 8 and record in unit["records"]

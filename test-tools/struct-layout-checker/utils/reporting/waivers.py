@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from .findings import exit_code, finding, status
+from .findings import exit_code, finding
 
 
 def _unique_keys(pairs):
@@ -48,6 +48,13 @@ def _rules(path):
     return rules
 
 
+def _subject(item):
+    # Lint may include distinct registrations for the same import.
+    if "provider_index" in item:
+        return item["provider_index"]
+    return item.get("module"), item.get("field")
+
+
 def apply_waivers(result, path):
     """Apply exact exceptions and validate their use across the whole invocation."""
     reports = result.get("modules", [result])
@@ -73,24 +80,21 @@ def apply_waivers(result, path):
             else:
                 active.append(item)
         report.update(findings=active, waived=waived)
+        if not waived:
+            continue
         entries = report.get("providers", report.get("imports", []))
-        for imp in entries:
-
-            def matches(item):
-                if "provider_index" in imp:
-                    return item.get("provider_index") == imp["provider_index"]
-                return (item.get("module"), item.get("field")) == (imp["module"], imp["field"])
-
-            if imp["status"] == "unverified" and any(map(matches, waived)):
-                remaining = [f for f in active if matches(f)]
-                if status(remaining) == "verified":
-                    imp["status"] = "waived"
-        if waived:
-            coverage = report["coverage"]
-            coverage["waived_findings"] = len(waived)
-            if "unverified" in coverage:
-                for state in ("unverified", "waived"):
-                    coverage[state] = sum(i["status"] == state for i in entries)
+        cleared = {_subject(f) for f in waived}
+        cleared.difference_update(
+            _subject(f) for f in active if f["status"] in ("unverified", "mismatch")
+        )
+        for entry in entries:
+            if entry["status"] == "unverified" and _subject(entry) in cleared:
+                entry["status"] = "waived"
+        coverage = report["coverage"]
+        coverage["waived_findings"] = len(waived)
+        if "unverified" in coverage:
+            for state in ("unverified", "waived"):
+                coverage[state] = sum(i["status"] == state for i in entries)
     for (module, field), code, field_path in sorted(rules.keys() - used):
         result["findings"].append(
             finding(

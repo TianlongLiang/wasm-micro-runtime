@@ -1,5 +1,7 @@
 """WAMR signature grammar and target-specific native calling conventions."""
 
+from typing import NamedTuple
+
 from ..reporting.findings import finding
 
 
@@ -150,145 +152,144 @@ def _check_import(shape, import_, *, uncertain_refs=False):
     return rows
 
 
-def _check_parameter(type_, wasm_type, code, pointer_size, reg, index, guest):
-    path = f"param[{index}]"
-    if code in ("*", "$"):
-        if type_["kind"] != "pointer":
-            return [
-                finding(
-                    "mismatch",
-                    "WRAPPER_TYPE",
-                    "converted pointer requires a native pointer",
-                    path=path,
-                )
-            ]
-        pointee = type_.get("pointee", {})
-        if code == "$" and not (pointee.get("kind") == "int" and pointee.get("size") == 1):
-            return [
-                finding(
-                    "mismatch",
-                    "WRAPPER_TYPE",
-                    "string conversion requires a byte character pointer",
-                    path=path,
-                )
-            ]
-        return []
-    if code == "r":
-        if type_["kind"] != "int" or type_.get("size") != pointer_size:
-            return [
-                finding(
-                    "mismatch",
-                    "WRAPPER_TYPE",
-                    "externref requires a pointer-width integer",
-                    path=path,
-                )
-            ]
-        return []
-    actual = _scalar(type_)
-    if actual == wasm_type:
-        return []
-    if (
-        type_["kind"] in ("int", "enum", "bool")
-        and type_.get("size") in (1, 2)
-        and wasm_type == "i32"
-    ):
-        # WAMR's Linux x86-64 trampoline passes the low i32 in an integer
-        # argument slot. A typed guest must still agree on the consumed bits.
-        if index < len(guest):
-            arg = guest[index]
-            if arg.get("kind") not in ("int", "enum", "bool") or arg.get("size") != type_["size"]:
-                return [
-                    finding(
-                        "mismatch",
-                        "WRAPPER_NARROW",
-                        "guest and native narrow parameter widths or kinds disagree",
-                        path,
-                        expected=arg.get("size"),
-                        actual=type_["size"],
-                    )
-                ]
-            if (arg["kind"] == "bool") != (type_["kind"] == "bool") or (
-                arg.get("signed") is not None
-                and type_.get("signed") is not None
-                and arg["signed"] != type_["signed"]
-            ):
-                return [
-                    finding(
-                        "unverified",
-                        "WRAPPER_NARROW",
-                        "narrow arguments differ in signedness or Boolean interpretation",
-                        path,
-                        expected=arg.get("spelling"),
-                        actual=type_.get("spelling"),
-                    )
-                ]
-        if (
-            reg.get("target") in ("x86_64-pc-linux-gnu", "x86_64-unknown-linux-gnu")
-            and pointer_size == 8
+def _narrow_issue(native, guest, path, target, pointer_size):
+    # The Linux x86-64 trampoline passes the low i32 in an integer slot.
+    # A typed guest must still agree on the bits consumed by the wrapper.
+    if guest is not None:
+        if guest.get("kind") not in ("int", "enum", "bool") or guest.get("size") != native["size"]:
+            return finding(
+                "mismatch",
+                "WRAPPER_NARROW",
+                "guest and native narrow parameter widths or kinds disagree",
+                path,
+                expected=guest.get("size"),
+                actual=native["size"],
+            )
+        signedness = guest.get("signed"), native.get("signed")
+        if (guest["kind"] == "bool") != (native["kind"] == "bool") or (
+            None not in signedness and signedness[0] != signedness[1]
         ):
-            return []
-        return [
-            finding(
+            return finding(
                 "unverified",
                 "WRAPPER_NARROW",
-                "narrow native integers are supported only on Linux x86-64",
+                "narrow arguments differ in signedness or Boolean interpretation",
                 path,
+                expected=guest.get("spelling"),
+                actual=native.get("spelling"),
             )
-        ]
-    if actual is None:
-        return [
-            finding(
-                "unverified",
-                "WRAPPER_TYPE",
-                "native type requires an explicit ABI model",
-                path=path,
-            )
-        ]
-    return [
-        finding(
-            "mismatch",
-            "WRAPPER_TYPE",
-            f"expected {wasm_type}, found {actual}",
-            path=path,
-            expected=wasm_type,
-            actual=actual,
+    if target not in ("x86_64-pc-linux-gnu", "x86_64-unknown-linux-gnu") or pointer_size != 8:
+        return finding(
+            "unverified",
+            "WRAPPER_NARROW",
+            "narrow native integers are supported only on Linux x86-64",
+            path,
         )
-    ]
+    return None
 
 
-def _check_result(type_, results, code, pointer_size):
+def _parameter_issue(native, wasm_type, code, pointer_size, target, index, guest):
+    path = f"param[{index}]"
+
+    def mismatch(message, **details):
+        return finding("mismatch", "WRAPPER_TYPE", message, path, **details)
+
+    if code in ("*", "$"):
+        if native["kind"] != "pointer":
+            return mismatch("converted pointer requires a native pointer")
+        pointee = native.get("pointee", {})
+        if code == "$" and not (pointee.get("kind") == "int" and pointee.get("size") == 1):
+            return mismatch("string conversion requires a byte character pointer")
+        return None
+    if code == "r":
+        if native["kind"] != "int" or native.get("size") != pointer_size:
+            return mismatch("externref requires a pointer-width integer")
+        return None
+    actual = _scalar(native)
+    if actual == wasm_type:
+        return None
+    if (
+        native["kind"] in ("int", "enum", "bool")
+        and native.get("size") in (1, 2)
+        and wasm_type == "i32"
+    ):
+        arg = guest[index] if index < len(guest) else None
+        return _narrow_issue(native, arg, path, target, pointer_size)
+    if actual is None:
+        return finding(
+            "unverified", "WRAPPER_TYPE", "native type requires an explicit ABI model", path
+        )
+    return mismatch(f"expected {wasm_type}, found {actual}", expected=wasm_type, actual=actual)
+
+
+def _result_issue(native, results, code, pointer_size):
     if len(results) > 1:
-        return [
-            finding(
-                "unverified", "WRAPPER_TYPE", "multiple result ABI is not modeled", path="result"
-            )
-        ]
+        return finding("unverified", "WRAPPER_TYPE", "multiple result ABI is not modeled", "result")
     expected = results[0] if results else "void"
-    actual = _scalar(type_)
+    actual = _scalar(native)
     matches = (
-        type_["kind"] == "int" and type_.get("size") == pointer_size
+        native["kind"] == "int" and native.get("size") == pointer_size
         if code == "r"
         else actual == expected
     )
     if matches:
-        return []
-    return [
-        finding(
-            "mismatch" if actual is not None else "unverified",
-            "WRAPPER_TYPE",
-            f"expected return {expected}, found {actual or type_.get('spelling', 'unknown')}",
-            path="result",
-        )
-    ]
+        return None
+    return finding(
+        "mismatch" if actual is not None else "unverified",
+        "WRAPPER_TYPE",
+        f"expected return {expected}, found {actual or native.get('spelling', 'unknown')}",
+        "result",
+    )
 
 
-def check_wrapper(registration, import_=None):
+class Signature(NamedTuple):
+    shape: dict | None
+    uncertain_refs: bool
+    issues: list
+
+    @property
+    def codes(self):
+        return self.shape["codes"] if self.shape else []
+
+
+def registration_signature(reg):
+    """Decode once for both ABI and memory checks, retaining configuration gaps."""
+    rows = []
+    features = reg.get("features", {})
+    # Uncertain reference representation cannot excuse an invalid signature,
+    # a numeric import in a reference slot or an unrelated wrapper mismatch.
+    uncertain_refs = "r" in (reg.get("signature") or "") and (
+        features.get("unknown") or (features.get("reference_types") and features.get("gc"))
+    )
+    if uncertain_refs:
+        if features.get("unknown"):
+            message = "reference signature requires known native feature settings"
+            if features.get("preprocessed"):
+                message += " lost during preprocessing of " + ", ".join(features["preprocessed"])
+            rows.append(finding("unverified", "FEATURE_CONFIG", message))
+        else:
+            rows.append(
+                finding(
+                    "unverified",
+                    "SIGNATURE",
+                    "GC reference representations require a supported target rule",
+                )
+            )
+        # Decode the syntax only. No native representation is assumed for r.
+        features = {"reference_types": True}
+    try:
+        shape = decode(reg.get("signature"), features)
+    except ValueError as exc:
+        rows.append(finding("mismatch", "SIGNATURE", str(exc)))
+        shape = None
+    return Signature(shape, bool(uncertain_refs), rows)
+
+
+def check_wrapper(reg, import_=None, signature=None):
     """Check signature, linked Wasm type and native wrapper independently.
 
     Missing signatures use the direct scalar ABI. They do not enable WAMR's
     automatic app-offset conversion. Raw bodies remain unverified.
     """
-    reg = registration
     rows = []
     function = reg.get("function")
     if function is None:
@@ -316,32 +317,10 @@ def check_wrapper(registration, import_=None):
                 "signature expression is unresolved and cannot be treated as NULL",
             )
         )
-    features = reg.get("features", {})
-    # Uncertain reference representation cannot excuse an invalid signature,
-    # a numeric import in a reference slot or an unrelated wrapper mismatch.
-    uncertain_refs = "r" in (reg.get("signature") or "") and (
-        features.get("unknown") or (features.get("reference_types") and features.get("gc"))
-    )
-    if uncertain_refs:
-        if features.get("unknown"):
-            message = "reference signature requires known native feature settings"
-            if features.get("preprocessed"):
-                message += " lost during preprocessing of " + ", ".join(features["preprocessed"])
-            rows.append(finding("unverified", "FEATURE_CONFIG", message))
-        else:
-            rows.append(
-                finding(
-                    "unverified",
-                    "SIGNATURE",
-                    "GC reference representations require a supported target rule",
-                )
-            )
-        # Decode the syntax only. No native representation is assumed for r.
-        features = {"reference_types": True}
-    try:
-        shape = decode(reg.get("signature"), features)
-    except ValueError as exc:
-        return rows + [finding("mismatch", "SIGNATURE", str(exc))]
+    shape, uncertain_refs, diagnostics = signature or registration_signature(reg)
+    rows.extend(diagnostics)
+    if shape is None:
+        return rows
     if import_ is not None:
         rows.extend(_check_import(shape, import_, uncertain_refs=uncertain_refs))
     if function is None:
@@ -398,10 +377,16 @@ def check_wrapper(registration, import_=None):
             continue
         if unresolved and wasm_type == "i32" and type_.get("kind") == "pointer":
             continue  # A conversion might apply. Its signature is unknown.
-        rows.extend(_check_parameter(type_, wasm_type, code, pointer_size, reg, index, guest))
+        issue = _parameter_issue(
+            type_, wasm_type, code, pointer_size, reg.get("target"), index, guest
+        )
+        if issue:
+            rows.append(issue)
     if not (
         (uncertain_refs and shape["result_code"] == "r")
         or (unresolved and expected["results"] == ["externref"])
     ):
-        rows.extend(_check_result(result, expected["results"], shape["result_code"], pointer_size))
+        issue = _result_issue(result, expected["results"], shape["result_code"], pointer_size)
+        if issue:
+            rows.append(issue)
     return rows

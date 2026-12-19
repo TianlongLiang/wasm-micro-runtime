@@ -1,32 +1,27 @@
 """Select typed guest facades and resolve equivalent import declarations."""
 
-from copy import deepcopy
-
 from .compare import type_shape
 
 
 def _normalize(fn, unit):
-    result = fn
+    result = dict(fn)
     if (
         fn.get("variadic")
         and unit.get("target", "").startswith("wasm32")
         and fn.get("calling_convention", "c") == "c"
     ):
-        result = deepcopy(fn)
         result["variadic"] = False
-        result["variadic_lowering"] = "wasm32-buffer"
-        result["params"].append(
+        result["params"] = [
+            *fn["params"],
             {
                 "kind": "pointer",
                 "size": 4,
                 "align": 4,
                 "pointee": {"kind": "int", "size": 1, "align": 1, "signed": False},
                 "variadic_buffer": True,
-            }
-        )
+            },
+        ]
     if fn.get("import_attributes") and "forwarding_import" not in fn:
-        if result is fn:
-            result = dict(fn)
         result["raw_import"] = True
     return result
 
@@ -44,29 +39,24 @@ def find_candidates(imp, units, provider=None):
         and provider.get("field") == imp["field"]
     )
     direct, wrappers, system = [], [], []
+    bypassed = False
     for unit in units:
+        facades = set()
         for fn in unit["functions"]:
             if "forwarding_import" in fn and matches(fn["forwarding_import"]):
+                facades.add(fn["name"])
                 wrappers.append((_normalize(fn, unit), unit))
             elif "module" in fn and matches(fn):
                 direct.append((_normalize(fn, unit), unit))
             elif builtin and fn.get("system_declaration") and fn["name"] == imp["field"]:
                 system.append((_normalize(fn, unit), unit))
-    # A facade establishes a memory type only when every observed raw-import
-    # use is the direct call inside a recognized facade. An escaped raw import
-    # or another caller can supply a different representation through i32.
-    if wrappers:
-        for unit in units:
-            facades = {
-                fn["name"]
-                for fn in unit["functions"]
-                if "forwarding_import" in fn and matches(fn["forwarding_import"])
-            }
-            for use in unit.get("import_uses", []):
-                if matches(use) and (not use["direct"] or use["caller"] not in facades):
-                    return [
-                        (dict(fn, facade_bypassed=True), owner) for fn, owner in direct or system
-                    ]
+        # Check every unit, even when only another unit defines a facade.
+        bypassed |= any(
+            matches(use) and (not use["direct"] or use["caller"] not in facades)
+            for use in unit.get("import_uses", [])
+        )
+    if wrappers and bypassed:
+        return [(dict(fn, facade_bypassed=True), owner) for fn, owner in direct or system]
     return wrappers or direct or system
 
 

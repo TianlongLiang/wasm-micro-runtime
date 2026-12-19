@@ -43,7 +43,10 @@ def test_unused_pointer_note_survives_json_and_text_report(monkeypatch, capsys):
     imp = {"module": "port", "field": "read", "status": "verified"}
     assert audit._check_import(imp, row, (guest, {}), True) == []
     assert "does not access" in imp["notes"][0]["message"]
-    render({"imports": [imp], "findings": [], "exit_code": 0, "coverage": {}}, "text")
+    report = summarize([], {}, imports=[imp])
+    render(report, "json")
+    assert json.loads(capsys.readouterr().out)["imports"][0]["notes"] == imp["notes"]
+    render(report, "text")
     assert "does not access" in capsys.readouterr().out
 
 
@@ -130,9 +133,10 @@ def test_ambiguous_or_deep_waiver_input_is_rejected(tmp_path, invalid):
     assert any(f["code"] == "WAIVER_INVALID" for f in report["findings"])
 
 
-def test_unexpected_checker_exception_is_incomplete(monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError, KeyError, IndexError, TypeError, StopIteration])
+def test_unexpected_checker_exception_is_incomplete(monkeypatch, error):
     def broken(args):
-        raise RuntimeError("demo failure")
+        raise error("demo failure")
 
     monkeypatch.setattr(audit, "_audit", broken)
     result = audit.run(Namespace(command="lint", waivers=None))
