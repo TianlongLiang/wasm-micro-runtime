@@ -183,6 +183,24 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
     };
 }
 
+// Use one linked identity for declarations, forwarding calls and raw uses.
+// An explicit Wasm import name overrides the assembly symbol.
+std::optional<llvm::json::Object>
+explicitImport(const FunctionDecl *f)
+{
+    auto *module = f->getAttr<WebAssemblyImportModuleAttr>();
+    auto *field = f->getAttr<WebAssemblyImportNameAttr>();
+    auto *label = f->getAttr<AsmLabelAttr>();
+    if (!module && !field && !label)
+        return std::nullopt;
+    return llvm::json::Object{
+        { "module", module ? module->getImportModule().str() : "env" },
+        { "field", field   ? field->getImportName().str()
+                   : label ? label->getLabel().str()
+                           : f->getNameAsString() }
+    };
+}
+
 llvm::json::Object
 functionFact(ASTContext &ctx, const FunctionDecl *f)
 {
@@ -211,14 +229,17 @@ functionFact(ASTContext &ctx, const FunctionDecl *f)
         { "location", location(ctx, f->getLocation()) }
     };
     if (!f->hasBody()) {
-        auto *module = f->getAttr<WebAssemblyImportModuleAttr>();
-        auto *field = f->getAttr<WebAssemblyImportNameAttr>();
-        out["import_attributes"] = bool(module || field);
-        if (module || field || f->isReferenced()
-            || !ctx.getSourceManager().isInSystemHeader(f->getLocation())) {
-            out["module"] = module ? module->getImportModule().str() : "env";
-            out["field"] =
-                field ? field->getImportName().str() : f->getNameAsString();
+        auto identity = explicitImport(f);
+        out["import_attributes"] = bool(identity);
+        if (identity) {
+            out["module"] = std::move((*identity)["module"]);
+            out["field"] = std::move((*identity)["field"]);
+        }
+        else if (f->isReferenced()
+                 || !ctx.getSourceManager().isInSystemHeader(
+                     f->getLocation())) {
+            out["module"] = "env";
+            out["field"] = f->getNameAsString();
         }
         else if (f->getFormalLinkage() == Linkage::External)
             out["system_declaration"] = true;
@@ -316,20 +337,13 @@ functionFact(ASTContext &ctx, const FunctionDecl *f)
                 }
             }
         }
-        auto *module =
-            callee ? callee->getAttr<WebAssemblyImportModuleAttr>() : nullptr;
-        auto *field =
-            callee ? callee->getAttr<WebAssemblyImportNameAttr>() : nullptr;
-        if (forwards && (module || field)) {
+        auto identity = forwards ? explicitImport(callee) : std::nullopt;
+        if (identity) {
             for (auto &extra : extras)
                 out.getArray("params")->push_back(std::move(extra));
-            out["forwarding_import"] = llvm::json::Object{
-                { "module", module ? module->getImportModule().str() : "env" },
-                { "field", field ? field->getImportName().str()
-                                 : callee->getNameAsString() },
-                { "function", callee->getNameAsString() },
-                { "result", typeFact(ctx, callee->getReturnType()) }
-            };
+            (*identity)["function"] = callee->getNameAsString();
+            (*identity)["result"] = typeFact(ctx, callee->getReturnType());
+            out["forwarding_import"] = std::move(*identity);
         }
     }
     return out;

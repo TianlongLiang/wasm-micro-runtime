@@ -117,6 +117,8 @@ When optimization introduces a libc call such as `env.calloc`, `check` can use a
 
 ### Pointer and facade evidence
 
+For a guest declaration such as `extern int send(int) __asm__("api");`, the linked import is `env.api`. An explicit `import_module` changes the module and `import_name` overrides the assembly label. The same lookup applies to direct declarations, typed forwarding calls and raw uses that bypass a facade.
+
 The checker uses the calling types for old-style C function definitions. For example, an old-style parameter declared as `float` receives a `double` at the call boundary and needs WAMR argument code `F`. A prototyped `float` parameter needs `f`. The wrapper body still uses its declared type.
 
 `PRIVATE_RECORD_COPY` compares resolved header paths in the mapped build directories and retains the source line and column. Symlinks and `..` components alone do not indicate a private copy.

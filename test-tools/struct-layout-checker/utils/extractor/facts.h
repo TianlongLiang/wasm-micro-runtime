@@ -9,6 +9,7 @@
 #include "clang/AST/Expr.h"
 #include "llvm/Support/JSON.h"
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -23,6 +24,8 @@ llvm::json::Object
 recordFact(clang::ASTContext &, const clang::RecordDecl *);
 llvm::json::Object
 functionFact(clang::ASTContext &, const clang::FunctionDecl *);
+std::optional<llvm::json::Object>
+explicitImport(const clang::FunctionDecl *);
 llvm::json::Array
 memoryFacts(clang::ASTContext &, const clang::FunctionDecl *);
 const clang::Expr *

@@ -1299,9 +1299,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             return true;
         auto key = f->getNameAsString();
         if (!funcs.count(key) || f->isThisDeclarationADefinition()
-            || (!f->hasBody()
-                && (f->hasAttr<WebAssemblyImportModuleAttr>()
-                    || f->hasAttr<WebAssemblyImportNameAttr>())))
+            || (!f->hasBody() && explicitImport(f)))
             funcs[key] = f;
         return true;
     }
@@ -1470,9 +1468,8 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         auto *function = dyn_cast<FunctionDecl>(ref->getDecl());
         if (!function || function->hasBody())
             return true;
-        auto *module = function->getAttr<WebAssemblyImportModuleAttr>();
-        auto *field = function->getAttr<WebAssemblyImportNameAttr>();
-        if ((!module && !field) || unevaluated(ctx, ref))
+        auto identity = explicitImport(function);
+        if (!identity || unevaluated(ctx, ref))
             return true;
         const Expr *value = ref;
         bool direct = false;
@@ -1494,13 +1491,10 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                 break;
             }
         }
-        importUses.push_back(llvm::json::Object{
-            { "module", module ? module->getImportModule().str() : "env" },
-            { "field", field ? field->getImportName().str()
-                             : function->getNameAsString() },
-            { "caller", caller ? caller->getNameAsString() : "" },
-            { "direct", direct },
-            { "location", location(ctx, ref->getLocation()) } });
+        (*identity)["caller"] = caller ? caller->getNameAsString() : "";
+        (*identity)["direct"] = direct;
+        (*identity)["location"] = location(ctx, ref->getLocation());
+        importUses.push_back(std::move(*identity));
         return true;
     }
     bool VisitCallExpr(CallExpr *c)

@@ -373,3 +373,52 @@ int run(void) { Payload p = {1}; USE return typed(&p); }
     facts = extract(tmp_path, source.replace("USE", use), mode="guest", flags=("--target=wasm32",))
     candidates = find_candidates({"module": "env", "field": "read"}, [facts])
     assert [fn["name"] for fn, _ in candidates] == ["typed"]
+
+
+@pytest.mark.parametrize("module,field", [
+    ("env", "label"),
+    ("svc", "label"),
+    ("svc", "explicit"),
+])
+@pytest.mark.parametrize("mode", ["direct", "facade", "bypass"])
+def test_guest_assembly_label_selects_linked_name(tmp_path, module, field, mode):
+    from .cli_helpers import build_native, invoke
+
+    attrs = "" if module == "env" else '__attribute__((import_module("svc")))'
+    if field == "explicit":
+        attrs += '__attribute__((import_name("explicit")))'
+    argument = "struct Data *" if mode == "direct" else "unsigned"
+    facade = "" if mode == "direct" else (
+        "static int typed(struct Data *p) { return source_name((unsigned)p); }"
+    )
+    call = {"direct": "source_name(&d)", "facade": "typed(&d)",
+            "bypass": "source_name((unsigned)&d)"}[mode]
+    source = tmp_path / "guest.c"
+    source.write_text(f"""
+struct Data {{ int value; }};
+extern int source_name({argument}) __asm__("label") {attrs};
+{facade}
+int run(void) {{ struct Data d = {{1}}; return {call}; }}
+""")
+    (tmp_path / "native.c").write_text(f"""
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {{const char *symbol; void *func_ptr;
+    const char *signature; void *attachment;}} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+struct Data {{ int value; }};
+static int wrap(wasm_exec_env_t env, struct Data *p) {{ return p->value; }}
+static NativeSymbol table[] = {{{{"{field}", wrap, "(*)i", 0}}}};
+void install(void) {{ wasm_runtime_register_natives("{module}", table, 1); }}
+""")
+    build_guest(source, tmp_path, "wasm32")
+    build_native(tmp_path)
+    report = invoke(tmp_path)
+    imp, = report["imports"]
+    assert (imp["module"], imp["field"]) == (module, field)
+    if mode == "bypass":
+        assert report["exit_code"] == 2
+        assert [f["code"] for f in report["findings"]] == ["MEMORY_ROLE"]
+    else:
+        assert report["exit_code"] == 0, report
+        assert report["coverage"]["records_checked"] == 1
+        assert invoke(tmp_path, "layout")["exit_code"] == 0
