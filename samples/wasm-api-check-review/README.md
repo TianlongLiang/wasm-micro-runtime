@@ -53,7 +53,7 @@ The table preserves the historical failures alongside the acceptance criteria. T
 
 Pointer-value logging, braced field reads, unique local assignments and recognized clearing calls preserve typed evidence. Typed byte copies and helper definitions can reveal incompatible layouts. A unique record cast retains independent layout checks when its role is unresolved. Anonymous record identities include their enclosing declaration, and root alignment fails only when the native requirement is greater. The private-copy exceptions in V17 stay unverified and accept waivers. An unproved embedded offset in V18 gives `LAYOUT_POINTER`.
 
-Incomplete registrations set each linked import's JSON `provider_complete` flag to false and defer provider-specific ABI and layout verdicts, including for a known table. Guest facade bypass findings name the caller and source position. Boolean native results against Wasm `i32` remain unverified and suggest `int32_t`. Replay removes known dependency, trace and profiling outputs and accepts reviewed assembler-only options. Unknown forwarded switches and unreviewed `ccac -H` options are rejected. Disposable probes preserve readable objects under LLVM output, LTO and whole-program flags. `ccac -flto` preprocessing remains unsupported. Licensed-toolchain checks and validation on the original embedded build remain separate from this sample.
+Incomplete registration sets `provider_complete` to false for imports of the affected module, or every import when the module is unknown. Known-provider comparisons remain visible as unverified findings with `candidate_provider` and `candidate_status`. Guest facade bypass findings name the caller and source position. Boolean native results against Wasm `i32` remain unverified and suggest `int32_t`. Replay removes known dependency, trace and profiling outputs and accepts reviewed assembler-only options. Unknown forwarded switches require review. Ordinary `ccac -H` target options pass through, dependency-only switches are stripped and known side-output switches are rejected. Exact `--replay-keep=OPTION` and `--replay-drop=OPTION` overrides apply for one invocation. Keeping an option can enable its side effects, and dropping one can change the measured configuration. Disposable probes preserve readable objects under LLVM output, LTO and whole-program flags. `ccac -flto` preprocessing remains unsupported. Licensed-toolchain checks and validation on the original embedded build remain separate from this sample.
 
 | ID | Configuration | Result at reviewed commit | Required result after fixes |
 | --- | --- | --- | --- |
@@ -84,7 +84,12 @@ The [review](../../PR_REVIEW.md#review-of-the-squashed-branch) explains the caus
 
 ## Follow-up items
 
-`python3 run.py --followup` runs the scenarios of the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes), which looked at commit `f5486b1c6`. The states are the same as above. At that commit a run prints 21 `REPRODUCED` and 13 `OK` lines with Clang 18 or GCC 13 as the native compiler. The default run and its integration test are unchanged by this set.
+The checker recognizes binary-search readers, getters reached through constant module rows, macro-local exits and proved failure returns. Incomplete lookup is scoped by module, and candidate-provider differences remain unverified evidence. Copy checks cover both directions, local records and member arrays while character and void pointers carry no copy layout. Variadic arguments require logging evidence, exchanged field names remain mismatches and private enum/integer pairs require every enumerator to fit.
+
+
+`python3 run.py --followup` runs the scenarios of the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes), which looked at commit `f5486b1c6`. The states are the same as above. At that commit a run prints 21 `REPRODUCED` and 13 `OK` lines with Clang 18 or GCC 13 as the native compiler. After the follow-up fixes, a supported run should print 21 `FIXED` and 13 `OK` lines. The integration suite exercises both sets and rejects `REPRODUCED` and `CHANGED`. The default run keeps its 42 lines.
+
+The [combined integration test](../../test-tools/struct-layout-checker/tests/integration/test_review_sample.py) also checks a linked guest with mapped paths, full target options and the additional setup shapes enabled together. It requires 17 providers, a verified record array and the measured `port_enqueue` alignment mismatch.
 
 The two P7 scenarios use the licensed compiler when `--ccac` is given. Otherwise the runner writes a stand-in driver named `ccac` into the build directory. The stand-in drops the `-H` options and compiles for a 32-bit host, which is enough to exercise the replay of `ccac` commands. The scenarios are skipped when the native compiler cannot build with `-m32`.
 
@@ -106,4 +111,4 @@ The two P7 scenarios use the licensed compiler when `--ccac` is given. Otherwise
 | P7 | The `ccac` commands contain `-HL -Hnosdata -Hoff=Stackcheck_alloca -Hnocrt -Hnoarcexlib -Hld_cycles=1`. A second scenario adds C20, C21 and C22. | `INPUT`, exit 2. | Lint passes. |
 | P8 | The native commands contain `-Wp,-MD,deps.d`. | `INPUT`, exit 2. | Lint passes. |
 
-The [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) explains the cause of each item and proposes a fix.
+The [historical review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) explains each original finding. The [evidence reference](../../test-tools/struct-layout-checker/doc/evidence.md) describes current rules and limits. Stand-in-driver checks do not replace validation with the licensed compiler or original embedded build.

@@ -2,7 +2,7 @@
 
 The [checker](test-tools/struct-layout-checker/README.md) tests whether a linked wasm32 module and its WAMR host agree on the C interface they share. A guest record pointer becomes an `i32` offset in Wasm. WAMR can translate that offset to a native address, but the wrapper still reads the bytes according to the native compiler’s layout. The checker verifies both the call boundary and the data representation.
 
-[Build pipeline](#build-pipeline) · [Running the checker](#running-the-checker) · [Reading results](#reading-results) · [Scope and limits](#scope-and-limits) · [Potential enhancements](#potential-enhancements) · [Review of the fixes](#review-of-the-fixes) · [Fixes following the review](#fixes-following-the-review) · [Review of the squashed branch](#review-of-the-squashed-branch)
+[Build pipeline](#build-pipeline) · [Running the checker](#running-the-checker) · [Reading results](#reading-results) · [Scope and limits](#scope-and-limits) · [Potential enhancements](#potential-enhancements) · [Follow-up fixes](#follow-up-fixes) · [Review of the fixes](#review-of-the-fixes) · [Fixes following the review](#fixes-following-the-review) · [Review of the squashed branch](#review-of-the-squashed-branch)
 
 ## Build pipeline
 
@@ -34,7 +34,7 @@ Export the native and guest C compilation databases. Preserve the toolchains, ge
 
 [Compiler replay](test-tools/struct-layout-checker/utils/compiler/) preserves the working directory, source argument, language selection and build settings. Source selection uses resolved paths. Preprocessing keeps the original spelling after any requested path mapping, including relative paths and symlinks. Already preprocessed C input bypasses expansion.
 
-The checker removes known output and dependency options and rejects unsupported commands with side effects. Disposable probes disable explicit LTO and GCC whole-program internalization and remove LLVM or `ccac` intermediate-output options so measurements have object data. `ccac` LTO preprocessing remains unsupported and gives a specific input diagnostic. The application keeps its release flags, objects and linked Wasm.
+By default the checker removes known output and dependency options and rejects unsupported commands with side effects. Disposable probes disable explicit LTO and GCC whole-program internalization and remove LLVM or `ccac` intermediate-output options so measurements have object data. `ccac` LTO preprocessing remains unsupported and gives a specific input diagnostic. The application keeps its release flags, objects and linked Wasm.
 
 ### 2. Discover imports and providers
 
@@ -44,7 +44,7 @@ A guest SDK may expose a typed function that forwards a record pointer as an int
 
 The [native extractor](test-tools/struct-layout-checker/utils/extractor/native.cpp) finds `NativeSymbol` arrays, registration calls, runtime initializers, getters and forwarding functions. The [loop recognizer](test-tools/struct-layout-checker/utils/extractor/registration_loop.cpp) checks the iteration bounds, operand assignments, failure paths and table rows before publishing any registration from a loop. The [provider resolver](test-tools/struct-layout-checker/utils/checks/bindings.py) accounts for file-local names, known registration order, underscore aliases and WAMR’s in-place sorting of tables. Unresolved counts, mutations, escapes or ambiguous lookup order can leave registration incomplete.
 
-A const table lookup with a selected, nonescaping definition preserves static evidence. Mutable escapes use conservative pointer-type checks. Table and count operands require one unambiguous reaching value from a constant, named table or automatic local. A failed registration may return false or jump to cleanup. Initialization checks may share a proved failure label. An earlier successful return that can skip another registration makes discovery incomplete. See the [evidence rules](test-tools/struct-layout-checker/doc/evidence.md#registration-and-lookup) for supported getters, forwarders and loops.
+A const table lookup with a selected, nonescaping definition preserves static evidence. A recognized `bsearch` reads its array, and writes through its result invalidate that array. Calls through a getter column of a constant global row array resolve to the selected getter definitions. Mutable escapes use conservative pointer-type checks. Table and count operands require one unambiguous reaching value from a constant, named table or automatic local. An earlier exit may report failure through a Boolean false result, a negative constant, a tested nonzero status or a proved cleanup path. A break or continue whose own loop or switch ends before registration does not make it conditional. A successful early return makes discovery incomplete unless a private flag proves this is a repeated setup. See the [evidence rules](test-tools/struct-layout-checker/doc/evidence.md#registration-and-lookup) for supported getters, forwarders and loops.
 
 ### 3. Check the call and identify shared memory
 
@@ -60,7 +60,7 @@ The [probe generator](test-tools/struct-layout-checker/utils/compiler/probe.py) 
 
 The [layout comparison](test-tools/struct-layout-checker/utils/checks/compare.py) checks record size, alignment, byte order, field names and offsets, scalar representations, array extents, enum values and bitfield masks. It recurses into nested records. Union alternatives are matched by name and membership. Struct fields inside a union keep their own offsets.
 
-For a root pointee, native alignment must fit the guest alignment guarantee. A lower native requirement passes when the other measurements agree. Private-copy differences limited to field names, additional unpaired enumerators with agreeing paired values, or an enum against an integer with equal width and signedness remain unverified and can accept waivers. An embedded guest pointer against an unsigned 32-bit native field at the same offset gives `LAYOUT_POINTER` until translation is established.
+For a root pointee, native alignment must fit the guest alignment guarantee. A lower native requirement passes when the other measurements agree. Private-copy differences limited to names absent from the opposite record, additional unpaired enumerators with agreeing paired values, or an enum against an integer of equal width that represents every enumerator remain unverified and can accept waivers. An embedded guest pointer against an unsigned 32-bit native field at the same offset gives `LAYOUT_POINTER` until translation is established.
 
 For a flexible array, the compiler can still measure the fixed part, tail offset and element type. The runtime length remains unknown. File-scope probes cannot name a wrapper-local type, even if a global type has the same name.
 
@@ -136,7 +136,7 @@ Run `python3 prepare_sample.py --cc gcc` again to restore matching sample settin
 
 Both CMake targets fail on either nonzero status. In JSON, each linked import has a verdict. Findings include a code, a parameter or result path and the available evidence. A multi-app report has a `modules` entry per app. Native lint returns a `providers` inventory, including the registration table, wrapper, signature and location.
 
-The per-import `provider_complete` flag states whether registration discovery is complete. When it is false, a known table cannot establish precedence over unresolved registrations, so the import stays unverified and provider-specific ABI and layout verdicts are deferred. Independent guest lowering findings remain available.
+In a check report, the per-import `provider_complete` flag states whether lookup is complete for that module. A discovery finding with a known `registration_module` affects only imports from that module. An unknown module or an opaque table consumer can affect every import. The run can still exit 2 when some individual imports verify. Incomplete imports retain comparisons against the known provider as unverified findings with `candidate_provider` and `candidate_status`. They identify the table, wrapper and original result without establishing which provider is used. Independent guest lowering findings retain their status.
 
 `records_checked` counts complete parameter layout comparisons, including comparisons that found differences. A partial comparison can prove a mismatch while contributing zero completed records. Check the actual findings alongside `guest_records_probed` and `native_records_probed`.
 
@@ -211,7 +211,27 @@ These proposals describe possible extensions to the current implementation. Each
 | Compilation database diagnostics | Extend the existing database and entry diagnostics for malformed fields to identify unsupported launchers, problematic option operands and ambiguous multiple inputs by source and option. | Feed missing directories, non-string arguments, compiler launchers, incomplete option pairs, forced includes and multiple sources. Require a stable JSON input error and exit 2 for unsupported entries. Keep valid operands paired with their options. |
 | Compiler launchers and response files | Support recognized `ccache` and `sccache` launchers and expand trusted response files using the build driver’s quoting and path conventions. Apply the normal option checks to the expanded command. | Compare with direct commands for spaced paths, quoted definitions, nested files, missing inputs, cycles, multiple sources and output flags. Unsupported or ambiguous expansions should give an input error before compiler execution. |
 
+## Follow-up fixes
+
+The [review of the fixes](#review-of-the-fixes) records the findings at `f5486b1c6`. This follow-up addresses V19–V23, C20–C27, P7 and P8 while preserving the earlier review and its original measurements.
+
+| Items | Current rule |
+| --- | --- |
+| P7, P8 | Preserve vendor target options, strip dependency outputs and reject known additional side outputs. Use the [exact replay overrides](test-tools/struct-layout-checker/README.md#preprocessed-sources-and-compiler-options) for other reviewed switches. |
+| C20–C22 | Recognize binary-search readers and their result aliases, resolve getter columns of constant global arrays and distinguish macro-local jumps from jumps that skip registration. |
+| C23, C25 | Accept proved failure exits and limit incomplete lookup to affected modules. Show known-provider differences as unverified evidence while precedence remains uncertain. |
+| C24, C26, V20, V23 | Byte pointers carry no copy layout. Model typed copies in both directions, infer erased parameters from local records and compare member-array element records with compiler measurements. |
+| V19 | Require logging evidence before treating a variadic argument as a pointer-value use. Deferred logging controls retain their results. |
+| V21, V22 | Exchanged field names remain mismatches. Equal-width private enum/integer pairs stay unverified when both types represent every enumerator. |
+| C27 | Follow unchanged const row aliases, walking pointers, statement-macro traces and empty-table skips. Recognize empty local and private static runtime initializers, guarded repeat setup and casts through integers that preserve all pointer bits. |
+
+The [sample](samples/wasm-api-check-review/README.md#follow-up-items) reproduced 21 findings and passed 13 controls before this round. With the fixes, Clang and GCC each produced 21 `FIXED` and 13 `OK` lines. The default run retained 32 `FIXED` and 10 `OK` lines. No scenario required a changed expectation.
+
+The [regression suite](test-tools/struct-layout-checker/tests/integration/test_review_sample.py) combines two Windows path mappings, a complete target command, unoptimized lookup code, deferred logging, local row aliases and empty-table skips. With the ILP32 stand-in, lint found all 17 providers and the linked check reported the alignment difference for `port_enqueue`. The Linux Debug configuration verified all 240 providers. The licensed compiler and original embedded build remain separate validation steps.
+
 ## Review of the fixes
+
+This section is historical. Its verdict, measurements and reproduction counts describe `f5486b1c6` before the follow-up fixes summarized above.
 
 This section reviews commit `f5486b1c6` on `dev/wamr-api-checker`, 18 commits on top of upstream `e14f74585`. It covers the five commits that are summarized under [Fixes following the review](#fixes-following-the-review). They answer the [review of the squashed branch](#review-of-the-squashed-branch), whose items were V7–V18, C12–C19, P5 and P6. New items continue that numbering. V items are wrong verdicts, C items are coverage gaps and P items concern the replay of build commands. Every example uses invented names. The [review sample](samples/wasm-api-check-review/README.md#follow-up-items) reproduces each new item with `python3 run.py --followup`.
 
@@ -586,6 +606,8 @@ The first four have scenarios. The others were tried with scratch files.
 - Cases that gave correct results: a table entry written through `natives + 0`, a struct member, `memcpy`, a helper in another file, a `void *` name and a struct assignment; a count that refers to itself; a registering function that is called under a condition; two entry points that register the same name; a lookup in another file, a lookup that returns a field and a lookup with other parameter order; a loop bound written with `sizeof`; a private enum with exchanged values; a private copy with one more field; a cast to two record types.
 
 ## Fixes following the review
+
+This summary records the first five fix commits through `f5486b1c6`. The [follow-up fixes](#follow-up-fixes) refine their copy, logging and incomplete-provider rules.
 
 The [review sample](samples/wasm-api-check-review/README.md) reproduced all 32 host scenarios and passed all 10 controls before the fixes. With the fixes, Clang 18, Clang 21 and GCC produced 32 `FIXED` and 10 `OK` lines each, including the 32-bit alignment scenario. The [historical review](#review-of-the-squashed-branch) below preserves the original findings and measurements.
 
