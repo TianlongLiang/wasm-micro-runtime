@@ -63,12 +63,15 @@ def find_candidates(imp, units, provider=None):
 
 
 def _shape(fn, unit):
-    params, result = type_shape([fn["params"], fn["result"]], unit)
+    params, result, imported_result = type_shape(
+        [fn["params"], fn["result"], fn.get("forwarding_import", {}).get("result")], unit
+    )
     return (
         fn.get("calling_convention", "c"),
         fn.get("variadic", False),
         params,
         result,
+        imported_result,
     )
 
 

@@ -218,6 +218,14 @@ functionFact(ASTContext &ctx, const FunctionDecl *f)
         const Expr *expression = dyn_cast<Expr>(statement);
         if (auto *ret = dyn_cast<ReturnStmt>(statement))
             expression = ret->getRetValue();
+        else if (!f->getReturnType()->isVoidType())
+            return out;
+        if (body->size() == 1 && expression
+            && f->getReturnType()->isVoidType()) {
+            if (auto *cast = dyn_cast<CastExpr>(expression->IgnoreParens()))
+                if (cast->getCastKind() == CK_ToVoid)
+                    expression = cast->getSubExpr();
+        }
         if (body->size() == 2) {
             auto *decl = dyn_cast<DeclStmt>(*body->body_begin());
             auto *local = decl && decl->isSingleDecl()
@@ -278,7 +286,8 @@ functionFact(ASTContext &ctx, const FunctionDecl *f)
                 { "module", module ? module->getImportModule().str() : "env" },
                 { "field", field ? field->getImportName().str()
                                  : callee->getNameAsString() },
-                { "function", callee->getNameAsString() }
+                { "function", callee->getNameAsString() },
+                { "result", typeFact(ctx, callee->getReturnType()) }
             };
         }
     }

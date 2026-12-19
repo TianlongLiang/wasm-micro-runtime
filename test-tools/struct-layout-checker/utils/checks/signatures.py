@@ -63,7 +63,9 @@ def check_lowering(fn, imp):
         return [finding("unverified", "GUEST_ABI", "unmodeled guest lowering or arity")]
     pairs = [(f"param[{i}]", t, actual) for i, (t, actual)
              in enumerate(zip(fn["params"], imp["params"]))]
-    pairs.append(("result", fn["result"], next(iter(imp["results"]), "void")))
+    # The facade may discard the result or convert it after the imported call.
+    result = fn.get("forwarding_import", {}).get("result", fn["result"])
+    pairs.append(("result", result, next(iter(imp["results"]), "void")))
     errors = []
     for path, typ, actual in pairs:
         kind, size = typ["kind"], typ.get("size")

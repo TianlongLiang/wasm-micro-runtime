@@ -297,3 +297,60 @@ void install(void){wasm_runtime_register_natives("env",symbols,1);}
     assert any(
         f["code"] == "MEMORY_ROLE" and "bypasses" in f["message"] for f in report["findings"]
     )
+
+
+@pytest.mark.parametrize("discard", ["", "(void)"])
+@pytest.mark.parametrize("result", ["int", "long long"])
+def test_discarded_import_result_still_uses_linked_abi(tmp_path, discard, result):
+    from .cli_helpers import build_native, invoke
+
+    guest = tmp_path / "guest.c"
+    guest.write_text(f"""
+struct Data {{ int value; }};
+__attribute__((import_module("env"), import_name("send")))
+extern {result} raw(unsigned);
+static void send(struct Data *p) {{ {discard}raw((unsigned)p); }}
+int run(void) {{ struct Data d = {{1}}; send(&d); return 0; }}
+""")
+    (tmp_path / "native.c").write_text("""
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {const char *symbol; void *func_ptr;
+    const char *signature; void *attachment;} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+struct Data { int value; };
+static int wrap(wasm_exec_env_t env, struct Data *p) { return p->value; }
+static NativeSymbol table[] = {{"send", wrap, "(*)i", 0}};
+void install(void) { wasm_runtime_register_natives("env", table, 1); }
+""")
+    build_guest(guest, tmp_path, "wasm32")
+    build_native(tmp_path)
+    report = invoke(tmp_path)
+    assert report["coverage"]["records_checked"] == 1
+    assert report["exit_code"] == (0 if result == "int" else 1), report
+    assert [f["code"] for f in report["findings"]] == ([] if result == "int" else ["IMPORT_TYPE"])
+    assert invoke(tmp_path, "layout")["exit_code"] == 0
+
+
+def test_discarding_a_changed_call_does_not_prove_forwarding(tmp_path):
+    facts = extract(tmp_path, """
+__attribute__((import_module("env"), import_name("send"))) extern int raw(unsigned);
+void send(int *p) { (void)raw((unsigned)p + 1); }
+""", mode="guest", flags=("--target=wasm32",))
+    wrapper = next(f for f in facts["functions"] if f["name"] == "send")
+    assert "forwarding_import" not in wrapper
+
+
+def test_void_facades_cannot_hide_conflicting_raw_results(tmp_path):
+    from utils.checks.guest import find_candidates, resolve_declaration
+
+    units = []
+    for result in ("int", "long long"):
+        directory = tmp_path / result
+        directory.mkdir()
+        units.append(extract(directory, f"""
+__attribute__((import_module("env"), import_name("send"))) extern {result} raw(unsigned);
+void send(int *p) {{ raw((unsigned)p); }}
+""", mode="guest", flags=("--target=wasm32",)))
+    candidates = find_candidates({"module": "env", "field": "send"}, units)
+    assert len(candidates) == 2
+    assert resolve_declaration(candidates) == (None, None)
