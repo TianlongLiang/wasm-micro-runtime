@@ -23,12 +23,17 @@ struct RegistrationLoop {
         const clang::Expr *module, *getter, *table, *count;
     };
     const clang::ForStmt *loop;
+    const clang::CallExpr *getterCall;
     const clang::Expr *initial, *limit;
     std::vector<Row> rows;
     llvm::json::Array failureHelpers;
 };
 std::optional<RegistrationLoop>
-registrationLoop(clang::ASTContext &, const clang::CallExpr *);
+registrationLoop(clang::ASTContext &, const clang::CallExpr *,
+                 std::string *rejection = nullptr);
+bool
+forwardingBody(clang::ASTContext &, const clang::CompoundStmt *,
+               const clang::CallExpr *, llvm::json::Array &);
 bool isNativeSymbol(clang::QualType);
 
 std::string

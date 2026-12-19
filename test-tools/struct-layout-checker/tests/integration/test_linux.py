@@ -3,6 +3,7 @@
 import json
 import shlex
 import shutil
+import subprocess
 from pathlib import Path
 
 from ..paths import FIXTURES, ROOT
@@ -60,3 +61,28 @@ def test_linux_socket_output_size_mismatch(linux_build, tmp_path):
         and f["code"].startswith("LAYOUT")
         for f in report["findings"]
     )
+
+
+def test_wasi_threads_as_the_first_and_only_registration(tmp_path):
+    # With no earlier libc registration, initialization and the first
+    # registration still share a forward jump to the same failure label.
+    subprocess.run(
+        [
+            "cmake",
+            "-S",
+            ROOT / "product-mini/platforms/linux",
+            "-B",
+            tmp_path,
+            "-DCMAKE_C_COMPILER=" + shutil.which("clang"),
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            "-DWAMR_BUILD_SIMD=0",
+            "-DWAMR_BUILD_LIBC_BUILTIN=0",
+            "-DWAMR_BUILD_LIBC_WASI=0",
+            "-DWAMR_BUILD_LIB_PTHREAD=0",
+            "-DWAMR_BUILD_LIB_WASI_THREADS=1",
+        ],
+        check=True,
+    )
+    report = invoke(tmp_path, "lint")
+    assert report["exit_code"] == 0, report["findings"]
+    assert [(p["module"], p["field"]) for p in report["providers"]] == [("wasi", "thread-spawn")]

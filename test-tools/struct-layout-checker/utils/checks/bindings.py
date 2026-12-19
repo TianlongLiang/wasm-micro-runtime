@@ -23,10 +23,37 @@ def _registrations(units, functions, tables, getters, findings):
             escaped.add(id(table))
 
     for unit in units:
+        for site in unit.get("symbol_consumers", []):
+            _, helper = _lookup(functions, unit, site["function"])
+            if not helper:
+                findings.append(
+                    finding(
+                        "unverified",
+                        "PROVIDER_UNRESOLVED",
+                        f"unresolved symbol table consumer {site['function']}",
+                        location=site["location"],
+                    )
+                )
+        for site in unit.get("symbol_outputs", []):
+            _, getter = _lookup(getters, unit, site["function"])
+            if not getter or getter["unresolved"]:
+                findings.append(
+                    finding(
+                        "unverified",
+                        "PROVIDER_UNRESOLVED",
+                        f"unproved symbol table output from {site['function']}",
+                        location=site["location"],
+                    )
+                )
         for getter in unit.get("dynamic_getters", []):
             mark_dynamic(unit, getter=getter)
         for call in unit["registration_calls"]:
             if call["function"] == "wasm_runtime_full_init" and call["count"] == 0:
+                continue
+            if call["mode"] == "reader":
+                _, fn = _lookup(functions, unit, call["function"])
+                if not fn or call["parameter"] not in fn.get("symbol_readers", ()):
+                    mark_dynamic(unit, call["table"], call["getter"])
                 continue
             if call["mode"] == "candidate":
                 _, fn = _lookup(functions, unit, call["function"])
@@ -35,8 +62,10 @@ def _registrations(units, functions, tables, getters, findings):
                     # Passing a symbol table to an unrelated function can
                     # change it, even when that function has the same ABI.
                     mark_dynamic(unit, call["table"], call["getter"])
-                    if (not fn or fn.get("registration_forwarder_target")) and (
-                        call["table"] or call["getter"] or call["function"] == "<indirect>"
+                    if (
+                        not fn
+                        or fn.get("registration_forwarder_target")
+                        or fn.get("registration_forwarder")
                     ):
                         findings.append(
                             finding(
@@ -48,6 +77,11 @@ def _registrations(units, functions, tables, getters, findings):
                         )
                     continue
                 call = dict(call, mode=mode)
+            for name in call.get("status_guards", []):
+                _, getter = _lookup(getters, unit, name)
+                if not getter or getter["unresolved"] or getter.get("status") != 0:
+                    call = dict(call, unresolved=True)
+                    break
             if _failure_may_register(functions, unit, call.get("failure_helpers", [])):
                 call = dict(call, unresolved=True)
             calls.append((unit, call))
@@ -65,6 +99,8 @@ def _forwarder_mode(functions, unit, name):
         if key in seen:
             return None
         seen.add(key)
+        if _failure_may_register(functions, unit, function.get("forwarder_helpers", [])):
+            return None
         if function.get("registration_forwarder"):
             return function["registration_forwarder"]
         name = function.get("registration_forwarder_target")
@@ -294,7 +330,10 @@ def providers(units):
             limit = len(table["rows"]) if count is None or call["unresolved"] else count
             sorted_extent[id(table)] = max(sorted_extent[id(table)], limit)
         if call["unresolved"] or (call["conditional"] and not call["count_guard"]):
-            incomplete(call, "PROVIDER_DYNAMIC", "cannot determine registration at compile time")
+            reason = "cannot determine registration at compile time"
+            if call.get("loop_rejection"):
+                reason += f", rejected loop statement at {call['loop_rejection']}"
+            incomplete(call, "PROVIDER_DYNAMIC", reason)
             continue
         if not table or not module or count is None or not 0 <= count <= len(table["rows"]):
             incomplete(

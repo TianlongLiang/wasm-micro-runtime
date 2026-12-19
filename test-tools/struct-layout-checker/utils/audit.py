@@ -41,15 +41,18 @@ def _check_import(imp, row, declaration, registrations_complete, scalar_enums=Fa
         issues.append(finding("unverified", "GUEST_DECLARATION", imp["declaration_error"]))
     else:
         issues.extend(check_lowering(fn, imp))
+    # A later registration can override even an exact match in a known table.
+    # Only guest lowering is independent of the selected provider.
+    imp["provider_complete"] = registrations_complete
+    if not registrations_complete:
+        return issues + [
+            finding(
+                "unverified",
+                "PROVIDER_UNRESOLVED",
+                "incomplete registrations prevent provider lookup",
+            )
+        ]
     if not row:
-        if not registrations_complete:
-            return issues + [
-                finding(
-                    "unverified",
-                    "PROVIDER_UNRESOLVED",
-                    "incomplete registrations prevent provider lookup",
-                )
-            ]
         return issues + [finding("mismatch", "MISSING_PROVIDER", "no matching registration")]
     signature = registration_signature(row)
     issues.extend(check_wrapper(row, dict(imp, guest=fn), signature))

@@ -613,3 +613,80 @@ def test_forwarded_registration_preserves_unchanged_arrays(tmp_path):
     rows, errors = providers([extract(tmp_path, text)])
     assert not errors
     assert [(r["module"], r["field"], r["signature"]) for r in rows] == [("env", "api", "(i)i")]
+
+
+@pytest.mark.parametrize(
+    "operation,safe",
+    [
+        ("return !strcmp(list[i].symbol, name);", True),
+        ("return list->func_ptr != 0;", True),
+        ("return list && list[i].symbol;", True),
+        ("if (list) return list->signature != 0;", True),
+        ("if (list) save(list);", False),
+        ("((NativeSymbol *)list)->signature = 0;", False),
+        ("save(list);", False),
+        ("save(&list[i]);", False),
+        ("save(&list[i].symbol);", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "signature,arguments",
+    [
+        ("const char *name, const NativeSymbol *list, unsigned i", '"port", p, 0'),
+        ("const NativeSymbol *list, const char *name, unsigned i", 'p, "port", 0'),
+    ],
+)
+def test_const_table_reader_needs_a_visible_read_only_body(
+    tmp_path, operation, safe, signature, arguments
+):
+    caller = extract(
+        tmp_path,
+        GETTER_CALL.replace("ACTION", f"lookup({arguments});").replace(
+            "void start", f"int lookup({signature}); void start"
+        ),
+    )
+    assert not providers([caller])[0]
+    other = tmp_path / "other"
+    other.mkdir()
+    reader = extract(
+        other,
+        NATIVE_SYMBOLS + f"""
+        extern void save(const void *);
+        extern int strcmp(const char *, const char *);
+        int lookup({signature}) {{ {operation} return 0; }}
+        """,
+    )
+    rows, errors = providers([caller, reader])
+    assert bool(rows) == safe
+    assert bool(errors) != safe
+
+
+@pytest.mark.parametrize(
+    "arguments,prototype",
+    [
+        ('"port", p, n', "const char *, NativeSymbol *, unsigned"),
+        ("p, n", "NativeSymbol *, unsigned"),
+        ("p", "const NativeSymbol *"),
+        ("(void *)p", "void *"),
+        ("&p", "NativeSymbol **"),
+    ],
+)
+def test_opaque_consumer_of_a_parameter_makes_selection_incomplete(tmp_path, arguments, prototype):
+    code = NATIVE_SYMBOLS + f"""
+    extern int external({prototype});
+    static int install(NativeSymbol *p, unsigned n) {{ return external({arguments}); }}
+    static int impl(void *env) {{ return 0; }}
+    static NativeSymbol api[] = {{{{"read", impl, "()i", 0}}}};
+    void start(void) {{ install(api, 1); }}
+    """
+    rows, errors = providers([extract(tmp_path, code)])
+    assert not rows and "PROVIDER_UNRESOLVED" in {issue["code"] for issue in errors}
+
+
+def test_indirect_getter_outside_a_proved_loop_cannot_modify_a_known_table(tmp_path):
+    code = GETTER_CALL.replace(
+        "ACTION",
+        "unsigned (*select)(NativeSymbol **) = get_api; NativeSymbol *q; "
+        "select(&q); q[0].symbol = 0;",
+    )
+    assert providers([extract(tmp_path, code)])[1]

@@ -41,6 +41,7 @@ def test_matching_c_build_and_database_paths(tmp_path):
     assert result["exit_code"] == 0, result["findings"]
     assert result["coverage"]["providers"] == 3
     assert result["coverage"]["imports"] == result["coverage"]["verified"] == 3
+    assert all(i["provider_complete"] for i in result["imports"])
     assert result["coverage"]["records_checked"] == 2
     assert (
         invoke(tmp_path, native_db=tmp_path, guest_db=tmp_path / "guest_commands.json")["exit_code"]
@@ -351,3 +352,24 @@ void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
     lint = invoke(tmp_path, "lint")
     assert lint["exit_code"] == 2
     assert [f["code"] for f in lint["findings"]] == ["MISSING_SIGNATURE"]
+
+
+@pytest.mark.parametrize("mutation", [None, "wrapper"])
+def test_unknown_override_defers_even_a_known_provider(tmp_path, mutation):
+    build_sample(tmp_path, mutation)
+    host = tmp_path / "native.c"
+    host.write_text(
+        host.read_text().replace(
+            "sizeof(native_symbols) / sizeof(native_symbols[0]));",
+            """sizeof(native_symbols) / sizeof(native_symbols[0]));
+    unsigned n = 2;
+    n -= 1;
+    wasm_runtime_register_natives("env", native_symbols, n);""",
+        )
+    )
+    report = invoke(tmp_path)
+    assert report["coverage"]["providers"] == 3
+    assert report["exit_code"] == 2
+    assert all(not i["provider_complete"] for i in report["imports"])
+    assert all(i["status"] == "unverified" for i in report["imports"])
+    assert {f["code"] for f in report["findings"]} == {"PROVIDER_DYNAMIC", "PROVIDER_UNRESOLVED"}

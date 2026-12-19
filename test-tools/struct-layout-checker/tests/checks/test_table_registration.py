@@ -185,9 +185,9 @@ def test_designated_module_table_surrounded_by_initialization_and_cleanup(tmp_pa
     )
     # Remove only the original enum after the table.
     text = text.replace("\nenum { FIRST, SECOND, MOD_NUM };\nextern void", "\nextern void")
-    text = text.replace(
-        " for (unsigned i=0;", " if (!initialize(0)) return 0;\n for (unsigned i=0;"
-    )
+    text = text.replace(" for (unsigned i=0;", " initialize(0);\n for (unsigned i=0;")
+    skipped = text.replace(" initialize(0);", " if (!initialize(0)) return 0;")
+    assert not providers([extract(tmp_path, skipped)])[0]
     rows, errors = providers([extract(tmp_path, text)])
     assert not errors, errors
     assert [(r["module"], r["field"]) for r in rows] == [("first", "api"), ("second", "api")]
@@ -431,3 +431,31 @@ def test_getter_count_conversions_keep_their_value(tmp_path, declaration, result
     )
     unit = extract(tmp_path, text)
     assert unit["getters"][0]["count"] == expected
+
+
+@pytest.mark.parametrize("terms", [1, 128, 256])
+@pytest.mark.parametrize("first,safe", [("0", True), ("i++", False)])
+def test_expanded_format_checks_visit_even_the_deepest_operand(tmp_path, terms, first, safe):
+    # A left-deep sum with a realistic expanded length (over 60k at 256 terms).
+    prefix = """
+#define AT(fmt, i) ((sizeof(fmt) > (i)+1 && (fmt)[i] == '%' && (fmt)[(i)+1] == 'p') ? 1 : 0)
+"""
+    checks = " + ".join(
+        f'AT("unable to register native module %s, check the module configuration", {i})'
+        for i in range(terms)
+    )
+    macro = f"""
+#define LOG(name) do {{ int ok = ({first} + {checks}) == 0; if (ok) log_error(name); }} while (0)
+"""
+    source = prefix + macro + REAL.replace("log_error(name);", "LOG(name);")
+    rows, errors = providers([extract(tmp_path, source)])
+    assert len(rows) == (2 if safe else 0)
+    assert bool(errors) != safe
+
+
+def test_deep_expression_cannot_hide_a_registration_guard(tmp_path):
+    call = 'wasm_runtime_register_natives("port", symbols, 1)'
+    body = "if (enabled) (void)(" + call + " + 0" * 120 + ");"
+    source = SOURCE.split("int register_all")[0] + "void start(int enabled) {" + body + "}"
+    rows, errors = providers([extract(tmp_path, source)])
+    assert not rows and errors[0]["code"] == "PROVIDER_DYNAMIC"
