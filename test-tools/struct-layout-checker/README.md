@@ -242,6 +242,8 @@ Enum comparisons first match exact names. For separately named definitions, each
 
 A union member can represent a guest pointer as an unsigned 32-bit native offset when the wrapper explicitly converts that member. Active member selection remains unchecked.
 
+For anonymous unions the compiler measures each promoted member through its enclosing record, including offsets, sizes and alignment for addressable members. Members of one union must overlap. The checker also compares nested layouts, following fields and total size. Missing group evidence or inconsistent promoted offsets leave the record unverified.
+
 Union payloads are checked for layout only. The probes use `__builtin_classify_type` to distinguish unions from structs. Members are matched by name and compared recursively, so reordering a union alone is harmless. `check` compares both member lists. `layout` can check only the guest-declared names. See `union_layout_only` and `union_member_coverage` on the record in JSON output. The checker does not prove which member is active.
 
 Use direct compiler commands with explicit arguments. The checker strips

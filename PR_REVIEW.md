@@ -398,7 +398,7 @@ typedef struct {
 
 The record gives `LAYOUT_UNSUPPORTED` "Promoted anonymous union members need independent union layout evidence". On the firmware, the records of two imports contain anonymous unions.
 
-**Fix.** Measure each promoted member through the enclosing record with `offsetof`, `sizeof` and `_Alignof` on the member. Check that all members of one anonymous union share one offset. Compare each member recursively, and compare the offset of the next field and the size of the enclosing record.
+**Implemented.** For anonymous unions the compiler measures each promoted member through its enclosing record, including offsets, sizes and alignment for addressable members. Members of one union must overlap. The checker also compares nested layouts, following fields and total size. Missing group evidence or inconsistent promoted offsets leave the record unverified.
 
 #### C6. A facade that passes the size of a scalar pointee
 

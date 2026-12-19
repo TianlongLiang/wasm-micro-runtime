@@ -103,8 +103,9 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
         name = r->getTypedefNameForAnonDecl()->getNameAsString();
     llvm::json::Array fields;
     bool anonymousUnion = false;
-    std::function<void(const RecordDecl *, uint64_t)> appendFields =
-        [&](const RecordDecl *record, uint64_t base) {
+    unsigned nextGroup = 0;
+    std::function<void(const RecordDecl *, uint64_t, unsigned)> appendFields =
+        [&](const RecordDecl *record, uint64_t base, unsigned group) {
             unsigned index = 0;
             auto &partLayout = ctx.getASTRecordLayout(record);
             for (auto *f : record->fields()) {
@@ -112,7 +113,8 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
                 if (f->isAnonymousStructOrUnion()) {
                     auto *nested = f->getType()->getAs<RecordType>()->getDecl();
                     anonymousUnion |= nested->isUnion();
-                    appendFields(nested, bits);
+                    appendFields(nested, bits,
+                                 nested->isUnion() ? ++nextGroup : group);
                     continue;
                 }
                 if (f->isBitField() && f->getName().empty())
@@ -123,6 +125,8 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
                     { "type", typeFact(ctx, f->getType()) },
                     { "location", location(ctx, f->getLocation()) }
                 };
+                if (group)
+                    item["anonymous_union_group"] = (int64_t)group;
                 if (f->isBitField())
                     item["bit_width"] = (int64_t)f->getBitWidth()
                                             ->EvaluateKnownConstInt(ctx)
@@ -130,7 +134,7 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
                 fields.push_back(std::move(item));
             }
         };
-    appendFields(r, 0);
+    appendFields(r, 0, 0);
     return llvm::json::Object{
         { "id", recordId(ctx, r) },
         { "name", name },
@@ -138,7 +142,7 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
         { "size", (int64_t)layout.getSize().getQuantity() },
         { "align", (int64_t)layout.getAlignment().getQuantity() },
         { "endian", ctx.getTargetInfo().isBigEndian() ? "big" : "little" },
-        { "union", r->isUnion() || anonymousUnion },
+        { "union", r->isUnion() },
         { "anonymous_union", anonymousUnion },
         { "fields", std::move(fields) },
         { "location", location(ctx, r->getLocation()) }

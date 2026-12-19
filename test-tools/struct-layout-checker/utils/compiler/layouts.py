@@ -112,6 +112,8 @@ def measure_records(unit, ids, command):
                 bitfields.append((rec, typ, field, sign))
                 continue
             read(field, "offset", f"offsetof({typ}, {name})")
+            if field.get("anonymous_union_group"):
+                read(field, "member_align", f"_Alignof(__typeof__((({typ} *)0)->{name}))")
             field_type(field["type"], f"(({typ} *)0)->{name}")
 
     for key in sorted(ids):
@@ -152,6 +154,17 @@ def measure_records(unit, ids, command):
                         if sign["signed"] and field["bit_width"] > 1 else blob)
             if negative != expected:
                 raise ValueError("signed bitfield representation is not two's complement")
+    for rec in measured.values():
+        if rec.get("anonymous_union"):
+            groups = {}
+            for field in rec["fields"]:
+                group = field.get("anonymous_union_group")
+                if group:
+                    groups.setdefault(group, []).append(field)
+            if not groups or any(len({f["offset"] for f in fields}) != 1
+                                 for fields in groups.values()):
+                raise ValueError("anonymous union member offsets are inconsistent")
+            rec["anonymous_union_measured"] = True
     for value, outcome in shapes:
         if not outcome["valid"]:
             raise ValueError(f"{command.source}: incompatible array or record in probe for {value}")

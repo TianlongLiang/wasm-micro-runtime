@@ -83,12 +83,13 @@ def test_one_bit_signed_and_full_width_fields_compile_with_warnings_as_errors(tm
     assert [f["bit_width"] for f in result["fields"]] == [1, 32]
 
 
-def test_anonymous_union_stays_unverified(tmp_path):
+def test_anonymous_union_is_measured(tmp_path):
     unit = extract(tmp_path, "struct Data { union { unsigned a; unsigned b; }; };")
     rec = next(r for r in unit["records"] if r["name"] == "Data")
     command = Command(shutil.which("gcc"), tmp_path / "fixture.c", [], tmp_path)
     result = measure_records(unit, {rec["id"]}, command)[rec["id"]]
-    assert any(f["status"] == "unverified" for f in compare_record(result, result))
+    assert result["anonymous_union_measured"] is True
+    assert compare_record(result, result) == []
 
 
 def test_reversed_field_order_changes_object_masks(tmp_path):
@@ -283,3 +284,43 @@ def test_strict_bitfields_in_preprocessed_inputs(tmp_path, compiler):
     command = Command(shutil.which(compiler), generated, ["-Wsign-conversion", "-Werror"], tmp_path)
     actual = measure_records(unit, {rec["id"]}, command)[rec["id"]]
     assert actual["fields"][0]["bit_width"] == 3
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_promoted_anonymous_union_records_and_following_field(tmp_path, compiler):
+    text = """struct Data {
+      unsigned kind;
+      union {
+        struct { unsigned char addr, speed; } i2c;
+        struct { unsigned hz; unsigned char mode; } spi;
+      };
+      unsigned tail;
+    };"""
+    unit = extract(tmp_path, text)
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(shutil.which(compiler), tmp_path / "fixture.c", [], tmp_path)
+    actual = measure_records(unit, {rec["id"]}, command)
+    root = actual[rec["id"]]
+    assert root["union"] == 0
+    assert [f["offset"] for f in root["fields"]] == [0, 4, 4, 12]
+    assert [f.get("member_align") for f in root["fields"]] == [None, 1, 4, None]
+    assert compare_record(root, root, guest_records=actual, native_records=actual) == []
+    reordered = copy.deepcopy(root)
+    reordered["fields"][1:3] = reversed(reordered["fields"][1:3])
+    assert compare_record(root, reordered, guest_records=actual, native_records=actual) == []
+    reordered["fields"][1]["member_align"] = 1
+    assert any(f["code"] == "LAYOUT_ALIGNMENT" for f in compare_record(
+        root, reordered, guest_records=actual, native_records=actual))
+    changed = copy.deepcopy(root)
+    changed["fields"][-1]["offset"] += 4
+    assert any(f["code"] == "LAYOUT" for f in compare_record(
+        root, changed, guest_records=actual, native_records=actual))
+    changed_records = copy.deepcopy(actual)
+    inner = next(r for r in changed_records.values()
+                 if any(f["name"] == "hz" for f in r["fields"]))
+    inner["fields"][0]["type"]["signed"] = True
+    assert any(f["code"] == "LAYOUT_SIGNEDNESS" for f in compare_record(
+        root, root, guest_records=actual, native_records=changed_records))
+    (tmp_path / "fixture.c").write_text(text.replace("union {", "struct {"))
+    with pytest.raises(ValueError, match="anonymous union"):
+        measure_records(unit, {rec["id"]}, command)

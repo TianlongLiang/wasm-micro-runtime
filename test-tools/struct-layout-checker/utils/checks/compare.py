@@ -1,7 +1,14 @@
 """Compare typed guest and native memory representations."""
+from itertools import groupby
 from os.path import commonprefix
 
 from ..report import finding
+
+
+def _member_order(fields):
+    """Keep struct order while allowing reordered members within a promoted union."""
+    for group, members in groupby(fields, key=lambda f: f.get("anonymous_union_group")):
+        yield from sorted(members, key=lambda f: f["name"]) if group else members
 
 
 def compare_record(guest, native, path="", *, guest_records=None, native_records=None,
@@ -118,14 +125,15 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
             current_locations.update(previous_locations)
             return
         is_union = bool(g.get("union") or n.get("union"))
-        if g.get("anonymous_union") or n.get("anonymous_union"):
+        if any(r.get("anonymous_union") and not r.get("anonymous_union_measured")
+               for r in (g, n)):
             issue("unverified", "LAYOUT_UNSUPPORTED", path,
                   message="Promoted anonymous union members need independent union layout evidence")
         elif bool(g.get("union")) != bool(n.get("union")):
             issue("mismatch", "LAYOUT_TYPE", path,
                   "union" if g.get("union") else "struct",
                   "union" if n.get("union") else "struct")
-        elif is_union:
+        elif is_union or g.get("anonymous_union") or n.get("anonymous_union"):
             union_layout = True
             union_schema |= bool(g.get("guest_schema") or n.get("guest_schema"))
         for key, code in (("size", "LAYOUT"), ("align", "LAYOUT_ALIGNMENT"),
@@ -160,10 +168,15 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
                 issue("mismatch", "LAYOUT_FIELD", path + "." + name if path else name,
                       "missing", "present")
         else:
-            pairs = zip(gfields, nfields)
+            pairs = zip(_member_order(gfields), _member_order(nfields))
         for gf, nf in pairs:
             name = gf["name"]
             child_path = path + "." + name if path else name
+            if gf.get("anonymous_union_group") != nf.get("anonymous_union_group"):
+                issue("mismatch", "LAYOUT_TYPE", child_path,
+                      message="Promoted union membership differs")
+            if "member_align" in gf or "member_align" in nf:
+                equal("LAYOUT_ALIGNMENT", child_path, gf.get("member_align"), nf.get("member_align"))
             if not name or not nf["name"]:
                 issue("unverified", "LAYOUT_EVIDENCE", child_path,
                       message="Anonymous field")
