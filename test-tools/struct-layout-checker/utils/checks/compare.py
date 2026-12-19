@@ -1,8 +1,46 @@
 """Compare typed guest and native memory representations."""
+from copy import deepcopy
 from itertools import groupby
 from os.path import commonprefix
 
 from ..report import finding
+
+
+def type_shape(value, unit):
+    """Normalize a declaration while retaining the layout of each nested type."""
+    records = {r["id"]: r for r in unit["records"]}
+
+    def semantic(value, active=()):
+        if isinstance(value, list):
+            return [semantic(v, active) for v in value]
+        if not isinstance(value, dict):
+            return value
+        result = {
+            k: deepcopy(v) if k == "values" else semantic(v, active)
+            for k, v in value.items()
+            if k not in ("name", "spelling", "canonical", "location", "id", "record", "source")
+        }
+        key = value.get("record")
+        if key:
+            if key not in records:
+                result["record"] = key
+            elif key in active:
+                result["recursive_record"] = active.index(key)
+            else:
+                rec = records[key]
+                result["record"] = {
+                    k: semantic(v, (*active, key))
+                    for k, v in rec.items()
+                    if k not in ("id", "name", "spelling", "location", "fields")
+                }
+                # Field names remain part of the shared C contract.
+                result["record"]["fields"] = [
+                    dict(semantic(f, (*active, key)), name=f["name"])
+                    for f in rec.get("fields") or []
+                ]
+        return result
+
+    return semantic(value)
 
 
 def _member_order(fields):

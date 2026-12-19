@@ -108,3 +108,15 @@ def test_string_conversion_requires_guest_bytes_even_if_wrapper_ignores_them():
     reg["function"]["memory_evidence"] = [{"kind": "unused_pointer", "param": 0}]
     findings, _ = memory(reg, guest, records, records)
     assert [(f["code"], f["status"]) for f in findings] == [("MEMORY_ROLE", "mismatch")]
+
+
+def test_reinterpretation_keeps_independent_record_length_mismatches():
+    reg, guest, records = fixture()
+    reg["function"]["memory_evidence"] = [
+        {"kind": "typed_reinterpretation", "param": 0},
+        {"kind": "record_array", "param": 0, "native": "R", "count_param": 1, "units": "elements"},
+    ]
+    findings, _ = memory(reg, guest, records, records)
+    assert {(f["code"], f["status"]) for f in findings} >= {
+        ("MEMORY_ROLE", "unverified"), ("MEMORY_LENGTH", "mismatch")
+    }

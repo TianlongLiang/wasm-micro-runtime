@@ -1,21 +1,10 @@
 """Classify guest memory roles and check their compiler-derived evidence."""
-from pathlib import Path
-
+from ..compiler.path_mapping import source_position
 from .compare import compare_record
 from ..report import finding
 
 
 SCALAR_KINDS = {"int", "float", "enum", "bool"}
-
-
-def _source_position(unit, location):
-    """Resolve includes against the mapped command directory, keeping line and column."""
-    parts = location.rsplit(":", 2)
-    if len(parts) != 3 or not all(x.isdigit() for x in parts[1:]):
-        return location
-    command = unit.get("_command")
-    base = command.cwd if command else Path.cwd()
-    return (base / parts[0]).resolve(), parts[1], parts[2]
 
 
 def _scalar_record(typ, endian):
@@ -65,7 +54,7 @@ def _roles(nparams, gparams, codes, evidence):
     """
     observations = {}
     for item in evidence:
-        if "param" in item:
+        if "param" in item and item.get("kind") != "typed_reinterpretation":
             observations.setdefault(item["param"], []).append(item)
     result = {}
     for index, (nt, gt) in enumerate(zip(nparams, gparams)):
@@ -189,6 +178,11 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
             add("unverified", "MEMORY_ROLE", path,
                 "Native typed access has conflicting or incomplete evidence")
             continue
+        if any(e.get("kind") == "typed_reinterpretation" and e.get("param") == index
+               for e in evidence):
+            # Continue the declared comparison so confirmed mismatches survive.
+            add("unverified", "MEMORY_ROLE", path,
+                "The wrapper or its helper reinterprets a typed native pointer")
         kind = mapping.get("kind")
         if mapping:
             _check_length(mapping, index, codes, native_params, guest_params, add)
@@ -235,8 +229,8 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
             if native_record and guest_record:
                 if native_record.get("name") != guest_record.get("name") or (
                         native_record.get("location") and guest_record.get("location")
-                        and _source_position(native_unit, native_record["location"])
-                        != _source_position(guest_unit, guest_record["location"])):
+                        and source_position(native_unit, native_record["location"])
+                        != source_position(guest_unit, guest_record["location"])):
                     add("warning", "PRIVATE_RECORD_COPY", path,
                         "Erased native pointer uses a separate record definition",
                         native_location=native_record.get("location"),

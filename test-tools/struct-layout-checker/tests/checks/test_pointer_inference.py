@@ -720,25 +720,32 @@ def test_raw_offset_erasure_or_unexplained_conversion_stays_unverified(tmp_path,
     assert not any(e.get("kind") == "offset" for e in fn(facts, "wrapper")["memory_evidence"])
 
 
-@pytest.mark.parametrize("body", [
-    "return !!wasm_runtime_addr_app_to_native(env, (unsigned char)p->ptr);",
-    "unsigned short off = p->ptr; return !!wasm_runtime_addr_app_to_native(env, off);",
-    "unsigned off; if (p->ptr) off = p->ptr; return !!wasm_runtime_addr_app_to_native(env, off);",
-    "return wasm_runtime_validate_app_addr(env, p->ptr, 1);",
-    "p->ptr=0; return !!wasm_runtime_addr_app_to_native(env, p->ptr);",
-    "p->ptr++; return !!wasm_runtime_addr_app_to_native(env, p->ptr);",
-    "unsigned *alias=&p->ptr; *alias=1; return !!wasm_runtime_addr_app_to_native(env,p->ptr);",
-    "wasm_runtime_validate_app_addr(env, p->ptr, 1); "
-    "return !!wasm_runtime_addr_app_to_native(env, (unsigned char)p->ptr);",
-    "wasm_runtime_addr_app_to_native(env, p->ptr); "
-    "return !!wasm_runtime_addr_app_to_native(env, (unsigned char)p->ptr);",
-])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return !!wasm_runtime_addr_app_to_native(env, (unsigned char)p->ptr);",
+        "unsigned short off = p->ptr; return !!wasm_runtime_addr_app_to_native(env, off);",
+        "unsigned off; if (p->ptr) off = p->ptr; return !!wasm_runtime_addr_app_to_native(env, off);",
+        "return wasm_runtime_validate_app_addr(env, p->ptr, 1);",
+        "p->ptr=0; return !!wasm_runtime_addr_app_to_native(env, p->ptr);",
+        "p->ptr++; return !!wasm_runtime_addr_app_to_native(env, p->ptr);",
+        "unsigned *alias=&p->ptr; *alias=1; return !!wasm_runtime_addr_app_to_native(env,p->ptr);",
+        "wasm_runtime_validate_app_addr(env, p->ptr, 1); "
+        "return !!wasm_runtime_addr_app_to_native(env, (unsigned char)p->ptr);",
+        "wasm_runtime_addr_app_to_native(env, p->ptr); "
+        "return !!wasm_runtime_addr_app_to_native(env, (unsigned char)p->ptr);",
+    ],
+)
 def test_incomplete_embedded_offset_cannot_prove_conversion(tmp_path, body):
-    facts = extract(tmp_path, BODY + """
+    facts = extract(
+        tmp_path,
+        BODY
+        + """
 extern int wasm_runtime_validate_app_addr(void *, unsigned, unsigned);
 struct IO { unsigned ptr; };
 int io(wasm_exec_env_t env, struct IO *p) { BODY }
-""".replace("BODY", body))
+""".replace("BODY", body),
+    )
     wrapper = fn(facts, "io")
     native = {r["id"]: r for r in facts["records"]}
     guest = copy.deepcopy(native)
@@ -751,7 +758,10 @@ int io(wasm_exec_env_t env, struct IO *p) { BODY }
 
 
 def test_checked_full_width_embedded_offset_keeps_layout_coverage(tmp_path):
-    facts = extract(tmp_path, BODY + """
+    facts = extract(
+        tmp_path,
+        BODY
+        + """
 extern int wasm_runtime_validate_app_addr(void *, unsigned, unsigned);
 struct IO { unsigned ptr; };
 int io(wasm_exec_env_t env, struct IO *p) {
@@ -760,7 +770,8 @@ int io(wasm_exec_env_t env, struct IO *p) {
         return -1;
     return !!wasm_runtime_addr_app_to_native(env, off);
 }
-""")
+""",
+    )
     wrapper = fn(facts, "io")
     native = {r["id"]: r for r in facts["records"]}
     guest = copy.deepcopy(native)
@@ -770,3 +781,138 @@ int io(wasm_exec_env_t env, struct IO *p) {
     declaration = {"params": copy.deepcopy(wrapper["params"][1:])}
     issues, records = memory(reg, declaration, native, guest)
     assert not issues and len(records) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return ((struct Other *)data)->value;",
+        "Data *alias = data; return ((struct Other *)alias)->value;",
+        "void *alias = data; return ((struct Other *)alias)->value;",
+        "void *a = data; void *b = a; return ((struct Other *)b)->value;",
+        "void *a = 0; a = data; return ((struct Other *)a)->value;",
+        "return ((struct Other *)&*data)->value;",
+        "return ((struct Other *)&data[0])->value;",
+        "return ((struct Other *)(data + 1))->value;",
+    ],
+)
+def test_typed_pointer_reinterpretations_are_unverified(tmp_path, body):
+    facts = extract(
+        tmp_path,
+        BODY
+        + "struct Other { long long pad; unsigned value; };"
+        + "int wrapper(wasm_exec_env_t env, Data *data) {"
+        + body
+        + "}",
+    )
+    evidence = fn(facts, "wrapper")["memory_evidence"]
+    assert {"kind": "typed_reinterpretation", "param": 0} in evidence
+    reg, guest, records = fixture()
+    reg["function"]["memory_evidence"] = evidence
+    issues, _ = memory(reg, guest, records, records)
+    assert any(f["status"] == "unverified" and f["code"] == "MEMORY_ROLE" for f in issues)
+    native_records = copy.deepcopy(records)
+    native_records["host:1"]["size"] = 8
+    issues, _ = memory(reg, guest, native_records, records)
+    assert any(f["status"] == "mismatch" for f in issues)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return data->value;",
+        "const Data *alias = data; return alias->value;",
+        "return ((const Data *)data)->value;",
+        "return wasm_runtime_validate_native_addr(env, data, sizeof(*data));",
+        "Data copy; __builtin_memcpy(&copy, data, sizeof(copy)); return copy.value;",
+        "return ((const unsigned char *)data)[0];",
+        "return *(const int *)&data->value;",
+        "return *(int *)wasm_runtime_addr_app_to_native(env, data->value);",
+    ],
+)
+def test_typed_pointer_normal_uses_keep_their_contract(tmp_path, body):
+    facts = extract(tmp_path, BODY + "int wrapper(wasm_exec_env_t env, Data *data) {" + body + "}")
+    evidence = fn(facts, "wrapper")["memory_evidence"]
+    assert not any(e.get("kind") == "typed_reinterpretation" for e in evidence)
+    reg, guest, records = fixture()
+    reg["function"]["memory_evidence"] = evidence
+    issues, _ = memory(reg, guest, records, records)
+    assert not issues
+
+
+@pytest.mark.parametrize("helper_type,unverified", [("Other", True), ("Data", False)])
+@pytest.mark.parametrize("separate", [False, True, "changed-layout"])
+@pytest.mark.parametrize("with_env", [False, True])
+def test_typed_pointer_casts_in_one_level_helpers(
+    tmp_path, helper_type, unverified, separate, with_env
+):
+    from utils.checks.bindings import providers
+
+    common = (
+        BODY
+        + """
+struct Other { long long pad; unsigned value; };
+typedef struct NativeSymbol {const char *symbol;void *func_ptr;const char *signature;void *attachment;} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
+"""
+    )
+    helper = (
+        "int helper(wasm_exec_env_t env, void *p) { return (("
+        + ("struct Other" if helper_type == "Other" else "Data")
+        + " *)p)->value; }"
+    )
+    wrapper = """
+extern int helper(wasm_exec_env_t, void *);
+int wrapper(wasm_exec_env_t env, Data *data) { return helper(env,data); }
+static NativeSymbol symbols[]={{"api",wrapper,"(*)i",0}};
+void install(void) {wasm_runtime_register_natives("env",symbols,1);}
+"""
+    if not with_env:
+        helper = helper.replace("helper(wasm_exec_env_t env, ", "helper(")
+        wrapper = wrapper.replace("helper(wasm_exec_env_t, ", "helper(").replace(
+            "helper(env,", "helper("
+        )
+    if separate:
+        header = tmp_path / "shared.h"
+        header.write_text(common.replace("unsigned value;", "VALUE_TYPE value;"))
+        a, b = tmp_path / "a", tmp_path / "b"
+        a.mkdir()
+        b.mkdir()
+        helper_type_flag = "long long" if separate == "changed-layout" else "unsigned"
+        units = [
+            extract(
+                a, '#include "../shared.h"\n' + helper, flags=("-DVALUE_TYPE=" + helper_type_flag,)
+            ),
+            extract(b, '#include "../shared.h"\n' + wrapper, flags=("-DVALUE_TYPE=unsigned",)),
+        ]
+        unverified |= separate == "changed-layout"
+    else:
+        units = [extract(tmp_path, common + helper + wrapper)]
+    rows, issues = providers(units)
+    assert not issues
+    evidence = rows[0]["function"]["memory_evidence"]
+    assert any(e.get("kind") == "typed_reinterpretation" for e in evidence) == unverified
+
+
+@pytest.mark.parametrize("declared", ["char", "void"])
+def test_erased_helper_read_cannot_hide_behind_byte_count(tmp_path, declared):
+    from utils.checks.bindings import providers
+    from .helpers import scalar
+
+    text = (
+        BODY
+        + """
+typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+    const char *signature; void *attachment; } NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+static int read_word(void *p) { return *(int *)p; }
+int wrapper(wasm_exec_env_t env, TYPE *p, unsigned n) { return read_word(p); }
+static NativeSymbol table[] = {{"api", wrapper, "(*~)i", 0}};
+void install(void) { wasm_runtime_register_natives("env", table, 1); }
+""".replace("TYPE", declared)
+    )
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not errors
+    guest = {"params": [pointer(dict(scalar(), size=1, align=1)), scalar()]}
+    findings, _ = memory(rows[0], guest, {}, {})
+    assert any(f["status"] == "unverified" and f["code"] == "MEMORY_ROLE" for f in findings)

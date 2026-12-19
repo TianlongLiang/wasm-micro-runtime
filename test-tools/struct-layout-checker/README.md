@@ -111,6 +111,8 @@ When optimization introduces a libc call such as `env.calloc`, `check` can use a
 
 When a native pointer parameter has no references in the compiled wrapper, the checker verifies the call boundary and skips pointee comparison for that parameter. The text report explains why, and the JSON import includes the same explanation in `notes`. Even a null check or a `sizeof` reference prevents this exemption.
 
+An incompatible reinterpretation of a typed native parameter gives `MEMORY_ROLE` and keeps the import unverified. The checker follows local aliases and one uniquely resolved direct helper, including helpers without an execution-environment argument. It still compares the declared record, so an independent layout mismatch takes precedence. Normal byte copies, qualifying casts and reads of a subobject do not by themselves change the declared pointee.
+
 Each inferred pointer conversion must reach a typed use. A null comparison or `sizeof` alone is insufficient. Passing the pointer through variadic arguments, erasing a pointer after arithmetic, or losing the type through a local alias leaves the import unverified.
 
 The `$` signature checks a string argument before the wrapper runs, so it requires guest and native byte pointers even for an unused parameter. For `$`, `*` and `*~`, retained casts to wider scalars or records still require a compatible pointee. Conflicting typed uses remain unverified.

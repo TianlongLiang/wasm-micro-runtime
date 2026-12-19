@@ -1,7 +1,9 @@
 """Bind static NativeSymbol registrations to their C definitions."""
 from collections import defaultdict
 
+from ..compiler.path_mapping import source_position
 from ..report import finding
+from .compare import type_shape
 
 
 def _registrations(units, functions, tables, getters, findings):
@@ -122,10 +124,28 @@ def _lookup(index, unit, name):
     return matches[0] if len(matches) == 1 else (None, None)
 
 
+def _changes_pointee(unit, declared, owner, observed):
+    """Check that a helper recovers the caller's type after a void pointer conversion."""
+    if not declared:
+        return False
+    if declared["kind"] != observed.get("kind"):
+        return True
+    if declared["kind"] == "record":
+        def definition(scope, typ):
+            return source_position(scope, typ["record"].rsplit(":", 1)[0])
+        if definition(unit, declared) != definition(owner, observed):
+            return True
+    # The same header can describe different layouts under different flags.
+    return type_shape(dict(declared, const=False), unit) != type_shape(
+        dict(observed, const=False), owner)
+
+
 def _helper_memory(functions, unit, function):
-    """Transfer direct buffer checks from one uniquely resolved helper body."""
+    """Transfer buffer checks and incompatible casts from a uniquely resolved helper."""
     evidence = []
     for item in function.get("memory_evidence", []):
+        if item.get("param") == -1:
+            continue  # Execution environment when bound as a WAMR wrapper.
         if item.get("kind") == "record_cast":
             valid = True
             for call in item.get("helpers", []):
@@ -152,6 +172,15 @@ def _helper_memory(functions, unit, function):
         if len(arguments) != len(helper.get("params", [])):
             continue
         for item in helper.get("memory_evidence", []):
+            if item.get("kind") in ("record_cast", "typed_reinterpretation", "unresolved_cast"):
+                position = item["param"] + 1
+                index = arguments[position] if 0 <= position < len(arguments) else None
+                if index is not None and 0 <= index < len(function["params"]) - 1:
+                    declared = function["params"][index + 1].get("pointee", {})
+                    if _changes_pointee(unit, declared, owner, item.get("native_type", {})):
+                        marker = {"kind": "typed_reinterpretation", "param": index}
+                        if marker not in evidence:
+                            evidence.append(marker)
             if item.get("kind") != "buffer":
                 continue
             pointer, length = item["param"] + 1, item["length_param"] + 1

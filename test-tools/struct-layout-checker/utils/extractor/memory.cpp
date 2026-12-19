@@ -29,6 +29,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     bool convertedReturn = false;
     std::vector<const CallExpr *> offsetCalls;
     std::vector<const MemberExpr *> changedMembers;
+    std::vector<const CastExpr *> pointerCasts;
     std::map<const ParmVarDecl *, std::vector<const CastExpr *>>
         typedConversions;
     std::map<const ValueDecl *, std::vector<const DeclRefExpr *>> references;
@@ -342,10 +343,72 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     }
     void add(const ParmVarDecl *p, llvm::json::Object value)
     {
-        if (!p || p->getFunctionScopeIndex() == 0)
+        if (!p)
             return;
+        // A helper need not take an execution environment. Keep cast
+        // evidence for its first argument at slot -1, which is excluded
+        // when the same function is bound as a wrapper.
+        if (p->getFunctionScopeIndex() == 0) {
+            auto kind = value.getString("kind");
+            if (kind != "record_cast" && kind != "unresolved_cast"
+                && kind != "typed_reinterpretation")
+                return;
+        }
         value["param"] = (int64_t)p->getFunctionScopeIndex() - 1;
         observations.push_back(std::move(value));
+    }
+    void checkTypedCasts()
+    {
+        // Follow pointer values, not all variables in the source expression.
+        // For instance, a translated address read from a field is a different
+        // pointer from the record holding that field.
+        std::set<const ParmVarDecl *> changed;
+        for (auto *cast : pointerCasts) {
+            std::vector<const Expr *> pending{ cast->getSubExpr() };
+            std::set<const Expr *> seen;
+            while (!pending.empty()) {
+                auto *value = strip(pending.back());
+                pending.pop_back();
+                if (!value || !seen.insert(value).second)
+                    continue;
+                if (auto *ref = dyn_cast<DeclRefExpr>(value)) {
+                    auto *decl = ref->getDecl();
+                    if (auto *p = dyn_cast<ParmVarDecl>(decl))
+                        if (p->getType()->isPointerType()
+                            && !erased(p->getType())
+                            && !samePointer(p->getType(), cast->getType()))
+                            changed.insert(p);
+                    auto it = assignments.find(decl);
+                    if (it != assignments.end())
+                        pending.insert(pending.end(), it->second.begin(),
+                                       it->second.end());
+                }
+                else if (auto *choice = dyn_cast<ConditionalOperator>(value)) {
+                    pending.push_back(choice->getTrueExpr());
+                    pending.push_back(choice->getFalseExpr());
+                }
+                else if (auto *op = dyn_cast<UnaryOperator>(value)) {
+                    if (op->getOpcode() != UO_AddrOf)
+                        continue;
+                    auto *target = strip(op->getSubExpr());
+                    if (auto *item = dyn_cast<ArraySubscriptExpr>(target))
+                        pending.push_back(item->getBase());
+                    else if (auto *deref = dyn_cast<UnaryOperator>(target))
+                        if (deref->getOpcode() == UO_Deref)
+                            pending.push_back(deref->getSubExpr());
+                }
+                else if (auto *op = dyn_cast<BinaryOperator>(value)) {
+                    if (op->isAdditiveOp()) {
+                        pending.push_back(op->getLHS());
+                        pending.push_back(op->getRHS());
+                    }
+                    else if (op->isCommaOp() || op->isAssignmentOp())
+                        pending.push_back(op->getRHS());
+                }
+            }
+        }
+        for (auto *p : changed)
+            add(p, llvm::json::Object{ { "kind", "typed_reinterpretation" } });
     }
     const Expr *lastArg(const CallExpr *call, unsigned fromEnd = 1)
     {
@@ -517,6 +580,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     bool observeCast(CastExpr *cast)
     {
         if (cast->getType()->isPointerType() && !erased(cast->getType())) {
+            pointerCasts.push_back(cast);
             auto *ref = dyn_cast<DeclRefExpr>(
                 cast->getSubExpr()->IgnoreParenImpCasts());
             auto *p = ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;
@@ -602,6 +666,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     {
         if (function->hasBody())
             TraverseStmt(function->getBody());
+        checkTypedCasts();
         std::map<const ParmVarDecl *, QualType> offsetTypes;
         std::set<const ParmVarDecl *> invalidOffsets;
         if (!offsetCalls.empty())

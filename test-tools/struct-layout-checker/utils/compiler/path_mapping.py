@@ -4,6 +4,16 @@ import re
 import shlex
 
 
+def source_position(unit, location):
+    """Resolve includes against the mapped command directory, keeping line and column."""
+    parts = location.rsplit(":", 2)
+    if len(parts) != 3 or not all(x.isdigit() for x in parts[1:]):
+        return location
+    command = unit.get("_command")
+    base = command.cwd if command else Path.cwd()
+    return (base / parts[0]).resolve(), parts[1], parts[2]
+
+
 def parse_mappings(path_maps):
     """Resolve the longest directory or executable prefix first."""
     mappings = []
