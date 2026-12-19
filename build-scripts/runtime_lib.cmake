@@ -398,14 +398,14 @@ if (WAMR_CHECK_STRUCT_LAYOUT)
       add_custom_target (check_wamr_layout
         COMMAND "${Python3_EXECUTABLE}" "${WAMR_ROOT_DIR}/test-tools/struct-layout-checker/main.py"
                 layout ${wamr_guest_args} --native-db "${CMAKE_BINARY_DIR}"
-                --native-source "${wamr_layout_source}"
+                --native-source "${wamr_layout_source}" ${WAMR_API_ARGS}
         DEPENDS ${WAMR_API_DEPENDS} ${WAMR_API_WASM}
         VERBATIM)
     endif ()
   endif ()
   add_custom_target (check_wamr_api
     COMMAND "${Python3_EXECUTABLE}" "${WAMR_ROOT_DIR}/test-tools/struct-layout-checker/main.py"
-            ${wamr_check_args} --native-db "${CMAKE_BINARY_DIR}"
+            ${wamr_check_args} --native-db "${CMAKE_BINARY_DIR}" ${WAMR_API_ARGS}
     DEPENDS ${WAMR_API_DEPENDS} ${WAMR_API_WASM}
     VERBATIM)
 endif ()

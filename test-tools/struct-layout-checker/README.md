@@ -85,6 +85,10 @@ target. It runs lint unless `WAMR_API_WASM` names a linked module. Use
 build prerequisites. Setting both `WAMR_API_WASM` and `WAMR_API_LAYOUT_SOURCE`
 adds the separate `check_wamr_layout` target described below.
 
+Both targets append `WAMR_API_ARGS` as a CMake list. For example, configure a single application with `-DWAMR_API_ARGS='--native-target;runtime_lib;--guest-target;app;--waivers;/work/waivers.json;--format;json'`. For multiple apps, use `check_wamr_api` with the first module in `WAMR_API_WASM`, then add its `--guest-target` and additional `--guest-target` and `--wasm` pairs to the list. The layout target accepts only one module.
+
+For a Windows build, stage the linked Wasm, both databases, sources and generated headers on a Linux CI worker. Install the matching compilers and checker there, retain usable guest commands and map native source, build and compiler paths with `--native-path-map`. Run the CLI separately after the build.
+
 The checker follows direct registration forwarders across C files when the body passes the module, symbol table and count unchanged. Include both the definition and call sites in the selected database. The WAMR sources can live in a different checkout. Dynamic plugin contents, buffer bounds, pointer lifetimes and source freshness remain outside this check.
 
 ## Check an embedded SDK

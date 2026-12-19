@@ -270,3 +270,24 @@ def test_unresolved_feature_macro_cannot_become_a_signature_mismatch():
     errors = check_wrapper({"signature": "(r)i", "features": features, "function": None})
     assert any(f["code"] == "FEATURE_CONFIG" for f in errors)
     assert not any(f["status"] == "mismatch" for f in errors)
+
+
+def test_cmake_forwards_additional_checker_arguments(tmp_path):
+    # Inspect generated commands so this checks argument boundaries without
+    # requiring compiler databases or Wasm artifacts for a native build.
+    source = ROOT / "product-mini/platforms/linux"
+    build = tmp_path / "cmake"
+    module = tmp_path / "app.wasm"
+    module.write_bytes(b"")
+    flags = ["-DWAMR_BUILD_SIMD=0", "-DWAMR_CHECK_STRUCT_LAYOUT=ON",
+             "-DWAMR_API_WASM=" + str(module),
+             "-DWAMR_API_LAYOUT_SOURCE=" + str(tmp_path / "shared.c"),
+             "-DWAMR_API_ARGS=--native-target;runtime_lib;--waivers;" +
+             str(tmp_path / "reviewed exceptions.json") + ";--format;json"]
+    subprocess.run(["cmake", "-G", "Unix Makefiles", "-S", str(source),
+                    "-B", str(build), *flags], check=True, capture_output=True)
+    for target in ("check_wamr_api", "check_wamr_layout"):
+        text = (build / "CMakeFiles" / (target + ".dir") / "build.make").read_text()
+        assert "--native-target runtime_lib" in text
+        assert "--format json" in text
+        assert '"' + str(tmp_path / "reviewed exceptions.json") + '"' in text

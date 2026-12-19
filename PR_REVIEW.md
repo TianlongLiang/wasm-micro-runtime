@@ -83,7 +83,7 @@ The [embedded SDK sample](samples/wasm-api-check-findings/README.md) exercises t
 
 ## Integrate with CMake and CI
 
-Enable `WAMR_CHECK_STRUCT_LAYOUT` to add the [CMake targets](build-scripts/runtime_lib.cmake). With no `WAMR_API_WASM`, `check_wamr_api` runs `lint`. Supplying a linked module switches it to `check`. Set `WAMR_API_GUEST_DB` when the guest commands are stored separately. Set `WAMR_API_LAYOUT_SOURCE` alongside the module to enable `check_wamr_layout`. Use `WAMR_API_DEPENDS` for build prerequisites.
+Enable `WAMR_CHECK_STRUCT_LAYOUT` to add the [CMake targets](build-scripts/runtime_lib.cmake). With no `WAMR_API_WASM`, `check_wamr_api` runs `lint`. Supplying a linked module switches it to `check`. Set `WAMR_API_GUEST_DB` when the guest commands are stored separately. Set `WAMR_API_LAYOUT_SOURCE` alongside the module to enable `check_wamr_layout`. Use `WAMR_API_DEPENDS` for build prerequisites and `WAMR_API_ARGS` for extra arguments to both targets.
 
 | Checker exit | Meaning |
 | ---: | --- |
@@ -462,7 +462,7 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 
 `check_wamr_api` and `check_wamr_layout` pass one `--wasm`, an optional `--guest-db` and the build directory as `--native-db`. The firmware run needed `--native-target`, one `--guest-target` per app, `--waivers`, `--native-path-map` and `--format json`. A firmware built on Windows also cannot run the Linux extractor in its own build.
 
-**Fix.** Add a list variable, for example `WAMR_API_ARGS`, and append it to both commands. Document a separate Linux CI step for builds hosted elsewhere.
+**Implemented.** Both CMake targets append the list in `WAMR_API_ARGS`. Supply individual options and values as separate list elements. For a build hosted on Windows, use a Linux CI step with the matching compilers, build inputs and `--native-path-map`.
 
 #### Documentation and smaller items
 
@@ -485,7 +485,7 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 3. **One invocation.** Pass every app with `--guest-target` and `--wasm`, and use `--format json`.
 4. **Waivers.** Keep a reviewed waiver file for intended embedded addresses.
 5. **Gate.** After V5, fail on exit 1. After C1–C5 and the firmware's own fixes, also fail on exit 2.
-6. **Where to run.** For a firmware built on Windows, run the checker as a separate Linux CI step until C11 is fixed.
+6. **Where to run.** For a firmware built on Windows, run the checker as a separate Linux CI step with the original build inputs available.
 
 After these items, the remaining unverified results on the firmware would be the waived addresses and its narrow wrapper parameters. The hand-written layout asserts can then be removed for every record that `check` or `--shared-header` measures.
 
