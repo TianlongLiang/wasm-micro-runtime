@@ -131,6 +131,12 @@ def _check_parameter(type_, wasm_type, code, pointer_size, reg, index, guest):
                 return [finding("mismatch", "WRAPPER_NARROW",
                                 "guest and native narrow parameter widths or kinds disagree",
                                 path, expected=arg.get("size"), actual=type_["size"])]
+            if ((arg["kind"] == "bool") != (type_["kind"] == "bool")
+                    or (arg.get("signed") is not None and type_.get("signed") is not None
+                        and arg["signed"] != type_["signed"])):
+                return [finding("unverified", "WRAPPER_NARROW",
+                                "narrow arguments differ in signedness or Boolean interpretation",
+                                path, expected=arg.get("spelling"), actual=type_.get("spelling"))]
         if (reg.get("target") in ("x86_64-pc-linux-gnu", "x86_64-unknown-linux-gnu")
                 and pointer_size == 8):
             return []

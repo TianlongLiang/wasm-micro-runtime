@@ -237,3 +237,31 @@ def test_multivalue_does_not_hide_parameter_mismatch():
     issues = check_wrapper(registration(), {"params": ["f32"], "results": ["i32", "i32"]})
     assert any(f["status"] == "unverified" and f["path"] == "result" for f in issues)
     assert any(f["status"] == "mismatch" and f["path"] == "param[0]" for f in issues)
+
+
+@pytest.mark.parametrize("size", [1, 2])
+@pytest.mark.parametrize("guest_signed,native_signed", [(True, False), (False, True), (True, True)])
+def test_narrow_integer_value_range_is_not_silently_changed(size, guest_signed, native_signed):
+    native = dict(integer(size), signed=native_signed)
+    reg = registration(params=[pointer("wasm_exec_env_t"), native])
+    reg["target"] = "x86_64-pc-linux-gnu"
+    imp = {"params": ["i32"], "results": ["i32"],
+           "guest": {"params": [dict(integer(size), signed=guest_signed)]}}
+    issues = check_wrapper(reg, imp)
+    if guest_signed == native_signed:
+        assert not issues
+    else:
+        assert [(i["status"], i["code"], i["path"]) for i in issues] == [
+            ("unverified", "WRAPPER_NARROW", "param[0]")
+        ]
+
+
+def test_unsigned_byte_cannot_establish_a_boolean_contract():
+    native = dict(integer(1), kind="bool", signed=False)
+    reg = registration(params=[pointer("wasm_exec_env_t"), native])
+    reg["target"] = "x86_64-pc-linux-gnu"
+    imp = {"params": ["i32"], "results": ["i32"],
+           "guest": {"params": [dict(integer(1), signed=False)]}}
+    assert "WRAPPER_NARROW" in codes(check_wrapper(reg, imp))
+    imp["guest"]["params"] = [native]
+    assert not check_wrapper(reg, imp)
