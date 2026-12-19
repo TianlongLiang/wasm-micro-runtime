@@ -280,7 +280,7 @@ char *text = wasm_runtime_addr_app_to_native(inst, arg->ptr);
 
 The same members in a struct verify, because the checker accepts a guest pointer field that the wrapper converts as an application offset. In a union they give `LAYOUT_TYPE`, because `compare.py` disables the offset rule for union members.
 
-**Fix.** Apply the embedded-offset rule to union members as to struct fields.
+**Implemented.** A union member can represent a guest pointer as an unsigned 32-bit native offset when the wrapper explicitly converts that member. Active member selection remains unchecked.
 
 #### P1. Plain `char` signedness needs its own finding
 

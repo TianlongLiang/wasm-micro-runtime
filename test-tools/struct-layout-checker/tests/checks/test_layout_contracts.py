@@ -126,14 +126,17 @@ def test_union_member_changes_are_reported_by_name():
     assert any(f["code"] == "LAYOUT_SIGNEDNESS" and f["path"] == "raw" for f in results)
 
 
-def test_union_cannot_inherit_struct_pointer_offset_evidence():
+def test_union_pointer_offset_uses_explicit_conversion_evidence():
     guest = record([{"name": "p", "offset": 0, "type": {"kind": "pointer", "size": 4}}])
     guest["union"] = True
     native = copy.deepcopy(guest)
     native["fields"][0]["type"] = integer()
-    assert any(
-        f["code"] == "LAYOUT_TYPE" for f in compare_record(guest, native, offset_fields={"p"})
-    )
+    assert compare_record(guest, native, offset_fields={"p"}) == []
+    assert "LAYOUT_TYPE" in codes(guest, native)
+    native["fields"][0]["type"]["signed"] = True
+    assert "LAYOUT_REPRESENTATION" in codes(guest, native, offset_fields={"p"})
+    native["fields"][0]["type"] = integer(8)
+    assert "LAYOUT_REPRESENTATION" in codes(guest, native, offset_fields={"p"})
 
 
 def enum_record(values):

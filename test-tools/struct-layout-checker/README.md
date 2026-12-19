@@ -230,6 +230,8 @@ The checker rejects nonstandard Boolean bitfield widths. Conversion diagnostics 
 
 Enum comparisons first match exact names. For separately named definitions, each side drops its longest common prefix ending in `_`. Equal suffix sets, values, widths and signedness verify. Different values still fail. Equal values with unpaired suffixes stay unverified.
 
+A union member can represent a guest pointer as an unsigned 32-bit native offset when the wrapper explicitly converts that member. Active member selection remains unchecked.
+
 Union payloads are checked for layout only. The probes use `__builtin_classify_type` to distinguish unions from structs. Members are matched by name and compared recursively, so reordering a union alone is harmless. `check` compares both member lists. `layout` can check only the guest-declared names. See `union_layout_only` and `union_member_coverage` on the record in JSON output. The checker does not prove which member is active.
 
 Use direct compiler commands with explicit arguments. The checker strips

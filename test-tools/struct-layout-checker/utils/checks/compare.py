@@ -154,7 +154,7 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
             if not name or not nf["name"]:
                 issue("unverified", "LAYOUT_EVIDENCE", child_path,
                       message="Anonymous field")
-            offset = not is_union and nf["name"] in offsets and gf["type"]["kind"] == "pointer"
+            offset = nf["name"] in offsets and gf["type"]["kind"] == "pointer"
             if not offset:
                 equal("LAYOUT_FIELD", child_path, name, nf["name"])
             if "bit_width" in gf or "bit_width" in nf:
