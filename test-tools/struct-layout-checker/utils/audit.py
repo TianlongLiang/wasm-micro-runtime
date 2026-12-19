@@ -8,7 +8,7 @@ from .checks.contracts import check_memory
 from .checks.guest import declaration_message, find_candidates, resolve_declaration
 from .checks.layout_only import check_layout
 from .checks.signatures import check_lowering, check_wrapper
-from .compiler.batches import header_records, measure_units
+from .compiler.batches import header_records, measure_units, native_probe_count
 from .compiler.ccac import measure_wrappers
 from .compiler.discovery import read_imports, read_units
 from .report import STATUSES, finding, status, summarize
@@ -98,13 +98,13 @@ def _audit(args):
     if database.is_dir():
         database /= "compile_commands.json"
     if args.command != "lint":
+        if args.command == "layout" and len(args.wasm) != 1:
+            raise ValueError("layout requires exactly one --wasm")
         targets = args.guest_target or [None]
         if len(args.wasm) != len(targets):
             raise ValueError("supply one --guest-target per --wasm for multiple apps")
         guest_db = args.guest_db or database.with_name("guest_commands.json")
         if args.command == "layout":
-            if len(args.wasm) != 1:
-                raise ValueError("layout requires exactly one --wasm")
             guest = _guest(
                 guest_db, args.wasm[0], targets[0], [], args.shared_header)
             return check_layout(args, guest.imports, guest.declarations, guest.coverage, guest.shared)
@@ -140,7 +140,8 @@ def _audit(args):
     measure_units(((r["function"], r["unit"]) for r in needed.values() if r["mode"] != "raw"),
                   coverage, "native")
     for index, module in prepared.items():
-        native_coverage = coverage if len(reports) == 1 else {"providers": len(rows)}
+        native_coverage = (coverage if len(reports) == 1 else {
+            "providers": len(rows), "native_records_probed": native_probe_count(module.linked)})
         reports[index].update(_check_module(module, findings, native_coverage))
     if len(reports) == 1:
         return reports[0]
@@ -153,6 +154,18 @@ def run(args):
         result = _audit(args)
     except INPUT_ERRORS as exc:
         result = input_error(exc)
+    except Exception as exc:
+        result = summarize([finding("unverified", "INTERNAL_ERROR",
+                                    f"{type(exc).__name__}: {exc}")], {})
+    if (args.command == "check" and len(getattr(args, "wasm", [])) > 1
+            and "modules" not in result):
+        targets = args.guest_target or []
+        reports = []
+        for index, wasm in enumerate(args.wasm):
+            report = summarize([dict(f) for f in result["findings"]], {})
+            report.update(wasm=wasm, guest_target=targets[index] if index < len(targets) else None)
+            reports.append(report)
+        result = summarize(result["findings"], {"modules": len(reports)}, modules=reports)
     if args.command == "layout":
         result["scope"] = "layout"
     if args.waivers:

@@ -117,6 +117,8 @@ python3 main.py check --native-db firmware/build --native-target runtime_lib \
 
 The JSON `modules` array contains one report per app in argument order. The top level reports shared native coverage, invocation-wide waiver errors and the overall exit code. A missing guest module leaves other reports intact. A mismatch in any app returns 1. A waiver must match at least one eligible finding across the invocation and applies to every exact match.
 
+Version 1 JSON keeps `imports` and `waived` arrays even when empty. Multiple apps have one `modules` entry per input even on native input errors. Each app counts reachable native records, while the top level counts shared work once. Unresolved native registrations affect every app. `layout` requires one module. Unexpected checker errors yield `INTERNAL_ERROR` and exit 2.
+
 ### Release flags and SDK conventions
 
 Use the release configuration, including the logging mode. The checker drops

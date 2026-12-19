@@ -37,7 +37,8 @@ def summarize(findings, coverage, **details):
             records[key] = item = dict(item)
         grouped.append(item)
     return {"version": 1, "exit_code": exit_code(findings, details.get("modules", [])),
-            "coverage": coverage, "findings": grouped, **details}
+            "coverage": {"native_records_probed": 0, **coverage},
+            "findings": grouped, "imports": [], "waived": [], **details}
 
 
 def render(report, output):

@@ -81,7 +81,9 @@ def measure_units(functions, coverage, side, *, headers=(), sources=None):
             continue
         if sources is None:
             facts = _batch(unit, keys, unit["_command"])
-            count += sum("probe_error" not in r for r in facts.values())
+            unit["_measured_record_ids"] = {
+                key for key, rec in facts.items() if "probe_error" not in rec}
+            count += len(unit["_measured_record_ids"])
             # A forward declaration has an id but no record definition in
             # the AST. Preserve its failed probe for the corresponding import.
             records = {r["id"]: r for r in unit["records"]}
@@ -119,3 +121,34 @@ def measure_units(functions, coverage, side, *, headers=(), sources=None):
         if unused:
             raise ValueError("unknown --native-source record: " + ", ".join(sorted(unused)))
     coverage[("native" if sources else side) + "_records_probed"] = count
+
+
+def native_probe_count(rows):
+    """Count measured records reachable from these rows, sharing native work."""
+    selected = {}
+    for row in rows:
+        if not row or row["mode"] == "raw" or not row.get("function"):
+            continue
+        unit = row["unit"]
+        _, keys = selected.setdefault(id(unit), (unit, set()))
+        keys.update(roots(row["function"], native=True))
+    count = 0
+    for unit, pending in selected.values():
+        records = {r["id"]: r for r in unit["records"]}
+        reached = set()
+
+        def visit(typ):
+            if typ.get("kind") == "record":
+                pending.add(typ["record"])
+            elif typ.get("kind") == "array":
+                visit(typ.get("element", {}))
+
+        while pending:
+            key = pending.pop()
+            if key in reached:
+                continue
+            reached.add(key)
+            for field in records.get(key, {}).get("fields", []):
+                visit(field["type"])
+        count += len(reached & unit.get("_measured_record_ids", set()))
+    return count

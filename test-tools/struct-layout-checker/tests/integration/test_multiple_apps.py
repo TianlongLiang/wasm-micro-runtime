@@ -52,6 +52,7 @@ def test_missing_app_does_not_hide_a_mismatch_in_another_app(tmp_path):
     report = _multi_app(tmp_path, bad_wasm=True, waivers=True)
     assert [r["exit_code"] for r in report["modules"]] == [2, 1]
     assert report["modules"][0]["findings"][0]["code"] == "INPUT"
+    assert report["modules"][0]["coverage"]["native_records_probed"] == 0
     assert report["findings"][0]["code"] == "WAIVER_UNUSED"
 
 
@@ -60,3 +61,41 @@ def test_multiple_apps_require_exact_target_pairing(tmp_path):
     report = run_cli(tmp_path, "check", "--wasm", "main.wasm", "--wasm", "main.wasm")
     assert report["exit_code"] == 2
     assert "--guest-target" in report["findings"][0]["message"]
+
+
+def test_multi_native_error_retains_modules(tmp_path):
+    report = run_cli(tmp_path, "check", "--native-db", "missing.json",
+                     "--wasm", "a.wasm", "--guest-target", "a",
+                     "--wasm", "b.wasm", "--guest-target", "b")
+    assert report["exit_code"] == 2
+    assert report["version"] == 1
+    assert report["imports"] == []
+    assert [r["guest_target"] for r in report["modules"]] == ["a", "b"]
+    assert all(r["exit_code"] == 2 and r["imports"] == [] and r["waived"] == []
+               for r in report["modules"])
+
+
+def test_layout_multiple_inputs_reports_layout_rule_first(tmp_path):
+    report = run_cli(tmp_path, "layout", "--wasm", "a.wasm", "--wasm", "b.wasm")
+    assert report["exit_code"] == 2
+    assert "layout requires exactly one --wasm" in report["findings"][0]["message"]
+
+
+def test_shared_native_probe_counts_are_available_per_app(tmp_path):
+    report = _multi_app(tmp_path)
+    assert report["imports"] == []
+    assert report["waived"] == []
+    assert all(r["waived"] == [] for r in report["modules"])
+    assert all(r["coverage"]["native_records_probed"] == 4 for r in report["modules"])
+
+
+def test_unexpected_checker_exception_is_incomplete(monkeypatch):
+    from argparse import Namespace
+    from utils import audit
+    def broken(args):
+        raise RuntimeError("demo failure")
+    monkeypatch.setattr(audit, "_audit", broken)
+    result = audit.run(Namespace(command="lint", waivers=None))
+    assert result["exit_code"] == 2
+    assert result["findings"][0]["code"] == "INTERNAL_ERROR"
+    assert "demo failure" in result["findings"][0]["message"]

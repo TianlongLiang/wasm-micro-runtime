@@ -470,10 +470,7 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 - `tests/compiler/test_imports.py` fails when `wat2wasm` is not on `PATH`. It should be skipped.
 - The `WAMR_API_EXTRACTOR` override in `llvm.py` is not documented.
 - The `layout` compiler requirements do not mention `__builtin_classify_type`, which every record probe now uses.
-- The JSON shape changes with a second `--wasm`: `imports` moves into `modules`, and the coverage of each module has no `native_records_probed`. `version` stays 1. A native input error in a multi-app run returns a flat report without `modules`. The `waived` key appears only with `--waivers`.
-- `layout --wasm a --wasm b` reports the `--guest-target` pairing error instead of "layout requires exactly one --wasm".
-- An exception outside the handled input errors escapes as a traceback with exit 1, which reads as a mismatch.
-- Native findings are copied into every module, so one unresolved registration makes every app exit 2. This is correct, but the README should say so.
+- Version 1 JSON keeps `imports` and `waived` arrays even when empty. Multiple apps have one `modules` entry per input even on native input errors. Each app counts reachable native records, while the top level counts shared work once. Unresolved native registrations affect every app. `layout` requires one module. Unexpected checker errors yield `INTERNAL_ERROR` and exit 2.
 - Probe compiles and extractor runs time out after 120 s. A large preprocessed unit on a slow file system can reach this limit.
 - With `-Werror`, Clang's `-Wassign-enum` breaks probes of enum bitfields, and `-Wmissing-variable-declarations` breaks every probe.
 - Case folding in path maps can change the length of a prefix, for example with `ß`.
