@@ -89,7 +89,7 @@ def _helper_memory(functions, unit, function):
                     valid = False
                     break
                 buffers = {e["param"] for e in helper.get("memory_evidence", [])
-                           if e.get("kind") == "buffer"}
+                           if e.get("kind") == "buffer" and not e.get("pointee_uses")}
                 if not set(call["positions"]) <= buffers:
                     valid = False
                     break

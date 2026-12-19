@@ -25,6 +25,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     std::vector<const Expr *> returned;
     std::vector<const CallExpr *> helperCalls;
     bool convertedReturn = false;
+    std::vector<const Expr *> erasedTypedValues;
     std::map<const ParmVarDecl *, std::vector<QualType>> recordCasts;
     std::map<const ValueDecl *, unsigned> aliasUses;
     std::map<const ParmVarDecl *, std::set<const DeclRefExpr *>> recordUses;
@@ -254,6 +255,18 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             returned.push_back(ret->getRetValue());
         return true;
     }
+    bool VisitCastExpr(CastExpr *cast)
+    {
+        auto from = cast->getSubExpr()->getType();
+        auto to = cast->getType();
+        if (from->isPointerType() && from->getPointeeType()->isRecordType()
+            && cast->getCastKind() != CK_PointerToBoolean
+            && (!to->isPointerType()
+                || !ctx.hasSameUnqualifiedType(from->getPointeeType(),
+                                               to->getPointeeType())))
+            erasedTypedValues.push_back(cast->getSubExpr());
+        return true;
+    }
     bool VisitCStyleCastExpr(CStyleCastExpr *cast)
     {
         if (cast->getType()->isPointerType()) {
@@ -391,6 +404,9 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                                       == Linkage::Internal },
                     { "arguments", std::move(arguments) } });
         }
+        for (auto *value : erasedTypedValues)
+            if (auto *p = parameter(value))
+                indirectRecordCasts.insert(p);
         for (auto &[p, casts] : recordCasts) {
             bool valid = !modified.count(p) && !indirectRecordCasts.count(p)
                          && !casts.empty() && uses[p] == recordUses[p].size();
@@ -430,6 +446,19 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             if (p->getType()->isPointerType() && convertedOrDiscarded.count(p)
                 && uses[p] == handleUses[p])
                 add(p, llvm::json::Object{ { "kind", "opaque_handle" } });
+        // A helper that also reads the bytes cannot justify a caller's
+        // independent typed cast solely by checking its bounds.
+        for (auto &observation : observations) {
+            auto *item = observation.getAsObject();
+            if (!item || item->getString("kind") != "buffer")
+                continue;
+            auto index = item->getInteger("param");
+            if (index && *index + 1 < function->getNumParams()) {
+                auto *p = function->getParamDecl(*index + 1);
+                if (uses[p] != handleUses[p])
+                    (*item)["pointee_uses"] = true;
+            }
+        }
         bool resultKnown = !returned.empty();
         for (auto *expr : returned)
             resultKnown &= offsetResult(expr);

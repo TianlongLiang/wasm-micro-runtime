@@ -122,7 +122,7 @@ objects. Keep the build's own object files and linked module unchanged.
 
 When optimization introduces a libc call such as `env.calloc`, `check` can use a matching external declaration from a guest system header even if no source calls it. This fallback requires an exact match in the registered libc-builtin table. Ordinary import declarations and typed facades take priority. `layout` cannot establish native provider identity and does not use this fallback.
 
-A wrapper can take a `void *` or byte pointer and cast it to a single record type. The checker follows direct conversions and one unchanged local, then measures that record. A separate definition triggers `PRIVATE_RECORD_COPY`, a nonfatal warning. Waiving the warning leaves every layout check active. Conflicting casts, reassigned aliases and unexplained pointer uses remain unverified. A typed guest facade may supply a trailing 32-bit `sizeof` argument for its final record pointee.
+A wrapper can take a `void *` or byte pointer and cast it to a single record type. The checker follows direct conversions and one unchanged local, then measures that record. A separate definition triggers `PRIVATE_RECORD_COPY`, a nonfatal warning. Waiving the warning leaves every layout check active. Conflicting casts, reassigned aliases and unexplained pointer uses remain unverified. A conversion back to `void *`, to a different pointee or to an integer invalidates the cast evidence. A validation helper that also reads the pointee cannot justify an independent cast. A typed guest facade may supply a trailing 32-bit `sizeof` argument for its final record pointee.
 
 The checker recognizes direct typed forwarding calls, including float and
 double arguments and a local result returned unchanged. A raw i32 import

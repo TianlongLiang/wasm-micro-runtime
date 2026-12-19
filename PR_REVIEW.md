@@ -228,7 +228,7 @@ int port_submit(wasm_exec_env_t exec_env, void *info, uint32_t size)
 
 The checker compares the guest record with `demo_frame_info_t` and verifies the import. The cast has no effect: `svc_store` receives `const void *` and reads the buffer with another layout. The same happens when a validating helper reads the pointer as another record, or when `memcpy` copies from the typed local into another record.
 
-**Fix.** Count a record cast only when every use of its value keeps the record type: member access, dereference, a local of the same type used the same way, or an argument whose parameter has that record pointer type. A conversion back to `void *`, to a character pointer or to another record pointer makes the parameter unverified. Treat a cast inside a validating helper the same way.
+**Implemented.** A record cast followed by conversion to `void *`, a character pointer, another record pointer or an integer leaves the erased parameter unverified. A validation helper that also reads the pointee cannot justify an independent cast.
 
 #### V3. Registration through a function outside the database
 

@@ -92,7 +92,7 @@ SCENARIOS += [
     dict(id="V2", title="cast result passed on as const void *", config="direct",
          field="demo_app_port_submit",
          current=dict(status="verified", findings=[]),
-         fixed=dict(status="unverified")),
+         fixed=dict(status="unverified", findings=[_f("unverified", "MEMORY_ROLE", "param[0]")])),
     dict(id="V3", title="registration through a function outside the database",
          config="extern", field="demo_app_port_get_name",
          current=dict(status="mismatch", findings=[_f("mismatch", "MISSING_PROVIDER")]),

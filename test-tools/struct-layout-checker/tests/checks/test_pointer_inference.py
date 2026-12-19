@@ -385,3 +385,41 @@ int run(void) {Payload p; return read(&p);}
     )
     fn = next(f for f in facts["functions"] if f["name"] == "read")
     assert "forwarding_import" not in fn
+
+
+@pytest.mark.parametrize("body", [
+    "return consume((Payload *)data);",
+    "Payload *p=(Payload *)data; return consume(p);",
+    "Payload *p=(Payload *)data; void *q=p; return consume(q);",
+    "Payload *p=(Payload *)data; return ((char *)p)[0];",
+    "Payload *p=(Payload *)data; return ((Other *)p)->other;",
+    "Payload *p=(Payload *)data; unsigned long address=(unsigned long)p; return address;",
+])
+def test_record_cast_must_retain_pointee_type(tmp_path, body):
+    facts = extract(tmp_path, ERASED_TYPES + "extern int consume(const void *);"
+                    + "int wrapper(void *env,void *data,unsigned size) {" + body + "}")
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    assert not any(e.get("kind") == "record_cast" for e in wrapper["memory_evidence"])
+
+
+@pytest.mark.parametrize("read", ["((Other *)p)->other", "((char *)p)[0]"])
+def test_validating_helper_must_not_read_a_different_representation(tmp_path, read):
+    from utils.checks.bindings import providers
+    source = ERASED_TYPES + """
+typedef struct NativeSymbol {const char *symbol;void *func_ptr;const char *signature;void *attachment;} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
+extern int wasm_runtime_validate_native_addr(void *,void *,unsigned);
+int check(void *env,void *p,unsigned n) {
+ return wasm_runtime_validate_native_addr(env,p,n) && READ;
+}
+int wrapper(void *env,void *data,unsigned size) {
+ Payload *p=(Payload *)data;
+ if (!check(env,data,size)) return -1;
+ return service(p,size);
+}
+static NativeSymbol symbols[]={{"api",wrapper,"(*~)i",0}};
+void install(void) {wasm_runtime_register_natives("env",symbols,1);}
+"""
+    rows, issues = providers([extract(tmp_path, source.replace("READ", read))])
+    assert not issues
+    assert not any(e.get("kind") == "record_cast" for e in rows[0]["function"]["memory_evidence"])
