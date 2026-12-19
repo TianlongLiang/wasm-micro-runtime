@@ -4,6 +4,7 @@
  */
 
 #include "facts.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/ParentMapContext.h"
 #include "clang/Basic/SourceManager.h"
 
@@ -81,17 +82,120 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
         }
         return list != nullptr;
     }
-    static bool variadicValue(const CallExpr *call, const Expr *value)
+    bool forwardsVariadicList(const FunctionDecl *callee)
+    {
+        if (!callee->hasBody())
+            return false;
+        const VarDecl *list = nullptr;
+        bool started = false, forwarded = false, ended = false;
+        for (auto *stmt : callee->getBody()->children()) {
+            if (auto *decl = dyn_cast_or_null<DeclStmt>(stmt)) {
+                if (!decl->isSingleDecl() || list)
+                    return false;
+                list = dyn_cast<VarDecl>(decl->getSingleDecl());
+                if (!list || list->hasInit()
+                    || !ctx.hasSameUnqualifiedType(list->getType(),
+                                                   ctx.getBuiltinVaListType()))
+                    return false;
+                continue;
+            }
+            auto *call = dyn_cast_or_null<CallExpr>(stmt);
+            auto *fn = call ? call->getDirectCallee() : nullptr;
+            if (!fn || !list || ended)
+                return false;
+            auto name = fn->getNameAsString();
+            if (name == "__builtin_va_start" || name == "__builtin_va_end") {
+                if (reference(call->getArg(0)) != list)
+                    return false;
+                if (name == "__builtin_va_start")
+                    started = true;
+                else
+                    ended = true;
+                continue;
+            }
+            if (!started)
+                return false;
+            bool passed = false;
+            for (auto *arg : call->arguments()) {
+                auto *ref = dyn_cast<DeclRefExpr>(arg->IgnoreParenImpCasts());
+                if (!ref
+                    || (ref->getDecl() != list
+                        && !isa<ParmVarDecl>(ref->getDecl())))
+                    return false;
+                passed |= ref->getDecl() == list;
+            }
+            if (!passed || forwarded)
+                return false;
+            forwarded = true;
+        }
+        return started && forwarded && ended;
+    }
+
+    bool variadicValue(const CallExpr *call, const Expr *value)
     {
         auto *callee = call->getDirectCallee();
         if (!callee || !callee->isVariadic())
             return false;
+        unsigned argument = call->getNumArgs();
         for (unsigned i = callee->getNumParams(); i < call->getNumArgs(); ++i)
             if (call->getArg(i) == value)
-                return true;
-        return false;
+                argument = i;
+        if (argument == call->getNumArgs())
+            return false;
+        // A visible va_arg operation proves that the body consumes the
+        // argument. A literal format cannot override that evidence.
+        if (callee->hasBody()) {
+            std::vector<const Stmt *> pending{ callee->getBody() };
+            while (!pending.empty()) {
+                auto *stmt = pending.back();
+                pending.pop_back();
+                if (!stmt)
+                    continue;
+                if (isa<VAArgExpr>(stmt))
+                    return false;
+                for (auto *child : stmt->children())
+                    pending.push_back(child);
+            }
+        }
+        bool formatted = false;
+        for (auto *attr : callee->specific_attrs<FormatAttr>())
+            formatted |= attr->getType()->getName() == "printf"
+                         || attr->getType()->getName() == "gnu_printf";
+        // Deferred logging can prepend type tags to its va_list. Its visible
+        // body must forward that list intact to a direct call.
+        if (forwardsVariadicList(callee))
+            return true;
+        for (unsigned f = 0; f < callee->getNumParams(); ++f) {
+            auto *literal =
+                dyn_cast_or_null<StringLiteral>(strip(call->getArg(f)));
+            if (!literal || literal->getCharByteWidth() != 1)
+                continue;
+            auto format = literal->getString().split('\0').first;
+            unsigned slot = callee->getNumParams();
+            for (size_t i = 0; i < format.size(); ++i) {
+                if (format[i] != '%')
+                    continue;
+                if (++i == format.size())
+                    return false;
+                if (format[i] == '%')
+                    continue;
+                while (i < format.size()
+                       && llvm::StringRef("-+ #0.123456789hljztL*")
+                              .contains(format[i])) {
+                    if (format[i] == '*')
+                        ++slot;
+                    ++i;
+                }
+                if (i == format.size())
+                    return false;
+                if (slot++ == argument)
+                    return format[i] == 'p';
+            }
+            if (!formatted)
+                return false;
+        }
+        return formatted;
     }
-
     // Follow the converted value to each consumer, including every local alias.
     // A type-preserving null test is harmless but supplies no pointee evidence.
     bool retainedUse(const Expr *value, QualType pointer, bool &consumed,
@@ -119,10 +223,7 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
                     return false;
                 if (variadicValue(call, cast))
                     return true;
-                auto name = callee->getNameAsString();
-                if ((name == "memset" || name == "__builtin_memset")
-                    && callee->getBuiltinID() && !callee->hasBody()
-                    && call->getNumArgs() == 3 && call->getArg(0) == cast) {
+                if (isByteClear(call) && call->getArg(0) == cast) {
                     consumed = true;
                     return true;
                 }
@@ -462,6 +563,71 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
         value["param"] = (int64_t)p->getFunctionScopeIndex() - 1;
         observations.push_back(std::move(value));
     }
+    bool carriesLayout(QualType type)
+    {
+        return !type.isNull()
+               && (type->isRecordType()
+                   || (supportedPointee(type) && !type->isIncompleteType()
+                       && ctx.getTypeSize(type) > ctx.getCharWidth()));
+    }
+
+    QualType copyElement(const Expr *value)
+    {
+        auto type = value->getType();
+        if (auto *array = ctx.getAsArrayType(type))
+            return array->getElementType();
+        return type->isPointerType() ? type->getPointeeType() : QualType();
+    }
+
+    const ParmVarDecl *memberOrigin(const Expr *value, bool member = false,
+                                    unsigned depth = 0)
+    {
+        if (!value || depth > 24)
+            return nullptr;
+        value = resolve(value);
+        if (auto *field = dyn_cast_or_null<MemberExpr>(value))
+            return memberOrigin(field->getBase(), true, depth + 1);
+        if (auto *sub = dyn_cast_or_null<ArraySubscriptExpr>(value))
+            return memberOrigin(sub->getBase(), member, depth + 1);
+        if (auto *op = dyn_cast_or_null<UnaryOperator>(value)) {
+            if (op->getOpcode() == UO_AddrOf || op->getOpcode() == UO_Deref)
+                return memberOrigin(op->getSubExpr(), member, depth + 1);
+        }
+        if (auto *op = dyn_cast_or_null<BinaryOperator>(value)) {
+            if (op->isAdditiveOp() && op->getType()->isPointerType()) {
+                auto *base = op->getLHS()->getType()->isPointerType()
+                                 ? op->getLHS()
+                                 : op->getRHS();
+                return memberOrigin(base, member, depth + 1);
+            }
+        }
+        return member ? parameter(value) : nullptr;
+    }
+
+    const Expr *roundTripPointer(const CastExpr *cast)
+    {
+        if (cast->getCastKind() != CK_IntegralToPointer)
+            return nullptr;
+        const Expr *value = cast->getSubExpr()->IgnoreParens();
+        unsigned width = ctx.getTypeSize(cast->getType());
+        for (unsigned depth = 0; depth < 12; ++depth) {
+            if (!value->getType()->isIntegerType()
+                || value->getType()->isBitIntType()
+                || ctx.getTypeSize(value->getType()) < width)
+                return nullptr;
+            auto *conversion = dyn_cast<CastExpr>(value);
+            if (!conversion)
+                return nullptr;
+            value = conversion->getSubExpr()->IgnoreParens();
+            if (conversion->getCastKind() == CK_PointerToIntegral)
+                return value->getType()->isPointerType()
+                               && ctx.getTypeSize(value->getType()) == width
+                           ? value
+                           : nullptr;
+        }
+        return nullptr;
+    }
+
     void checkTypedCasts()
     {
         // Follow pointer values, not all variables in the source expression.
@@ -513,16 +679,48 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
             }
         }
         for (auto *call : copyCalls) {
-            auto *source = call->getArg(1)->IgnoreParenImpCasts();
-            auto *p = parameter(source);
-            for (auto *destination : { call->getArg(0)->IgnoreParenImpCasts(),
-                                       resolve(call->getArg(0)) })
-                if (p && p->getType()->isPointerType()
-                    && destination->getType()->isPointerType()
-                    && supportedPointee(
-                        destination->getType()->getPointeeType())
-                    && !samePointer(p->getType(), destination->getType()))
-                    changed.insert(p);
+            for (unsigned direction = 0; direction < 2; ++direction) {
+                auto *source = call->getArg(direction)->IgnoreParenImpCasts();
+                auto *p = parameter(source);
+                if (p && erased(p->getType())) {
+                    auto *object = resolve(call->getArg(1 - direction));
+                    auto *address = dyn_cast_or_null<UnaryOperator>(object);
+                    if (address && address->getOpcode() == UO_AddrOf
+                        && address->getSubExpr()->getType()->isRecordType())
+                        add(p, llvm::json::Object{
+                                   { "kind", "record_cast" },
+                                   { "copy", true },
+                                   { "native_type",
+                                     typeFact(
+                                         ctx,
+                                         address->getSubExpr()->getType()) } });
+                }
+                if (auto *member = memberOrigin(source)) {
+                    auto from = copyElement(source);
+                    auto to = copyElement(
+                        call->getArg(1 - direction)->IgnoreParenImpCasts());
+                    if (!from.isNull() && !to.isNull() && from->isRecordType()
+                        && to->isRecordType()
+                        && !ctx.hasSameUnqualifiedType(from, to))
+                        add(member, llvm::json::Object{
+                                        { "kind", "member_copy" },
+                                        { "source_type", typeFact(ctx, from) },
+                                        { "native_type", typeFact(ctx, to) } });
+                }
+                if (!p || !p->getType()->isPointerType())
+                    continue;
+                auto declared = p->getType()->getPointeeType();
+                if (!carriesLayout(declared))
+                    continue;
+                auto *peer = call->getArg(1 - direction);
+                for (auto *other :
+                     { peer->IgnoreParenImpCasts(), resolve(peer) }) {
+                    auto observed = copyElement(other);
+                    if (carriesLayout(observed)
+                        && !ctx.hasSameUnqualifiedType(declared, observed))
+                        changed.insert(p);
+                }
+            }
         }
         for (auto *p : changed)
             add(p, llvm::json::Object{ { "kind", "typed_reinterpretation" } });
@@ -690,8 +888,10 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
             }
         if (cast->getType()->isPointerType() && !erased(cast->getType())) {
             pointerCasts.push_back(cast);
-            auto *ref = dyn_cast<DeclRefExpr>(
-                cast->getSubExpr()->IgnoreParenImpCasts());
+            const Expr *source = cast->getSubExpr();
+            if (auto *roundtrip = roundTripPointer(cast))
+                source = roundtrip;
+            auto *ref = dyn_cast<DeclRefExpr>(source->IgnoreParenImpCasts());
             auto *p = ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;
             auto *alias = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
             auto pointee = cast->getType()->getPointeeType();
@@ -829,18 +1029,28 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
         for (auto *call : helperCalls) {
             llvm::json::Array arguments;
             bool mapped = false;
-            for (auto *arg : call->arguments()) {
-                bool variadic = variadicValue(call, arg);
-                auto *ref = dyn_cast<DeclRefExpr>(
-                    variadic ? strip(arg) : arg->IgnoreParenImpCasts());
+            auto *callee = call->getDirectCallee();
+            for (unsigned slot = 0; slot < call->getNumArgs(); ++slot) {
+                auto *arg = call->getArg(slot);
+                bool variadic =
+                    callee->isVariadic() && slot >= callee->getNumParams();
+                bool valueOnly = variadic && variadicValue(call, arg);
+                auto *ref = dyn_cast<DeclRefExpr>(strip(arg));
                 auto *direct =
                     ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;
-                if (variadic && ref) {
+                if (valueOnly && ref) {
                     pointerValueUses.insert(ref);
                     allowRecordUse(ref);
                 }
-                if (!variadic && direct && erased(direct->getType())
-                    && erased(arg->getType())) {
+                if (variadic && !valueOnly && direct
+                    && direct->getType()->isPointerType()) {
+                    pointerValueUses.erase(ref);
+                    if (!erased(direct->getType()))
+                        add(direct, llvm::json::Object{
+                                        { "kind", "typed_reinterpretation" } });
+                }
+                if (!valueOnly && direct && erased(direct->getType())
+                    && (variadic || erased(arg->getType()))) {
                     recordUses[direct].insert(ref);
                     rawRecordCalls[direct].push_back(call);
                 }
@@ -861,6 +1071,42 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
                 item["arguments"] = std::move(arguments);
                 observations.push_back(std::move(item));
             }
+        }
+    }
+
+    llvm::json::Array recordHelpers(const ParmVarDecl *p, bool skipCopies)
+    {
+        llvm::json::Array helpers;
+        for (auto *call : rawRecordCalls[p]) {
+            if (skipCopies
+                && std::find(copyCalls.begin(), copyCalls.end(), call)
+                       != copyCalls.end())
+                continue;
+            llvm::json::Array positions;
+            for (unsigned i = 0; i < call->getNumArgs(); ++i)
+                if (directParameter(call->getArg(i)) == p)
+                    positions.push_back((int64_t)i - 1);
+            auto helper = helperIdentity(call);
+            helper["positions"] = std::move(positions);
+            helpers.push_back(std::move(helper));
+        }
+        return helpers;
+    }
+
+    void attachCopyHelpers()
+    {
+        for (auto &observation : observations) {
+            auto *item = observation.getAsObject();
+            if (!item || !item->getBoolean("copy").value_or(false))
+                continue;
+            auto index = item->getInteger("param");
+            if (!index)
+                continue;
+            auto *p = function->getParamDecl(*index + 1);
+            (*item)["helpers"] = recordHelpers(p, true);
+            if (modified.count(p)
+                || references[p].size() != recordUses[p].size())
+                (*item)["kind"] = "unresolved_cast";
         }
     }
 
@@ -900,21 +1146,11 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
                 add(p, std::move(item));
                 continue;
             }
-            llvm::json::Array helpers;
-            for (auto *call : rawRecordCalls[p]) {
-                llvm::json::Array positions;
-                for (unsigned i = 0; i < call->getNumArgs(); ++i)
-                    if (directParameter(call->getArg(i)) == p)
-                        positions.push_back((int64_t)i - 1);
-                auto helper = helperIdentity(call);
-                helper["positions"] = std::move(positions);
-                helpers.push_back(std::move(helper));
-            }
             add(p,
                 llvm::json::Object{
                     { "kind", "record_cast" },
                     { "native_type", typeFact(ctx, pointer->getPointeeType()) },
-                    { "helpers", std::move(helpers) } });
+                    { "helpers", recordHelpers(p, false) } });
         }
     }
 
@@ -974,6 +1210,7 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
         emitOffsets();
         // The cast proof includes uses in direct helper calls.
         emitHelperCalls();
+        attachCopyHelpers();
         emitTypedConversions();
         emitPointerRoles();
         emitReturnOffset();

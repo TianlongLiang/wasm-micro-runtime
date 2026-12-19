@@ -193,6 +193,32 @@ def _member_order(fields, aliases=None):
         )
 
 
+def _enum_fits_integer(enum_type, integer_type):
+    """An enum and integer can share storage when all values fit both."""
+    size = enum_type.get("size")
+    values = enum_type.get("values")
+    if (
+        not isinstance(size, int)
+        or size <= 0
+        or size != integer_type.get("size")
+        or not isinstance(values, dict)
+        or not values
+        or any(t.get("signed") is None for t in (enum_type, integer_type))
+    ):
+        return None
+    try:
+        numbers = [int(value) for value in values.values()]
+    except (ValueError, TypeError):
+        return None
+    for typ in (enum_type, integer_type):
+        width = size * 8
+        minimum = -(1 << (width - 1)) if typ["signed"] else 0
+        maximum = (1 << (width - int(typ["signed"]))) - 1
+        if any(value < minimum or value > maximum for value in numbers):
+            return False
+    return True
+
+
 def separate_definitions(guest, native, guest_unit=None, native_unit=None):
     """Compare source positions in the respective compilation directories."""
     return bool(
@@ -215,6 +241,7 @@ def compare_record(
     offset_fields=(),
     incomplete_offsets=(),
     checked=None,
+    by_value_copy=False,
 ):
     """Compare nested fields and count a complete comparison even if it differs."""
     findings = []
@@ -308,18 +335,23 @@ def compare_record(
                 private
                 and {gk, nk} == {"int", "enum"}
                 and g.get("size") == n.get("size")
-                and g.get("signed") is not None
-                and g.get("signed") == n.get("signed")
             ):
-                issue(
-                    "unverified",
-                    "LAYOUT_PRIVATE_TYPE",
-                    path,
-                    gk,
-                    nk,
-                    "Private enum and integer have the same representation",
-                )
-                return
+                enum_type, integer_type = (g, n) if gk == "enum" else (n, g)
+                fits = _enum_fits_integer(enum_type, integer_type)
+                if fits is not False:
+                    issue(
+                        "unverified",
+                        "LAYOUT_PRIVATE_TYPE" if fits else "LAYOUT_EVIDENCE",
+                        path,
+                        gk,
+                        nk,
+                        (
+                            "Private enum values fit the integer storage"
+                            if fits
+                            else "Enum values or integer representation are unavailable"
+                        ),
+                    )
+                    return
             issue("mismatch", "LAYOUT_TYPE", path, gk, nk)
             return
         if gk in ("int", "enum"):
@@ -491,7 +523,7 @@ def compare_record(
             equal(code, _child(path, key), g.get(key), n.get(key))
         # Only the address of the root object has an alignment requirement.
         # Nested padding and field placement are covered by sizes and offsets.
-        if g is guest and n is native:
+        if g is guest and n is native and not by_value_copy:
             ga, na = g.get("align"), n.get("align")
             if ga is None or na is None:
                 issue("unverified", "LAYOUT_EVIDENCE", _child(path, "align"), ga, na)
@@ -510,6 +542,8 @@ def compare_record(
         else:
             aliases = _promoted_offset_aliases(gfields, nfields, path, offset_paths)
             pairs = zip(_member_order(gfields), _member_order(nfields, aliases))
+        guest_names = {field["name"] for field in gfields}
+        native_names = {field["name"] for field in nfields}
         guest_membership = _memberships(gfields)
         native_membership = _memberships(nfields, aliases)
         for gf, nf in pairs:
@@ -537,6 +571,8 @@ def compare_record(
                     and name != nf["name"]
                     and name
                     and nf["name"]
+                    and nf["name"] not in guest_names
+                    and name not in native_names
                     and g.get("size") == n.get("size")
                     and gf.get("offset") == nf.get("offset")
                     and gf["type"].get("size") == nf["type"].get("size")

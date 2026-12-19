@@ -2,6 +2,8 @@
 
 import copy
 
+import pytest
+
 from utils.checks.compare import compare_record
 
 
@@ -326,7 +328,10 @@ def test_private_copy_semantic_and_representation_changes_remain_mismatches():
         for f in compare_record(guest, native)
     )
     native["fields"][0]["type"] = integer(signed=True)
+    assert "LAYOUT_PRIVATE_TYPE" in codes(guest, native)
+    guest["fields"][0]["type"]["values"]["DEMO_LARGE"] = 1 << 31
     assert "LAYOUT_TYPE" in codes(guest, native)
+    del guest["fields"][0]["type"]["values"]["DEMO_LARGE"]
     native["fields"][0]["type"] = integer(8)
     assert "LAYOUT" in codes(guest, native)
     native = copy.deepcopy(guest)
@@ -361,3 +366,54 @@ def test_embedded_pointer_unsigned_offset_is_incomplete_without_conversion():
     assert {"LAYOUT", "LAYOUT_TYPE"} <= codes(guest, native)
     native["fields"][0].update(type=integer(), offset=4)
     assert {"LAYOUT", "LAYOUT_TYPE"} <= codes(guest, native)
+
+
+def test_private_copy_renaming_does_not_hide_a_field_reordering():
+    guest = record(
+        [
+            {"name": "first", "offset": 0, "type": integer()},
+            {"name": "second", "offset": 4, "type": integer()},
+        ],
+        location="shared.h:1:1",
+    )
+    native = copy.deepcopy(guest)
+    native["location"] = "private.h:1:1"
+    for name, expected in [("length", "LAYOUT_PRIVATE_FIELD"), ("second", "LAYOUT_FIELD")]:
+        native["fields"][0]["name"] = name
+        native["fields"][1]["name"] = "first" if name == "second" else "count"
+        results = compare_record(guest, native)
+        assert {f["code"] for f in results} == {expected}
+        assert all(
+            f["status"] == ("mismatch" if name == "second" else "unverified") for f in results
+        )
+    native["fields"][0]["name"] = "count"
+    native["fields"][1]["name"] = "first"
+    assert "LAYOUT_FIELD" in codes(guest, native)
+
+
+@pytest.mark.parametrize(
+    "value,signed,expected",
+    [
+        (2, True, "LAYOUT_PRIVATE_TYPE"),
+        (2, False, "LAYOUT_PRIVATE_TYPE"),
+        (-1, False, "LAYOUT_TYPE"),
+        (-1, True, "LAYOUT_PRIVATE_TYPE"),
+        (2147483647, True, "LAYOUT_PRIVATE_TYPE"),
+        (2147483648, True, "LAYOUT_TYPE"),
+        (4294967295, False, "LAYOUT_PRIVATE_TYPE"),
+        (None, True, "LAYOUT_EVIDENCE"),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_private_enum_integer_requires_representable_values(value, signed, expected, reverse):
+    guest = enum_record({"DEMO_ONE": 0, "DEMO_LAST": value})
+    guest["location"] = "shared.h:1:1"
+    guest["fields"][0]["type"]["signed"] = value == -1
+    native = copy.deepcopy(guest)
+    native["location"] = "private.h:1:1"
+    native["fields"][0]["type"] = integer(signed=signed)
+    if reverse:
+        guest, native = native, guest
+    assert expected in codes(guest, native)
+    native["location"] = guest["location"]
+    assert "LAYOUT_TYPE" in codes(guest, native)

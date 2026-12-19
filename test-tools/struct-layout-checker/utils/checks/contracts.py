@@ -164,6 +164,32 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
             uses.setdefault(item["offset_field"], set()).add(item.get("offset_use"))
         elif item.get("kind") == "typed_reinterpretation":
             reinterpreted.add(item["param"])
+        elif item.get("kind") == "member_copy":
+            source = native_records.get(item["source_type"].get("record"))
+            target = native_records.get(item["native_type"].get("record"))
+            path = f"param[{item['param']}].copy"
+            if source is None or target is None:
+                findings.append(
+                    finding(
+                        "unverified",
+                        "MEMORY_EVIDENCE",
+                        "Copied member records are unavailable",
+                        path,
+                    )
+                )
+            else:
+                findings.extend(
+                    compare_record(
+                        source,
+                        target,
+                        path,
+                        guest_records=native_records,
+                        native_records=native_records,
+                        guest_unit=native_unit,
+                        native_unit=native_unit,
+                        by_value_copy=True,
+                    )
+                )
         elif "param" in item:
             observations.setdefault(item["param"], []).append(item)
 
@@ -179,7 +205,7 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
             )
         )
 
-    def compare_records(gp, np, path, index, mapping, inferred):
+    def compare_records(gp, np, path, index, mapping, inferred, by_value_copy=False):
         guest_record = guest_records.get(gp.get("record"))
         native_record = native_records.get(np.get("record"))
         if guest_record is None or native_record is None:
@@ -231,6 +257,7 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
                 offset_fields=offsets,
                 incomplete_offsets=incomplete,
                 checked=checked,
+                by_value_copy=by_value_copy,
             )
         )
 
@@ -295,7 +322,19 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
             ]
             if len(candidates) == 1 and candidates[0].get("kind") == "record":
                 before = len(findings)
-                compare_records(gt.get("pointee", {}), candidates[0], path, index, {}, True)
+                compare_records(
+                    gt.get("pointee", {}),
+                    candidates[0],
+                    path,
+                    index,
+                    {},
+                    True,
+                    by_value_copy=all(
+                        e.get("copy")
+                        for e in observed
+                        if e.get("kind") in ("record_cast", "unresolved_cast")
+                    ),
+                )
                 findings[before:] = [f for f in findings[before:] if f["status"] == "mismatch"]
             continue
         if index in reinterpreted:
@@ -357,7 +396,15 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
         if kinds <= SCALAR_KINDS:
             compare_scalars(gp, np, path)
         elif kinds == {"record"}:
-            compare_records(gp, np, path, index, mapping, inferred)
+            compare_records(
+                gp,
+                np,
+                path,
+                index,
+                mapping,
+                inferred,
+                by_value_copy=inferred and bool(casts[0].get("copy")),
+            )
         elif kind == "offset":
             add("unverified", "MEMORY_EVIDENCE", path, "Typed offset pointee unavailable")
         elif inferred and kinds & SCALAR_KINDS:

@@ -133,3 +133,21 @@ def test_unused_system_declaration_requires_builtin_provider(tmp_path):
     assert not find_candidates(imp, [unit], dict(builtin, table="unrelated"))
     assert not find_candidates(imp, [unit], dict(builtin, field="alias"))
     assert not find_candidates(dict(imp, module="sensor"), [unit], builtin)
+
+
+def test_wasi_libc_byte_copy_against_linux_runtime(linux_build, tmp_path):
+    guest = tmp_path / "guest.c"
+    guest.write_text("""
+#include <string.h>
+__attribute__((export_name("run"))) int run(void) {
+    char src[8] = {1};
+    char dst[8];
+    memcpy(dst, src, sizeof(src));
+    return dst[0];
+}
+""")
+    build_guest(guest, tmp_path, "wasm32-wasi", "-O0", "-fno-builtin")
+    report = invoke(tmp_path, native_db=linux_build, guest_db=tmp_path / "guest_commands.json")
+    assert report["exit_code"] == 0, report["findings"]
+    assert {i["field"] for i in report["imports"]} == {"memcpy"}
+    assert all(i["status"] == "verified" for i in report["imports"])
