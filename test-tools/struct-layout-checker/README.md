@@ -147,7 +147,7 @@ A helper call can establish the representation of a buffer even in a dead branch
 
 Probes use `__builtin_offsetof` and target character expressions for every input. They append no system headers, including for `-E -P` output and sources containing `#line` directives. The native discovery step recognizes `.i` inputs even when compiled with `-x c`.
 
-Native preprocessed inputs can lose WAMR feature macros. `FEATURE_CONFIG` reports the affected inputs and keeps reference-dependent signatures unverified. Prefer the original native C commands when available. Statistics output options are stripped and explicit diagnostic output destinations are rejected. Vendor listing options remain untested, so use private build outputs when validating a new toolchain.
+Native preprocessed inputs can lose WAMR feature macros. `FEATURE_CONFIG` reports the affected inputs and keeps reference-dependent signatures unverified. Prefer the original native C commands when available. Both single- and double-dash `save-temps` and `save-stats` options are stripped. Explicit diagnostic output destinations are rejected. Vendor listing options remain untested, so use private build outputs when validating a new toolchain.
 
 ### MetaWare ARC and Windows build paths
 

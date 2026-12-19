@@ -23,15 +23,17 @@ def _flags(args, source, cwd, output=None):
     args = iter(args)
     seen = False
     for arg in args:
+        if re.fullmatch(r"--?save-(?:stats|temps)(?:=.*)?", arg):
+            continue
         if arg in ("-o", "-MT", "-MF", "-MQ", "-MJ", "--output", "-serialize-diagnostics"):
             if next(args, None) is None:
                 raise ValueError(f"missing argument to {arg}")
         elif arg in ("-MD", "-MMD", "-MP", "-c", "-S", "-fsyntax-only",
-                     "-fstack-usage", "-fcallgraph-info", "-gsplit-dwarf", "-save-stats",
+                     "-fstack-usage", "-fcallgraph-info", "-gsplit-dwarf",
                      "--coverage", "-fprofile-arcs", "-ftest-coverage"):
             continue
         elif arg.startswith(("-MT", "-MF", "-MQ", "-MJ", "--output=",
-                             "-fcallgraph-info=", "-gsplit-dwarf=", "-save-stats=")):
+                             "-fcallgraph-info=", "-gsplit-dwarf=")):
             continue
         elif arg.startswith("-o") and not explicit_output:
             # Avoid silently discarding vendor options that begin with -o.
@@ -42,7 +44,8 @@ def _flags(args, source, cwd, output=None):
                               "-fdiagnostics-file", "-fprofile-note", "-Xclang", "-Wa,",
                               "-aux-info", "-dumpdir", "-dumpbase", "-fopt-info", "-fsave-optimization-record",
                               "--serialize-diagnostics", "-dependency-file", "-fmodules-cache-path",
-                              "-fdiagnostics-format=", "-fprofile-generate", "-fdiagnostics-add-output"))
+                              "-fdiagnostics-format=", "-fprofile-generate", "-fdiagnostics-add-output",
+                              "-fdiagnostics-set-output"))
               or arg in ("-M", "-MM", "-E", "--", "-Xpreprocessor", "-Xassembler")):
             raise ValueError(f"cannot replay compiler option {arg}")
         elif not arg.startswith("-") and (cwd / arg).resolve() == source:

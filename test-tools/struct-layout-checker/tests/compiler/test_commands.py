@@ -8,8 +8,10 @@ from utils.compiler.commands import commands
 from utils.compiler.probe import measure
 
 
-@pytest.mark.parametrize("option", ["-save-stats", "-save-stats=cwd", "-save-stats=obj"])
-def test_save_stats_is_removed_without_touching_build_files(tmp_path, option):
+@pytest.mark.parametrize("name", ["-save-stats", "--save-stats", "-save-temps", "--save-temps"])
+@pytest.mark.parametrize("suffix", ["", "=cwd", "=obj"])
+def test_auxiliary_files_are_suppressed_in_probes(tmp_path, name, suffix):
+    option = name + suffix
 
     source = tmp_path / "api.c"
     source.write_text("struct Data { int x; };")
@@ -27,13 +29,15 @@ def test_save_stats_is_removed_without_touching_build_files(tmp_path, option):
     )
     before = set(tmp_path.iterdir())
     (command,) = commands(database)
+    assert option not in command.flags
     assert measure(
         command.compiler, command.source, command.flags, command.cwd, ["sizeof(struct Data)"]
     )[1] == [4]
     assert set(tmp_path.iterdir()) == before
 
 
-def test_explicit_diagnostic_file_output_is_rejected(tmp_path):
+@pytest.mark.parametrize("action", ["add", "set"])
+def test_explicit_diagnostic_file_output_is_rejected(tmp_path, action):
 
     source = tmp_path / "api.c"
     source.write_text("int x;")
@@ -46,7 +50,7 @@ def test_explicit_diagnostic_file_output_is_rejected(tmp_path):
                     "file": str(source),
                     "arguments": [
                         "gcc",
-                        "-fdiagnostics-add-output=json:dest=report.json",
+                        f"-fdiagnostics-{action}-output=json:dest=report.json",
                         "-c",
                         str(source),
                         "-o",

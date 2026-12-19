@@ -298,7 +298,7 @@ Plain `char` is signed on wasm32 and x86, and unsigned by default on Arm, AArch6
 
 `commands.py` drops `-save-stats` and rejects `-save-temps`, each with its `=` forms. Clang also accepts `--save-temps` and `--save-stats`. These spellings pass through, and the probe compiles leave `wamr_probe_<hex>.bc`, `.i`, `.s` or `.stats` in the build directory of the recorded command. GCC 15's `-fdiagnostics-set-output=` also passes through. It was not tested.
 
-**Fix.** Normalize the double-dash spellings before filtering. Consider dropping `-save-temps` instead of rejecting it, because it does not change the generated code.
+**Implemented.** Replay drops both single- and double-dash spellings of `save-temps` and `save-stats`, including `=` forms. Explicit diagnostic file destinations such as `-fdiagnostics-set-output=` are rejected before the compiler runs.
 
 #### P4. `FEATURE_CONFIG` cannot be waived
 
