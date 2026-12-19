@@ -93,6 +93,10 @@ Enable `WAMR_CHECK_STRUCT_LAYOUT` to add the [CMake targets](build-scripts/runti
 
 Both CMake targets fail on either nonzero result. Use the CLI with `--format json` for per-import findings, field paths, expected and actual values, and coverage. Multi-app reports also include a `modules` array. [Waivers](test-tools/struct-layout-checker/utils/waivers.py) require an exact import, code, path and reason. Waived entries remain visible. A waiver cannot suppress a confirmed mismatch.
 
+For `lint --format json`, the `providers` array shows the native wrapper, symbol table, signature, mode, location and status for each registration. Findings reference the same `provider_index` as the corresponding entry. The `imports` array is empty because this command has no guest input. Registration-wide findings still affect the exit code.
+
+Use the `module.field` shorthand for simple waiver names. If either component contains a dot, keep the boundary explicit with `"import": {"module": "demo.port", "field": "read"}`. The checker rejects ambiguous strings and duplicate JSON keys.
+
 ## Scope and interpretation
 
 - The checker supports C guests targeting wasm32. Native discovery supports Clang and compatible GCC builds. [Experimental MetaWare ARC support](test-tools/struct-layout-checker/README.md#metaware-arc-and-windows-build-paths) uses the recorded compiler for preprocessing and measurements and a compatible Clang data model for parsing.
@@ -513,6 +517,22 @@ The checker rejects volatile symbol tables, escaped or rewritten output paramete
 #### Parameter-specific embedded offsets
 
 Embedded address evidence is scoped to the wrapper parameter and the full member path, including named nested unions. Converting `a->first.ptr` cannot establish a conversion for `a->second.ptr`, another argument with the same type or an unrelated local.
+
+#### Registration storage and lookup order
+
+[WAMR retains and sorts the supplied symbol array in place](core/iwasm/common/wasm_native.c). Suppose a table initially contains `z` and `a`. Registering both entries sorts them to `a` and `z`. A registration sharing the first entry can therefore refer to a different symbol than its initializer suggests. The checker reports `TABLE_DYNAMIC` for an unstable prefix and keeps independently established registrations. When different callers can provide the same lookup, including an underscore alias, the checker leaves the choice unresolved.
+
+Module, symbol and signature names follow C string termination rules. The checker tracks writes and escapes to the storage behind names and signatures before binding providers. Mutable external storage, a missing terminator and volatile storage cannot establish a stable value.
+
+#### Raw application offsets
+
+A cast of the result of `wasm_runtime_addr_app_to_native` counts only if the offset preserves its full width, the pointer reaches a typed consumer and all observed conversions of that parameter agree. A discarded cast cannot justify a later read through an erased pointer. The [pointer tests](test-tools/struct-layout-checker/tests/checks/test_pointer_inference.py) cover narrowing, alias writes and conflicting uses.
+
+#### Call boundaries and incomplete feature settings
+
+Unknown reference settings leave the representation of `r` unverified. The checker continues checking signature syntax, numeric positions, the execution environment and unrelated import types. Multiple linked results also leave the parameter checks active. An explicit waiver for a lost macro therefore cannot accept a proven numeric mismatch.
+
+On 32-bit x86, the [runtime trampoline](core/iwasm/common/arch/invokeNative_ia32.s) pushes arguments onto the stack. Nonzero `regparm` settings require a different convention and produce `WRAPPER_ABI`. On Linux x86-64, equal-width narrow arguments with different signedness or Boolean interpretation remain unverified because the checker cannot prove the values passed by the guest.
 
 ### Pipeline integration
 
