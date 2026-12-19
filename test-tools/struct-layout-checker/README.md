@@ -186,6 +186,8 @@ Prefer entries with an `arguments` array. Use direct compiler invocations
 and absolute local paths. Check that any files referenced by build macros,
 generated headers or environment variables are available.
 The checker does not expand response files or rewrite macro values.
+Windows path maps match complete directory components case-insensitively and preserve the original suffix, including when Unicode case folding changes the prefix length.
+
 The ARC discovery tests use a restricted 32-bit compiler driver. The [embedded SDK sample](../../samples/wasm-api-check-findings/README.md) exercises release flags, registrations, layouts and expected diagnostics. Its [MetaWare scenarios](../../samples/wasm-api-check-findings/README.md#test-metaware-ccac-manually) accept a licensed compiler via `--ccac`.
 
 ## Check shared layouts with a cross compiler

@@ -473,7 +473,7 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 - Version 1 JSON keeps `imports` and `waived` arrays even when empty. Multiple apps have one `modules` entry per input even on native input errors. Each app counts reachable native records, while the top level counts shared work once. Unresolved native registrations affect every app. `layout` requires one module. Unexpected checker errors yield `INTERNAL_ERROR` and exit 2.
 - Each extractor and compiler process has a 120-second timeout. Override it with `--timeout SECONDS` or set `WAMR_API_TIMEOUT`. The command-line value takes precedence and must be positive and finite.
 - Probe declarations include external declarations for strict Clang builds. Diagnostic changes for enum bitfield initializers are confined to the generated code. Application warnings retain the recorded build policy.
-- Case folding in path maps can change the length of a prefix, for example with `ß`.
+- Windows path maps match complete directory components case-insensitively and preserve the original suffix, including when Unicode case folding changes the prefix length.
 
 ### Pipeline integration, updated
 

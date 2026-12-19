@@ -191,3 +191,15 @@ def test_windows_drive_root_matches_case_insensitively(tmp_path):
     )
     (command,) = commands(db, path_maps=[f"C:/={tmp_path}"])
     assert command.source == source
+
+
+@pytest.mark.parametrize("recorded,option", [("Straße", "STRASSE"), ("STRASSE", "Straße")])
+def test_windows_path_map_preserves_suffix_when_casefold_expands(recorded, option):
+    from utils.compiler.path_mapping import map_paths, parse_mappings
+    folder = f"C:/{recorded}"
+    entry = {"directory": folder, "file": folder + "/app.c",
+             "arguments": ["ccac", "-I" + folder + "/Inc", "-I" + folder + "2/Inc"]}
+    result = map_paths(entry, parse_mappings([f"c:/{option}=/work/src"]))
+    assert result["directory"] == "/work/src"
+    assert result["file"] == "/work/src/app.c"
+    assert result["arguments"] == ["ccac", "-I/work/src/Inc", "-I" + folder + "2/Inc"]

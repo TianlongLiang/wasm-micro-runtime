@@ -64,8 +64,12 @@ def map_paths(entry, mappings):
         for old, new in mappings:
             windows = re.match(r"^[A-Za-z]:(/|$)", old) is not None
             compare, prefix = (path.casefold(), old.casefold()) if windows else (path, old)
-            if compare == prefix or compare.startswith(prefix + "/"):
-                return new + path[len(old):]
+            if compare == prefix:
+                return new or "/"
+            if compare.startswith(prefix + "/"):
+                # A folded character can occupy several code points. Split
+                # the original spelling at the matched directory boundary.
+                return new + "/" + path.split("/", old.count("/") + 1)[-1]
         return path
 
     path_options = ("-idirafter", "-isysroot", "-isystem", "-iquote", "-include",
