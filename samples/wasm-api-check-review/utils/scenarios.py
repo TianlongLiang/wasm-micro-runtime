@@ -100,7 +100,7 @@ SCENARIOS += [
     dict(id="V4", title="native selection without any registration", config="no-registration",
          field="demo_app_port_get_name",
          current=dict(status="mismatch", findings=[_f("mismatch", "MISSING_PROVIDER")]),
-         fixed=dict(status="unverified")),
+         fixed=dict(status="unverified", findings=[_f("unverified", "PROVIDER_UNRESOLVED")])),
     dict(id="P3", title="probe files left in the build directory by --save-temps",
          config="save-temps", field="leaks", current=dict(leaked=True),
          fixed=dict(leaked=False)),

@@ -251,7 +251,7 @@ With a named table, this gives `PROVIDER_UNRESOLVED`. With a table from a getter
 
 If the native selection contains no registration at all, every import becomes `MISSING_PROVIDER` and the run exits 1. Before this branch it exited 2. `_audit` in `audit.py` adds `NO_COVERAGE` "no static native providers", and `_check_module` does not count `NO_COVERAGE` as incomplete registrations. The usual cause is a wrong `--native-target` or a missing registration file, not a missing provider.
 
-**Fix.** Treat zero providers as incomplete registrations.
+**Implemented.** A selection with zero providers gives `NO_COVERAGE` and leaves imports unverified (exit 2). `MISSING_PROVIDER` requires a complete registration set containing at least one provider.
 
 #### V5. Renamed enumerators in a private copy give a false mismatch
 

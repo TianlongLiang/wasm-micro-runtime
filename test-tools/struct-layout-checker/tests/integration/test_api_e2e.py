@@ -104,3 +104,14 @@ def test_mismatch_beats_incomplete_in_either_order():
     assert summarize(findings[::-1], {})["exit_code"] == 1
     assert summarize(findings[1:], {})["exit_code"] == 2
     assert summarize([], {})["exit_code"] == 0
+
+
+def test_empty_native_selection_cannot_establish_missing_providers(tmp_path):
+    build_sample(tmp_path)
+    source = tmp_path / "native.c"
+    source.write_text(source.read_text().split("void register_app")[0])
+    report = invoke(tmp_path)
+    assert report["exit_code"] == 2
+    assert report["coverage"]["providers"] == 0
+    assert {f["code"] for f in report["findings"]} == {"NO_COVERAGE", "PROVIDER_UNRESOLVED"}
+    assert all(imp["status"] == "unverified" for imp in report["imports"])

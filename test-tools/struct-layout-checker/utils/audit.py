@@ -74,8 +74,9 @@ def _check_module(prepared, native_findings, native_coverage):
     imports, linked, declarations, coverage, _ = prepared
     findings = list(native_findings)
     coverage.update(native_coverage)
-    registrations_complete = not any(f["code"] not in ("FEATURE_CONFIG", "NO_COVERAGE")
-                                     for f in findings)
+    registrations_complete = coverage["providers"] > 0 and all(
+        f["code"] == "FEATURE_CONFIG" for f in findings
+    )
     if not imports:
         findings.append(finding("unverified", "NO_COVERAGE", "no function imports"))
     for imp, row, declaration in zip(imports, linked, declarations):
