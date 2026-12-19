@@ -114,7 +114,8 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     {
         if (!expr || depth > 40)
             return false;
-        expr = expr->IgnoreParens();
+        while (auto *parens = dyn_cast<ParenExpr>(expr))
+            expr = parens->getSubExpr();
         if (auto *cast = dyn_cast<CastExpr>(expr))
             return portableCount(cast->getSubExpr(), depth + 1, inEnum);
         if (auto *wrapped = dyn_cast<ConstantExpr>(expr))
@@ -134,8 +135,44 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                 }
             }
             auto *value = dyn_cast<VarDecl>(ref->getDecl());
-            return value && value->getType().isConstQualified()
-                   && portableCount(value->getInit(), depth + 1, inEnum);
+            if (!value)
+                return false;
+            const Expr *initializer = value->getInit();
+            if (value->isLocalVarDecl() && !value->isStaticLocal() && caller) {
+                unsigned writes = value->hasInit();
+                bool escaped = false;
+                std::function<void(const Stmt *)> inspect =
+                    [&](const Stmt *stmt) {
+                        if (!stmt)
+                            return;
+                        if (auto *binary = dyn_cast<BinaryOperator>(stmt)) {
+                            if (binary->isAssignmentOp()
+                                && reference(binary->getLHS()) == value) {
+                                ++writes;
+                                if (binary->getOpcode() == BO_Assign)
+                                    initializer = binary->getRHS();
+                                else
+                                    escaped = true;
+                            }
+                        }
+                        if (auto *unary = dyn_cast<UnaryOperator>(stmt))
+                            if (reference(unary->getSubExpr()) == value
+                                && (unary->isIncrementDecrementOp()
+                                    || unary->getOpcode() == UO_AddrOf))
+                                escaped = true;
+                        for (auto *part : stmt->children())
+                            inspect(part);
+                    };
+                inspect(caller->getBody());
+                if (escaped || writes != 1 || !initializer
+                    || !ctx.getSourceManager().isBeforeInTranslationUnit(
+                        initializer->getEndLoc(), expr->getBeginLoc()))
+                    return false;
+            }
+            else if (!value->getType().isConstQualified())
+                return false;
+            return !value->getType().isVolatileQualified()
+                   && portableCount(initializer, depth + 1, inEnum);
         }
         if (auto *unary = dyn_cast<UnaryOperator>(expr))
             return (unary->getOpcode() == UO_Plus
@@ -155,9 +192,33 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             auto numerator = sizeType(binary->getLHS());
             auto denominator = sizeType(binary->getRHS());
             if (!numerator.isNull() && !denominator.isNull())
-                if (auto *array = ctx.getAsConstantArrayType(numerator))
-                    return ctx.hasSameUnqualifiedType(array->getElementType(),
-                                                      denominator);
+                if (auto *array = ctx.getAsConstantArrayType(numerator)) {
+                    if (!ctx.hasSameUnqualifiedType(array->getElementType(),
+                                                    denominator))
+                        return false;
+                    auto *size = dyn_cast<UnaryExprOrTypeTraitExpr>(
+                        binary->getLHS()->IgnoreParenImpCasts());
+                    TypeLoc sourceType;
+                    if (size->isArgumentType())
+                        sourceType = size->getArgumentTypeInfo()->getTypeLoc();
+                    else if (auto *variable = dyn_cast_or_null<VarDecl>(
+                                 reference(size->getArgumentExpr())))
+                        if (variable->getTypeSourceInfo())
+                            sourceType =
+                                variable->getTypeSourceInfo()->getTypeLoc();
+                    if (sourceType.isNull())
+                        return false;
+                    sourceType = sourceType.getUnqualifiedLoc();
+                    if (!sourceType.getAs<IncompleteArrayTypeLoc>().isNull())
+                        return true;
+                    auto arrayLoc = sourceType.getAs<ConstantArrayTypeLoc>();
+                    // An omitted extent is inferred from the initializer. An
+                    // explicit extent must itself be independent of layout.
+                    return !arrayLoc.isNull()
+                           && (!arrayLoc.getSizeExpr()
+                               || portableCount(arrayLoc.getSizeExpr(),
+                                                depth + 1, inEnum));
+                }
         }
         if (binary && !binary->isAssignmentOp() && !binary->isCommaOp())
             return portableCount(binary->getLHS(), depth + 1, inEnum)

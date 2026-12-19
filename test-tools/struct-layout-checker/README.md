@@ -153,7 +153,7 @@ Experimental `ccac` support targets little-endian ILP32 ARC. The checker runs
 `ccac -E` and `-dM` with `-Hnocopyr` to suppress the banner, adds declarations for the ARC intrinsics and asks Clang
 to analyze the preprocessed C using an Arm ILP32 target. It measures native
 wrapper scalar types, scalar pointees and record layouts by compiling the
-original source with `ccac`. Supported counts include integer literals, layout-independent enum constants and array lengths computed by dividing the array size by its element size. Layout-dependent enum initializers and unknown bounds remain unresolved. This cannot prove the ARC calling convention or resolve arbitrary wrapper control flow.
+original source with `ccac`. Supported counts include integer literals, layout-independent enum constants, array lengths computed by dividing the array size by its element size and locals that hold such a value through a single assignment before use. Layout-dependent enum initializers and unknown bounds remain unresolved. This cannot prove the ARC calling convention or resolve arbitrary wrapper control flow.
 
 A failed scalar measurement, including a parameter with an unnameable enum type, gives `WRAPPER_EVIDENCE` for the affected wrapper. Other wrappers still get measured. A `__CCAC__` macro without a value is sufficient to identify the compiler when its target settings also match.
 

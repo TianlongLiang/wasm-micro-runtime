@@ -337,3 +337,29 @@ def test_failure_helper_cycles_terminate_without_registration(tmp_path):
     rows, errors = providers([caller_unit, helper_unit])
     assert not errors
     assert len(rows) == 2
+
+
+@pytest.mark.parametrize("declaration,return_value,portable", [
+    ("unsigned n=sizeof(symbols)/sizeof(symbols[0]);", "n", True),
+    ("unsigned n; n=sizeof(symbols)/sizeof(symbols[0]);", "n", True),
+    ("unsigned n=1; n=1;", "n", False),
+    ("unsigned n=1; n++;", "n", False),
+    ("unsigned n=1; unsigned *p=&n;", "n", False),
+    ("unsigned n=sizeof(long);", "n", False),
+    ("unsigned n=__builtin_choose_expr(sizeof(long)==8,1,2);", "n", False),
+    ("unsigned n=_Generic((long)0,long:sizeof(long),default:1);", "n", False),
+])
+def test_getter_local_count_requires_one_portable_assignment(tmp_path, declaration, return_value, portable):
+    text = SOURCE.replace("*out=symbols; return 1;",
+                          declaration + " *out=symbols; return " + return_value + ";")
+    unit = extract(tmp_path, text)
+    assert bool(unit["getters"][0].get("count_needs_layout")) != portable
+
+
+def test_array_length_derived_from_layout_is_not_portable(tmp_path):
+    text = SOURCE.replace('symbols[] = {{"api", impl, "()i", 0}}',
+                          'symbols[sizeof(long)] = {{"api", impl, "()i", 0}}')
+    text = text.replace("*out=symbols; return 1;",
+                        "*out=symbols; return sizeof(symbols)/sizeof(symbols[0]);")
+    unit = extract(tmp_path, text)
+    assert unit["getters"][0].get("count_needs_layout")

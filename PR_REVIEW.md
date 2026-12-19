@@ -446,7 +446,7 @@ uint32_t get_port_natives(NativeSymbol **natives)
 
 Under `ccac`, a count must not depend on the layout. The earlier version followed the local `n` to its initializer. This branch does not. It sets `count_needs_layout` and reports the getter as unresolved.
 
-**Fix.** Resolve locals that are assigned once before the portability test.
+**Implemented.** A local getter count can be initialized or assigned once before use. Counts involving layout-dependent bounds, `_Generic`, `__builtin_choose_expr`, volatile reads, address escapes or multiple assignments remain unresolved for `ccac`.
 
 #### C10. More forwarder shapes
 
@@ -477,7 +477,6 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 - Probe compiles and extractor runs time out after 120 s. A large preprocessed unit on a slow file system can reach this limit.
 - With `-Werror`, Clang's `-Wassign-enum` breaks probes of enum bitfields, and `-Wmissing-variable-declarations` breaks every probe.
 - Case folding in path maps can change the length of a prefix, for example with `ß`.
-- In `ccac` builds, `__builtin_choose_expr`, `_Generic` and array extents computed from `sizeof` can hide a layout-dependent count from `portableCount`. This is unlikely in real code.
 
 ### Pipeline integration, updated
 
