@@ -43,7 +43,7 @@ The script returns 1 only if a line says `CHANGED`. With GCC as the native compi
 | V2 | `port_submit` casts to a record and passes the result on as `const void *`. The service reads it with another layout. | Verified against the cast type. | `MEMORY_ROLE` stays unverified because the next parameter erases the type. |
 | V3 | [register_extern.c](native/register_extern.c) registers through a helper that is not in the database. | `MISSING_PROVIDER`, exit 1. | `PROVIDER_UNRESOLVED` for both the unresolved helper and the affected import, exit 2. |
 | V4 | The native selection contains no registration at all. | `MISSING_PROVIDER` for every import, exit 1. | `NO_COVERAGE` and `PROVIDER_UNRESOLVED`, exit 2. |
-| V5 | `port_configure` casts to the service's copy of the record, whose enumerators use another prefix with the same values. | `LAYOUT_ENUM` mismatch. | Verified, with the `PRIVATE_RECORD_COPY` warning only. |
+| V5 | `port_configure` casts to the service's copy of the record, whose enumerators use another prefix with the same values. | `LAYOUT_ENUM` mismatch. | Matching suffixes and values verify, with the `PRIVATE_RECORD_COPY` warning only. |
 | P1 | The native library is built with `-funsigned-char`, as on Arm and ARC targets. The shared record has a `char` array. | `LAYOUT_SIGNEDNESS` mismatch with no hint at the cause. | A dedicated finding, for example `CHAR_SIGNEDNESS`, that names the remedy. |
 | P2 | The native compiler finds the shared header through `native/../shared`. | `PRIVATE_RECORD_COPY` warning for the same definition. | No warning. |
 | P3 | The native commands use Clang's `--save-temps`. | `wamr_probe_*` files appear in the native build directory. | No files outside temporary directories. |

@@ -228,6 +228,8 @@ member names. Flexible arrays and promoted anonymous unions remain unverified.
 
 The checker rejects nonstandard Boolean bitfield widths. Conversion diagnostics are relaxed only inside generated bitfield initializers, preserving `-Werror` on application code.
 
+Enum comparisons first match exact names. For separately named definitions, each side drops its longest common prefix ending in `_`. Equal suffix sets, values, widths and signedness verify. Different values still fail. Equal values with unpaired suffixes stay unverified.
+
 Union payloads are checked for layout only. The probes use `__builtin_classify_type` to distinguish unions from structs. Members are matched by name and compared recursively, so reordering a union alone is harmless. `check` compares both member lists. `layout` can check only the guest-declared names. See `union_layout_only` and `union_member_coverage` on the record in JSON output. The checker does not prove which member is active.
 
 Use direct compiler commands with explicit arguments. The checker strips

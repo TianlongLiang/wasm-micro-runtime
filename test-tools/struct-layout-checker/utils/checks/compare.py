@@ -1,4 +1,6 @@
 """Compare typed guest and native memory representations."""
+from os.path import commonprefix
+
 from ..report import finding
 
 
@@ -22,6 +24,30 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
         elif g != n:
             issue("mismatch", code, path, g, n)
 
+    def enum(g, n, path):
+        gv, nv = g.get("values"), n.get("values")
+        if any(not isinstance(v, dict) or not v or None in v.values() for v in (gv, nv)):
+            issue("unverified", "LAYOUT_EVIDENCE", path, gv, nv)
+            return
+        if gv.keys() == nv.keys():
+            equal("LAYOUT_ENUM", path, gv, nv)
+            return
+
+        def suffixes(values):
+            prefix = commonprefix(list(values))
+            prefix = prefix[:prefix.rfind("_") + 1]
+            return {name[len(prefix):]: value for name, value in values.items()}
+
+        gs, ns = suffixes(gv), suffixes(nv)
+        if gs.keys() == ns.keys():
+            equal("LAYOUT_ENUM", path, gs, ns)
+        elif (any(gs[key] != ns[key] for key in gs.keys() & ns.keys())
+              or sorted(map(str, gv.values())) != sorted(map(str, nv.values()))):
+            issue("mismatch", "LAYOUT_ENUM", path, gv, nv)
+        else:
+            issue("unverified", "LAYOUT_ENUM", path, gv, nv,
+                  "Enum names cannot be paired after removing their prefixes")
+
     def typ(g, n, path, offset=False):
         equal("LAYOUT", path, g.get("size"), n.get("size"))
         gk, nk = g.get("kind"), n.get("kind")
@@ -37,7 +63,7 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
         if gk in ("int", "enum"):
             equal("LAYOUT_SIGNEDNESS", path, g.get("signed"), n.get("signed"))
             if gk == "enum":
-                equal("LAYOUT_ENUM", path, g.get("values"), n.get("values"))
+                enum(g, n, path)
         elif gk == "bool":
             if g.get("size") != 1 or n.get("size") != 1:
                 issue("unverified", "LAYOUT_UNSUPPORTED", path,
@@ -143,8 +169,7 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
                 equal("LAYOUT_SIGNEDNESS", child_path,
                       gf["type"].get("signed"), nf["type"].get("signed"))
                 if gf["type"].get("kind") == nf["type"].get("kind") == "enum":
-                    equal("LAYOUT_ENUM", child_path,
-                          gf["type"].get("values"), nf["type"].get("values"))
+                    enum(gf["type"], nf["type"], child_path)
                 continue
             equal("LAYOUT", child_path, gf.get("offset"), nf.get("offset"))
             typ(gf["type"], nf["type"], child_path, offset)

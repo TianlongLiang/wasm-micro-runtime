@@ -134,3 +134,29 @@ def test_union_cannot_inherit_struct_pointer_offset_evidence():
     assert any(
         f["code"] == "LAYOUT_TYPE" for f in compare_record(guest, native, offset_fields={"p"})
     )
+
+
+def enum_record(values):
+    return record([{"name": "speed", "offset": 0,
+                    "type": dict(integer(), kind="enum", values=values)}])
+
+
+def test_private_enum_prefixes_pair_by_suffix():
+    assert compare_record(enum_record({"DEMO_PORT_SLOW": 0, "DEMO_PORT_FAST": 1}),
+                          enum_record({"SVC_PORT_SLOW": 0, "SVC_PORT_FAST": 1})) == []
+
+
+def test_private_enum_value_changes_and_unpaired_names():
+    guest = enum_record({"DEMO_SLOW": 0, "DEMO_FAST": 1})
+    assert "LAYOUT_ENUM" in codes(guest, enum_record({"SVC_SLOW": 1, "SVC_FAST": 0}))
+    results = compare_record(guest, enum_record({"SVC_LOW": 0, "SVC_HIGH": 1}))
+    assert any(f["status"] == "unverified" and f["code"] == "LAYOUT_ENUM"
+               for f in results)
+    assert "LAYOUT_ENUM" in codes(guest, enum_record({"SVC_LOW": 0, "SVC_HIGH": 2}))
+    assert compare_record(guest, enum_record({"SVC_LOW": 1, "SVC_FAST": 0}))[0]["status"] == "mismatch"
+    assert "LAYOUT_EVIDENCE" in codes(enum_record({}), enum_record({}))
+    assert "LAYOUT" in codes(guest, record([{"name": "speed", "offset": 0, "type":
+        dict(integer(1), kind="enum", values={"SVC_SLOW": 0, "SVC_FAST": 1})}]))
+    native = enum_record({"SVC_SLOW": 0, "SVC_FAST": 1})
+    native["fields"][0]["type"]["signed"] = True
+    assert "LAYOUT_SIGNEDNESS" in codes(guest, native)

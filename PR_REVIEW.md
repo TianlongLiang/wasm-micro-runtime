@@ -265,7 +265,7 @@ typedef enum { SVC_PORT_SLOW = 0, SVC_PORT_FAST = 1 } svc_port_speed_t;
 
 Since the checker follows casts to private copies (E4), it compares their enumerators by name. A copy that uses its own prefix always gives `LAYOUT_ENUM`, although the widths and values agree. On the firmware, this caused all 15 mismatches of one native service.
 
-**Fix.** When the two enum types are separate definitions, remove from each type the longest common prefix of its enumerator names that ends in `_`. Pair the enumerators by the remaining suffix. Verify if the width, the signedness and the value of every pair agree. Report a mismatch if a value, the width or the signedness differs. Report unverified if the values agree but the suffixes cannot be paired. In the example, both sides reduce to `SLOW` and `FAST`. On the firmware, this rule paired all 19 renamed enum fields, with 2 to 24 enumerators each, and every value agreed.
+**Implemented.** Enum comparisons first match exact names. For separately named definitions, each side drops its longest common prefix ending in `_`. Equal suffix sets, values, widths and signedness verify. Different values still fail. Equal values with unpaired suffixes stay unverified.
 
 #### V6. A union parameter with a converted member
 

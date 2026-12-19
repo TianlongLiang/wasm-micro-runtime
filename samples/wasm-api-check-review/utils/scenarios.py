@@ -31,7 +31,7 @@ SCENARIOS = [
          current=dict(status="mismatch",
                       findings=[_f("mismatch", "LAYOUT_ENUM", "param[0].speed"),
                                 _f("warning", "PRIVATE_RECORD_COPY", "param[0]")]),
-         fixed=dict(status="verified")),
+         fixed=dict(status="verified", findings=[_f("warning", "PRIVATE_RECORD_COPY", "param[0]")])),
     dict(id="P1", title="plain char on a native target with unsigned char", config="uchar",
          field="demo_app_port_get_name",
          current=dict(status="mismatch",
