@@ -467,7 +467,7 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 #### Documentation and smaller items
 
 - The checker README wraps paragraphs across lines. The other Markdown files use one line per paragraph.
-- `tests/compiler/test_imports.py` fails when `wat2wasm` is not on `PATH`. It should be skipped.
+- Tests that assemble WebAssembly text skip when `wat2wasm` is unavailable. Malformed binary tests still run.
 - The `WAMR_API_EXTRACTOR` override in `llvm.py` is not documented.
 - The `layout` compiler requirements do not mention `__builtin_classify_type`, which every record probe now uses.
 - Version 1 JSON keeps `imports` and `waived` arrays even when empty. Multiple apps have one `modules` entry per input even on native input errors. Each app counts reachable native records, while the top level counts shared work once. Unresolved native registrations affect every app. `layout` requires one module. Unexpected checker errors yield `INTERNAL_ERROR` and exit 2.

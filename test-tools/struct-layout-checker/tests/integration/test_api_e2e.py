@@ -1,5 +1,6 @@
 """Check available C sources against actual linked Wasm import types."""
 import json
+import shutil
 import subprocess
 import sys
 
@@ -89,6 +90,7 @@ def test_unusable_guest_c_cannot_fall_back_to_debug_info(tmp_path, problem):
     assert result["exit_code"] == 2, result
 
 
+@pytest.mark.skipif(not shutil.which("wat2wasm"), reason="wat2wasm is unavailable")
 def test_no_function_imports_is_incomplete(tmp_path):
     build_sample(tmp_path)
     (tmp_path / "empty.wat").write_text("(module)")

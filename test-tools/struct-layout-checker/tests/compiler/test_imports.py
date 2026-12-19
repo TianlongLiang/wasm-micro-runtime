@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 
 import pytest
@@ -5,6 +6,7 @@ import pytest
 from utils.compiler.discovery import read_imports
 
 
+@pytest.mark.skipif(not shutil.which("wat2wasm"), reason="wat2wasm is unavailable")
 def test_read_linked_imports(tmp_path):
     source = tmp_path / "module.wat"
     source.write_text("""(module
@@ -34,6 +36,7 @@ def test_bad_wasm(tmp_path, data):
 
 
 @pytest.mark.parametrize("memory", ['(memory i64 1)', '(import "env" "memory" (memory i64 1))'])
+@pytest.mark.skipif(not shutil.which("wat2wasm"), reason="wat2wasm is unavailable")
 def test_memory64_is_rejected(tmp_path, memory):
     source = tmp_path / "memory64.wat"
     source.write_text(f"(module {memory})")
