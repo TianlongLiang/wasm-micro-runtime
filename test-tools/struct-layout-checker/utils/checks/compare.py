@@ -43,6 +43,49 @@ def type_shape(value, unit):
     return semantic(value)
 
 
+def _enum_difference(guest, native, path, code, **locations):
+    """Pair enumerators by exact names or suffixes after a shared prefix."""
+    gv, nv = guest.get("values"), native.get("values")
+    state, reason = "mismatch", None
+    if any(not isinstance(v, dict) or not v or None in v.values() for v in (gv, nv)):
+        state = "unverified"
+        if code == "LAYOUT_ENUM":
+            code = "LAYOUT_EVIDENCE"
+        reason = "Enum constants are unavailable"
+    elif gv.keys() != nv.keys():
+        def suffixes(values):
+            prefix = commonprefix(list(values))
+            prefix = prefix[:prefix.rfind("_") + 1]
+            return {name[len(prefix):]: value for name, value in values.items()}
+
+        gs, ns = suffixes(gv), suffixes(nv)
+        if gs.keys() == ns.keys():
+            gv, nv = gs, ns
+        elif (all(gs[key] == ns[key] for key in gs.keys() & ns.keys())
+              and sorted(map(str, gv.values())) == sorted(map(str, nv.values()))):
+            state = "unverified"
+            reason = "Enum names cannot be paired after removing their prefixes"
+    if not reason and gv == nv:
+        return None
+    return finding(state, code, reason or f"guest={gv!r} native={nv!r}", path,
+                   expected=gv, actual=nv, **locations)
+
+
+def compare_scalar_enums(guest, native):
+    """Compare the C contract only at positions declared as enums on both sides."""
+    paths, findings = [], []
+    pairs = [(f"param[{i}]", g, n) for i, (g, n) in
+             enumerate(zip(guest["params"], native["params"][1:]))]
+    pairs.append(("result", guest["result"], native["result"]))
+    for path, g, n in pairs:
+        if g["kind"] == n["kind"] == "enum":
+            paths.append(path)
+            difference = _enum_difference(g, n, path, "SCALAR_ENUM")
+            if difference:
+                findings.append(difference)
+    return paths, findings
+
+
 def _member_order(fields):
     """Keep struct order while allowing reordered members within a promoted union."""
     for group, members in groupby(fields, key=lambda f: f.get("anonymous_union_group")):
@@ -73,28 +116,9 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
             issue("mismatch", code, path, g, n)
 
     def enum(g, n, path):
-        gv, nv = g.get("values"), n.get("values")
-        if any(not isinstance(v, dict) or not v or None in v.values() for v in (gv, nv)):
-            issue("unverified", "LAYOUT_EVIDENCE", path, gv, nv)
-            return
-        if gv.keys() == nv.keys():
-            equal("LAYOUT_ENUM", path, gv, nv)
-            return
-
-        def suffixes(values):
-            prefix = commonprefix(list(values))
-            prefix = prefix[:prefix.rfind("_") + 1]
-            return {name[len(prefix):]: value for name, value in values.items()}
-
-        gs, ns = suffixes(gv), suffixes(nv)
-        if gs.keys() == ns.keys():
-            equal("LAYOUT_ENUM", path, gs, ns)
-        elif (any(gs[key] != ns[key] for key in gs.keys() & ns.keys())
-              or sorted(map(str, gv.values())) != sorted(map(str, nv.values()))):
-            issue("mismatch", "LAYOUT_ENUM", path, gv, nv)
-        else:
-            issue("unverified", "LAYOUT_ENUM", path, gv, nv,
-                  "Enum names cannot be paired after removing their prefixes")
+        difference = _enum_difference(g, n, path, "LAYOUT_ENUM", **current_locations)
+        if difference:
+            findings.append(difference)
 
     def typ(g, n, path, offset=False):
         equal("LAYOUT", path, g.get("size"), n.get("size"))

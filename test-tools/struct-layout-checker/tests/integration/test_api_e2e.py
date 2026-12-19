@@ -259,3 +259,46 @@ void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
             assert [(f["code"], f["path"]) for f in report["findings"]] == [
                 ("WRAPPER_TYPE", "param[0]")
             ]
+
+
+@pytest.mark.parametrize("native_param,native_result,exit_code,paths", [
+    ("SVC_ON=1, SVC_OFF=3", "SVC_OK=0, SVC_ERR=1", 0, []),
+    ("SVC_ON=2, SVC_OFF=3", "SVC_OK=0, SVC_ERR=1", 1, ["param[0]"]),
+    ("SVC_ON=1, SVC_OFF=3", "SVC_OK=1, SVC_ERR=0", 1, ["result"]),
+    ("SVC_LOW=1, SVC_HIGH=3", "SVC_OK=0, SVC_ERR=1", 2, ["param[0]"]),
+    ("SVC_LOW=1, SVC_HIGH=3", "SVC_OK=0, SVC_ERR=2", 1, ["param[0]", "result"]),
+])
+def test_optional_scalar_enum_comparison(tmp_path, native_param, native_result, exit_code, paths):
+    from .cli_helpers import build_guest, build_native
+
+    guest = tmp_path / "guest.c"
+    guest.write_text("""
+enum Mode { DEMO_ON=1, DEMO_OFF=3 };
+enum Status { DEMO_OK=0, DEMO_ERR=1 };
+extern enum Status api(enum Mode, unsigned);
+int run(void) { return api(DEMO_ON, 3); }
+""")
+    (tmp_path / "native.c").write_text(f"""
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {{const char *symbol; void *func_ptr;
+    const char *signature; void *attachment;}} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+enum Mode {{ {native_param} }};
+enum Status {{ {native_result} }};
+static enum Status wrap(wasm_exec_env_t env, enum Mode mode, int value) {{
+    return mode == value ? SVC_OK : SVC_ERR;
+}}
+static NativeSymbol table[] = {{{{"api", wrap, "(ii)i", 0}}}};
+void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
+""")
+    build_guest(guest, tmp_path, "wasm32")
+    build_native(tmp_path)
+    default = invoke(tmp_path)
+    assert default["exit_code"] == 0 and "scalar_enums_checked" not in default["coverage"]
+    report = invoke(tmp_path, "check", "--check-scalar-enums")
+    assert report["exit_code"] == exit_code
+    assert report["imports"][0]["scalar_enums"] == ["param[0]", "result"]
+    assert report["coverage"]["scalar_enums_checked"] == 2
+    assert [(f["code"], f["path"]) for f in report["findings"]] == [
+        ("SCALAR_ENUM", path) for path in paths
+    ]

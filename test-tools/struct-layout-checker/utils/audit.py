@@ -4,6 +4,7 @@ import subprocess
 from typing import NamedTuple
 
 from .checks.bindings import providers, resolve
+from .checks.compare import compare_scalar_enums
 from .checks.contracts import check_memory
 from .checks.guest import declaration_message, find_candidates, resolve_declaration
 from .checks.layout_only import check_layout
@@ -33,7 +34,7 @@ class GuestModule(NamedTuple):
     shared: list
 
 
-def _check_import(imp, row, declaration, registrations_complete):
+def _check_import(imp, row, declaration, registrations_complete, scalar_enums=False):
     issues = []
     fn, unit = declaration
     if fn is None:
@@ -50,6 +51,9 @@ def _check_import(imp, row, declaration, registrations_complete):
     imp["signature"] = row["signature"]
     if fn and row["function"] and row["mode"] != "raw" and not row["function"].get("probe_error"):
         imp["wrapper"] = row["function"]["name"]
+        if scalar_enums:
+            imp["scalar_enums"], differences = compare_scalar_enums(fn, row["function"])
+            issues.extend(differences)
         memory, imp["records"] = check_memory(row, fn, row["unit"], unit)
         notes = [item for item in memory if item["code"] == "UNUSED_POINTER"]
         if notes:
@@ -74,7 +78,7 @@ def _guest(database, wasm, target, rows, headers=()):
     return GuestModule(imports, linked, declarations, coverage, shared)
 
 
-def _check_module(prepared, native_findings, native_coverage):
+def _check_module(prepared, native_findings, native_coverage, scalar_enums=False):
     imports, linked, declarations, coverage, _ = prepared
     findings = list(native_findings)
     coverage.update(native_coverage)
@@ -84,11 +88,13 @@ def _check_module(prepared, native_findings, native_coverage):
     if not imports:
         findings.append(finding("unverified", "NO_COVERAGE", "no function imports"))
     for imp, row, declaration in zip(imports, linked, declarations):
-        issues = _check_import(imp, row, declaration, registrations_complete)
+        issues = _check_import(imp, row, declaration, registrations_complete, scalar_enums)
         imp["status"] = status(issues)
         findings.extend(dict(f, module=imp["module"], field=imp["field"],
                              location=row["location"] if row else "") for f in issues)
     coverage["records_checked"] = sum(len(i.get("records", [])) for i in imports)
+    if scalar_enums:
+        coverage["scalar_enums_checked"] = sum(len(i.get("scalar_enums", [])) for i in imports)
     for state in STATUSES:
         coverage[state] = sum(i["status"] == state for i in imports)
     return summarize(findings, coverage, imports=imports)
@@ -151,7 +157,8 @@ def _audit(args):
     for index, module in prepared.items():
         native_coverage = (coverage if len(reports) == 1 else {
             "providers": len(rows), "native_records_probed": native_probe_count(module.linked)})
-        reports[index].update(_check_module(module, findings, native_coverage))
+        reports[index].update(_check_module(module, findings, native_coverage,
+                                            getattr(args, "check_scalar_enums", False)))
     if len(reports) == 1:
         return reports[0]
     return summarize([], dict(coverage, modules=len(reports)), modules=reports)

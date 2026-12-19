@@ -121,6 +121,8 @@ For a guest declaration such as `extern int send(int) __asm__("api");`, the link
 
 The checker uses the calling types for old-style C function definitions. For example, an old-style parameter declared as `float` receives a `double` at the call boundary and needs WAMR argument code `F`. A prototyped `float` parameter needs `f`. The wrapper body still uses its declared type.
 
+Use `check --check-scalar-enums` to compare enumerator values when both the selected guest declaration and the native wrapper declare an enum at the same parameter or result position. For example, `DEMO_ON=1` versus `SVC_ON=2` gives `SCALAR_ENUM` and exit 1 even though both fit in an `i32` slot. The checker pairs names using the same rules as enum fields. Equal value sets with names that cannot be paired give exit 2. Ordinary integer positions and enum-to-integer pairs retain the standard ABI checks. JSON lists the compared paths under each import’s `scalar_enums` and counts them in `coverage.scalar_enums_checked`. Set `WAMR_API_CHECK_ARGS` to include `--check-scalar-enums` for a linked CMake check.
+
 `PRIVATE_RECORD_COPY` compares resolved header paths in the mapped build directories and retains the source line and column. Symlinks and `..` components alone do not indicate a private copy.
 
 When a native pointer parameter has no references in the compiled wrapper, the checker verifies the call boundary and skips pointee comparison for that parameter. The text report explains why, and the JSON import includes the same explanation in `notes`. Even a null check or a `sizeof` reference prevents this exemption.

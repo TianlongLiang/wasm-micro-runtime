@@ -13,6 +13,8 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     lint = commands.add_parser("lint", help="check native C wrappers against their registrations")
     check = commands.add_parser("check", help="check linked imports against guest and native C")
+    check.add_argument("--check-scalar-enums", action="store_true",
+                       help="also compare values when both sides declare an enum parameter or result")
     layout = commands.add_parser("layout", help="measure shared records without native API discovery")
     layout.add_argument("--native-source", action="append", metavar="[TYPE=]FILE",
                         help="native C source, optionally scoped to a named record (repeatable)")
