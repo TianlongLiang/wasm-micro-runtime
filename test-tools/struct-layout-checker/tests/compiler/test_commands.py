@@ -19,6 +19,126 @@ def _database(tmp_path, arguments, source="api.c"):
     return path
 
 
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+@pytest.mark.parametrize(
+    "option", ["--write-user-dependencies", "--write-dependencies", "--user-dependencies"]
+)
+def test_long_dependency_aliases_leave_build_outputs_untouched(tmp_path, compiler, option):
+    (tmp_path / "api.c").write_text("struct Data { unsigned value; };")
+    dependency = tmp_path / "deps.d"
+    dependency.write_text("original dependencies")
+    db = _database(tmp_path, [compiler, option, "-MF", "deps.d", "-c", "api.c", "-o", "api.o"])
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    (command,) = commands(db)
+    assert command.flags == []
+    assert measure(
+        command.compiler, command.input_name, command.flags, command.cwd, ["sizeof(struct Data)"]
+    )[1] == [4]
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("flag", ["-Humake", "-Hmake", "-Hnocopyr"])
+def test_ccac_known_output_options_are_removed(tmp_path, flag):
+    db = _database(tmp_path, ["ccac", flag, "-arcv2hs", "-c", "api.c"])
+    assert commands(db)[0].flags == ([flag, "-arcv2hs"] if flag == "-Hnocopyr" else ["-arcv2hs"])
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "-Hkeepasm=output.s",
+        "-Hmakeof=deps.d",
+        "-Hdepend=deps.d",
+        "-Hkeeptmp",
+        "-Hbatch=commands",
+        "-Hunknown",
+    ],
+)
+def test_unknown_ccac_h_options_fail_before_launching_the_compiler(tmp_path, flag):
+    db = _database(tmp_path, ["ccac", flag, "-c", "api.c"])
+    with pytest.raises(ValueError, match="cannot replay"):
+        commands(db)
+
+
+def test_gcc_header_trace_option_is_preserved(tmp_path):
+    db = _database(tmp_path, ["gcc", "-H", "-c", "api.c"])
+    assert commands(db)[0].flags == ["-H"]
+
+
+@pytest.mark.parametrize("flag", ["-flto", "-flto=thin"])
+def test_ccac_lto_has_a_specific_input_diagnostic(tmp_path, flag):
+    db = _database(tmp_path, ["ccac", flag, "-c", "api.c"])
+    with pytest.raises(ValueError, match="ccac LTO preprocessing"):
+        commands(db)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "-Wa,--fatal-warnings",
+        "-Wa,--noexecstack,--fatal-warnings",
+        "-ftime-trace",
+        "-ftime-trace=trace.json",
+        "-fprofile-generate",
+        "-fprofile-generate=profiles",
+        "-fprofile-instr-generate=demo.profraw",
+    ],
+)
+@pytest.mark.parametrize("compiler", ["clang", "gcc"])
+def test_diagnostic_and_instrumentation_options_do_not_write_files(tmp_path, option, compiler):
+    (tmp_path / "api.c").write_text("struct Data { unsigned value; };")
+    db = _database(tmp_path, [compiler, option, "-c", "api.c", "-o", "api.o"])
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    (command,) = commands(db)
+    assert command.flags == []
+    assert measure(
+        command.compiler, command.input_name, command.flags, command.cwd, ["sizeof(struct Data)"]
+    )[1] == [4]
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "-Wa,-al=listing.txt",
+        "-Wa,--MD,deps.d",
+        "-Wa,@options",
+        "-Wp,-MD,deps.d",
+        "-Wp,@options",
+        "-Wp,-I,@options",
+        "-Wp,-D,@options",
+        "-Wp,-include,other.h",
+        "-Wa,--unknown",
+    ],
+)
+def test_forwarded_options_with_side_outputs_or_unknown_meaning_are_rejected(tmp_path, option):
+    db = _database(tmp_path, ["gcc", option, "-c", "api.c"])
+    with pytest.raises(ValueError, match="cannot replay"):
+        commands(db)
+
+
+@pytest.mark.parametrize(
+    "option", ["-Wp,-DWIDE=1,-UOLD,-Iincludes", "-Wp,-D,WIDE=1,-U,OLD,-I,includes"]
+)
+def test_forwarded_preprocessor_options_preserve_the_measured_layout(tmp_path, option):
+    (tmp_path / "includes").mkdir()
+    (tmp_path / "includes" / "api.h").write_text("struct Data { char bytes[WIDE + 7]; };\n")
+    (tmp_path / "api.c").write_text('#include "api.h"\n#ifdef OLD\n#error old mode\n#endif\n')
+    db = _database(tmp_path, ["gcc", "-DOLD", option, "-c", "api.c"])
+    (command,) = commands(db)
+    assert not any(f.startswith("-Wp,") for f in command.flags)
+    assert measure(
+        command.compiler, command.input_name, command.flags, command.cwd, ["sizeof(struct Data)"]
+    )[1] == [8]
+
+
+@pytest.mark.parametrize("option", ["-Wp,-D", "-Wp,-U", "-Wp,-I"])
+def test_forwarded_preprocessor_option_needs_an_operand(tmp_path, option):
+    db = _database(tmp_path, ["gcc", option, "-c", "api.c"])
+    with pytest.raises(ValueError, match="missing argument"):
+        commands(db)
+
+
 @pytest.mark.parametrize(
     "change",
     [

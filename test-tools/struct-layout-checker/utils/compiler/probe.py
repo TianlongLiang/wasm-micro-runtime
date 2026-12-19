@@ -111,7 +111,16 @@ def measure(compiler, source, flags, cwd, expressions, *, undefines=()):
 def _compile(compiler, source, flags, cwd, text, name, *, undefines=()):
     input_name = str(source)
     source = Path(cwd) / input_name
-    flags = list(flags)
+    driver = Path(shutil.which(compiler) or compiler).resolve().name
+    # Measurements need initialized data in a normal object, even when the
+    # release build requests compiler IR or internalizes external declarations.
+    flags = [
+        f
+        for f in flags
+        if f != "-emit-llvm" and not (driver.lower() in ("ccac", "ccac.exe") and f == "-BC")
+    ]
+    if "-fwhole-program" in flags:
+        flags.append("-fno-whole-program")
     preprocessed = language(source, flags) == "cpp-output"
     if any(f == "-flto" or f.startswith("-flto=") for f in flags):
         # LTO emits compiler IR. Only the disposable measurement needs object data.
@@ -137,7 +146,6 @@ def _compile(compiler, source, flags, cwd, text, name, *, undefines=()):
                 # GCC expands __BASE_FILE__ from the physical input even
                 # after #line. Map just the disposable probe on GCC drivers.
                 directory = os.path.dirname(input_name)
-                driver = Path(shutil.which(compiler) or compiler).resolve().name
                 if re.fullmatch(r"(?:.*-)?gcc(?:-[\d.]+)?", driver):
                     flags.append(f"-fmacro-prefix-map={probe}={input_name}")
                     if not directory:
@@ -147,11 +155,16 @@ def _compile(compiler, source, flags, cwd, text, name, *, undefines=()):
                         directory = os.path.join(cwd, ".")
                         flags.append(f"-fmacro-prefix-map={directory}/=")
                 first_quote = next(
-                    (i for i, f in enumerate(flags) if f.startswith("-iquote")), len(flags)
+                    (i for i, f in enumerate(flags) if f.startswith("-iquote")),
+                    len(flags),
                 )
                 flags[first_quote:first_quote] = ["-iquote", directory or "."]
             probe.write_bytes(prefix + contents + b"\n" + (prelude + text).encode())
-            run([str(compiler), *flags, "-c", str(probe), "-o", str(obj)], cwd, probe=True)
+            run(
+                [str(compiler), *flags, "-c", str(probe), "-o", str(obj)],
+                cwd,
+                probe=True,
+            )
             return obj.read_bytes()
         except (OSError, subprocess.SubprocessError) as exc:
             raise ValueError(f"compiler probe failed: {exc}") from exc

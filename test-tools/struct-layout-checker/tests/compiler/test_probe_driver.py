@@ -92,6 +92,50 @@ def test_empty_request_does_not_launch_compiler(tmp_path):
     assert measure("missing-compiler", tmp_path / "missing.c", [], tmp_path, []) == (None, [])
 
 
+@pytest.mark.parametrize(
+    "compiler,flags",
+    [
+        ("gcc", ["-O2", "-fwhole-program"]),
+        ("clang", ["-O2", "-emit-llvm"]),
+        ("clang", ["-flto=thin"]),
+        ("gcc", ["-O2", "-flto", "-fwhole-program"]),
+    ],
+)
+def test_release_ir_and_internalization_flags_still_produce_measurements(tmp_path, compiler, flags):
+    source = tmp_path / "api.c"
+    source.write_text("struct Payload { unsigned count; char tag; };\n")
+    original = list(flags)
+    assert measure(
+        compiler,
+        source,
+        flags,
+        tmp_path,
+        ["sizeof(struct Payload)", "offsetof(struct Payload, tag)"],
+    )[1] == [8, 4]
+    assert flags == original
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["api.c"]
+
+
+def test_ccac_bytecode_option_is_disabled_only_for_disposable_object(tmp_path):
+    compiler = tmp_path / "ccac"
+    compiler.write_text(
+        '#!/bin/sh\nfor arg do\n[ "$arg" != "-BC" ] || exit 7\ndone\nexec gcc "$@"\n'
+    )
+    compiler.chmod(0o755)
+    source = tmp_path / "api.c"
+    source.write_text("struct Payload { unsigned count; };\n")
+    flags = ["-BC"]
+    assert measure(str(compiler), source, flags, tmp_path, ["sizeof(struct Payload)"])[1] == [4]
+    assert flags == ["-BC"]
+
+
+def test_unknown_ir_option_still_causes_an_input_error(tmp_path):
+    source = tmp_path / "api.c"
+    source.write_text("int declaration(void);\n")
+    with pytest.raises(ValueError, match="probe"):
+        measure("gcc", source, ["-funknown-ir-option"], tmp_path, ["sizeof(int)"])
+
+
 def test_source_with_runtime_initialization_is_never_executed(tmp_path):
     source = tmp_path / "api.c"
     output = tmp_path / "executed"

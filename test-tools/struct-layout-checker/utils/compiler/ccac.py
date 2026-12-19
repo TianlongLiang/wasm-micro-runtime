@@ -3,6 +3,7 @@
 import re
 from copy import deepcopy
 
+from .commands import ccac_flags
 from .preprocessed import parse, preprocess
 from .probe import ConstantBatch, measure
 
@@ -16,6 +17,8 @@ void _nop(void);
 
 def discover(command):
     # Both -dM and -E must produce compiler input without the driver banner.
+    # Also cover drivers identified by their version rather than their name.
+    command.flags = ccac_flags(command.flags)
     flags = command.flags
     if "-Hnocopyr" not in flags:
         flags = ["-Hnocopyr", *flags]

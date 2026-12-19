@@ -35,6 +35,9 @@ _OUTPUT_PATHS = (
     "-gen-cdb-fragment-path",
 )
 _OUTPUT_FLAGS = {
+    "--write-dependencies",
+    "--write-user-dependencies",
+    "--user-dependencies",
     "-MD",
     "-MMD",
     "-MP",
@@ -55,21 +58,21 @@ _OUTPUT_PREFIXES = (
     "-fcallgraph-info=",
     "-gsplit-dwarf=",
     "-fproc-stat-report",
+    "-ftime-trace",
+    "-fprofile-generate",
+    "-fprofile-instr-generate",
 )
 _UNSUPPORTED_FLAGS = {"-M", "-MM", "-E", "--", "-Xpreprocessor", "-Xassembler"}
 _UNSUPPORTED_PREFIXES = (
     "@",
-    "-Wp,",
     "-fplugin",
     "-fpass-plugin",
     "-save-temps",
     "-fdump-",
-    "-ftime-trace",
     "-foptimization-record-file",
     "-fdiagnostics-file",
     "-fprofile-note",
     "-Xclang",
-    "-Wa,",
     "-aux-info",
     "-dumpdir",
     "-dumpbase",
@@ -79,10 +82,57 @@ _UNSUPPORTED_PREFIXES = (
     "-dependency-file",
     "-fmodules-cache-path",
     "-fdiagnostics-format=",
-    "-fprofile-generate",
     "-fdiagnostics-add-output",
     "-fdiagnostics-set-output",
 )
+
+
+def ccac_flags(flags):
+    """Drop dependency generation and reject unreviewed vendor side effects."""
+    result = []
+    for flag in flags:
+        if flag in ("-Humake", "-Hmake"):
+            continue
+        if flag.startswith("-H") and flag != "-Hnocopyr":
+            raise ValueError(f"cannot replay compiler option {flag}")
+        if flag == "-flto" or flag.startswith("-flto="):
+            raise ValueError("ccac LTO preprocessing is unsupported for compiler discovery")
+        result.append(flag)
+    return result
+
+
+def _preprocessor_flags(arg):
+    """Expand only preprocessor switches whose operands we can isolate."""
+    tokens = iter(arg[4:].split(","))
+    result = []
+    for token in tokens:
+        if token in ("-D", "-U", "-I"):
+            value = _operand(tokens, token)
+            # Splitting a forwarded switch exposes a new driver argument.
+            if not value or value.startswith("@"):
+                raise ValueError(f"cannot replay compiler option {arg}")
+            result.extend((token, value))
+        elif token.startswith(("-D", "-U", "-I")) and len(token) > 2:
+            result.append(token)
+        else:
+            raise ValueError(f"cannot replay compiler option {arg}")
+    return result
+
+
+def _assembler_flags(arg):
+    # These switches affect assembly diagnostics or generated instructions only.
+    # In particular, do not accept -a listings, --MD or response files.
+    allowed = {
+        "--fatal-warnings",
+        "--no-warn",
+        "--warn",
+        "--noexecstack",
+        "--execstack",
+        "--compress-debug-sections",
+        "--nocompress-debug-sections",
+    }
+    if any(token not in allowed for token in arg[4:].split(",")):
+        raise ValueError(f"cannot replay compiler option {arg}")
 
 
 def _operand(args, option):
@@ -105,6 +155,10 @@ def _flags(args, source, cwd, output=None):
             continue
         elif re.fullmatch(r"--?save-(?:stats|temps)(?:=.*)?", arg):
             continue
+        elif arg.startswith("-Wp,"):
+            flags.extend(_preprocessor_flags(arg))
+        elif arg.startswith("-Wa,"):
+            _assembler_flags(arg)
         elif seen and arg.startswith("-x"):
             # Later language switches did not apply to the recorded input.
             if arg == "-x":
@@ -217,6 +271,8 @@ def commands(database, selected=None, target=None, path_maps=()):
         if not cwd.is_absolute() or source in result:
             raise ValueError(f"{source} requires an absolute directory and one command")
         flags, input_name = _flags(args, source, cwd, entry.get("output"))
+        if Path(compiler).name.lower() in ("ccac", "ccac.exe"):
+            flags = ccac_flags(flags)
         result[source] = Command(compiler, source, flags, cwd, input_name)
     if not result:
         raise ValueError(f"no C command for {selected or target or path}")
