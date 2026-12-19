@@ -35,6 +35,8 @@ python3 main.py lint --native-db host
 
 Exit code `1` means at least one confirmed mismatch, even if other findings are incomplete. Exit code `2` means invalid input or incomplete evidence without a confirmed mismatch. Exit code `0` means the selected scope passed. Both CMake targets fail on either nonzero status. When registration discovery is incomplete, an unresolved lookup cannot prove that a provider is missing.
 
+In `check` mode, each linked import includes `provider_complete` in JSON. Incomplete registration discovery sets it to false, including for names found in known tables. Such imports stay unverified because an unresolved registration could take precedence. Provider-specific signature, wrapper and memory verdicts are deferred until the provider is established. Independent guest lowering findings remain available.
+
 ### Reviewed exceptions
 
 Pass `--waivers FILE` to review intentional unverified findings or warnings. Match the exact `module.field`, code and parameter path in a JSON array. Include a nonempty reason. For example, an application that forwards a guest pointer unchanged can use this entry after confirming who owns and reads the buffer.
@@ -94,7 +96,7 @@ Each extractor and compiler process has a 120-second timeout. Override it with `
 
 ### Release flags and SDK conventions
 
-Use the release configuration, including the logging mode. The checker drops side outputs such as stack usage, split DWARF and coverage files. It disables explicit `-flto` only for temporary probes so the compiler emits readable objects. Keep the build's own object files and linked module unchanged.
+Use the release configuration, including the logging mode. The checker drops side outputs such as stack usage, split DWARF and coverage files. Temporary probes disable explicit `-flto` and GCC `-fwhole-program` and remove `-emit-llvm` and `ccac -BC` so the compiler emits readable measurement objects. `ccac -flto` preprocessing remains unsupported and gives a specific input diagnostic. Keep the build's own object files and linked module unchanged.
 
 When optimization introduces a libc call such as `env.calloc`, `check` can use a matching external declaration from a guest system header even if no source calls it. This fallback requires an exact match in the registered libc-builtin table. Ordinary import declarations and typed facades take priority. `layout` cannot establish native provider identity and does not use this fallback.
 
@@ -102,19 +104,29 @@ When optimization introduces a libc call such as `env.calloc`, `check` can use a
 
 A typed guest forwarder can supply the memory type behind a raw `i32` import. A native pointer conversion must reach a consistent typed use. The checker tracks aliases, direct helper calls and full-width offset conversions. It cannot prove runtime bounds, lifetime or arbitrary control flow. See [pointer evidence](doc/evidence.md#pointer-evidence) for the rules behind `MEMORY_ROLE`, `LAYOUT_POINTER` and `PRIVATE_RECORD_COPY`.
 
+A unique inferred record still gets a layout comparison when other evidence is incomplete. Root alignment fails when the native requirement exceeds the guest guarantee. Private copies with only renamed fields or compatible enum differences stay unverified. An unsigned 32-bit field representing an embedded guest pointer needs observed translation for verification. See the [measurement rules](doc/evidence.md#compiler-measurements).
+
 Use `check --check-scalar-enums` to compare values when both sides declare an enum at the same parameter or result position. For example, `DEMO_ON=1` versus `SVC_ON=2` gives `SCALAR_ENUM` and exit 1 even though both fit in an `i32` slot. JSON lists the compared paths in `scalar_enums` and counts them in `coverage.scalar_enums_checked`. In CMake add this flag to `WAMR_API_CHECK_ARGS`.
 
 ### Registration evidence
 
 The checker resolves static registrations, runtime initializers, getters, direct forwarders and complete loops over immutable tables. Include all relevant definitions in the selected build. An unknown registration, table mutation or ambiguous lookup order can leave provider discovery incomplete. See [registration and lookup](doc/evidence.md#registration-and-lookup) and [calling conventions](doc/evidence.md#guest-and-native-calling-conventions).
 
+Selected const table readers may inspect fields without making a table dynamic. Pointer-type checks conservatively reject mutable escapes of `NativeSymbol` and `RuntimeInitArgs`, including through wrappers with unknown callees. Table and count operands need a constant, named table or automatic local with one unambiguous value reaching the call. Compound count assignments remain unknown. A failed registration may return false or jump to cleanup. Initialization checks may share a proved failure label. Earlier successful returns and other paths that can skip registration leave it conditional.
+
+Registration helpers can log and clean up failures. Bare-count guards, calls in the first operand of `? :` or logical expressions, and `do ... while (0)` macros preserve unconditional execution. Complete array loops may use an unchanged local row pointer and trace statements before the getter. Large failure macros are walked without a recursion depth limit. A constant getter result is treated as status only with a count output parameter. General loops, sentinel walks and ambiguous control flow remain unverified.
+
+The [review sample](../../samples/wasm-api-check-review/README.md) exercises V7–V18, C12–C19, P5 and P6. A complete run should print 32 `FIXED` and 10 `OK` lines, plus two `FIXED` lines with licensed `ccac`. The optional `-m32` configuration may be skipped. The [review](../../PR_REVIEW.md#fixes-following-the-review) summarizes the regression tests and historical results.
+
 ### Preprocessed sources and compiler options
 
 Replay removes Clang process-statistics reports and compilation-database fragments, including their output destinations. Source language selection uses the `-x` setting in effect at the recorded input. A later `-x none` cannot change that input during replay. Use one source per entry. Commands listing additional C or C++ sources are rejected.
 
+Replay also removes long dependency aliases, `-ftime-trace`, profile-generation options and known dependency destinations. It drops reviewed assembler-only switches such as `-Wa,--fatal-warnings` and expands `-Wp,-D`, `-Wp,-U` and `-Wp,-I`. Assembler listings, response files and unknown forwarded switches are rejected. `ccac -Humake` and `-Hmake` are stripped. Other `ccac -H` switches are rejected except `-Hnocopyr`.
+
 Probes use `__builtin_offsetof` and target character expressions for every input. They append no system headers, including for `-E -P` output and sources containing `#line` directives. The native discovery step recognizes `.i` inputs even when compiled with `-x c`.
 
-Native preprocessed inputs can lose WAMR feature macros. Only registrations with reference-dependent `r` signatures receive a `FEATURE_CONFIG` finding for lost macros. The finding names the preprocessed inputs and accepts an exact import waiver. Conflicting macro definitions still produce a configuration error. Prefer the original native C commands when available. Both single- and double-dash `save-temps` and `save-stats` options are stripped. Explicit diagnostic output destinations are rejected. Vendor listing options remain untested, so use private build outputs when validating a new toolchain.
+Native preprocessed inputs can lose WAMR feature macros. Only registrations with reference-dependent `r` signatures receive a `FEATURE_CONFIG` finding for lost macros. The finding names the preprocessed inputs and accepts an exact import waiver. Conflicting macro definitions still produce a configuration error. Prefer the original native C commands when available. Both single- and double-dash `save-temps` and `save-stats` options are stripped. Explicit diagnostic output destinations and unreviewed vendor listing switches are rejected.
 
 ### MetaWare ARC and Windows build paths
 

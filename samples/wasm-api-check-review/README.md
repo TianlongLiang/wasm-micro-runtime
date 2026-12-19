@@ -37,13 +37,21 @@ Each line starts with a state from the table below.
 | `SKIPPED` | The native compiler cannot build this configuration. Only the `-m32` scenario is optional. |
 | `CHANGED` | The result matches neither. Inspect it with `-v` and update the review or the scenario. |
 
-The script returns 1 only if a line says `CHANGED`. A build or input error returns 2. At the reviewed commit a run prints 32 `REPRODUCED` and 10 `OK` lines. With `--ccac`, expect 34 `REPRODUCED` and 10 `OK` lines. Clang 18 and GCC 13 give the same results as the native compiler. V14 needs a native target whose `long` is 64 bits wide.
+The script returns 1 only if a line says `CHANGED`. A build or input error returns 2. At the historical reviewed commit `f510a3d56`, a run prints 32 `REPRODUCED` and 10 `OK` lines, or 34 `REPRODUCED` and 10 `OK` with `--ccac`. A complete run after the fixes is expected to print 32 `FIXED` and 10 `OK`, or 34 `FIXED` and 10 `OK` with licensed `ccac`. An unavailable optional `-m32` configuration can print `SKIPPED`. The historical review used Clang 18 and GCC 13 and obtained the same states. V14 needs a native target whose `long` is 64 bits wide.
+
+The [checker integration tests](../../test-tools/struct-layout-checker/tests/integration/test_review_sample.py) run all host scenarios and fail on either `REPRODUCED` or `CHANGED`. A second fixture combines C12, C13 and C14 with a 256-term macro and requires the alignment mismatch to remain visible alongside all 17 providers.
 
 ## Items
 
 IDs continue the numbering of the earlier review. V items are wrong verdicts, C items are coverage gaps and P items concern the replay of build commands. `MEMORY_ROLE` is the checker's code for a pointer parameter whose C type it could not determine.
 
-| ID | Configuration | Current result | Expected result |
+The table preserves the historical failures alongside the acceptance criteria. The [current evidence rules](../../test-tools/struct-layout-checker/doc/evidence.md) describe the fixes and remaining limits. In particular, selected const readers preserve tables, pointer-type checks reject mutable escapes, operands require one unambiguous reaching value and earlier successful exits make registration conditional. A failed registration may return false or jump to cleanup. Initialization checks may share a proved failure label. Registration helpers may log failures, count guards may test truth, and immutable local row pointers and harmless trace statements are accepted in complete array loops. A getter's constant status return is ignored only with a count output parameter.
+
+Pointer-value logging, braced field reads, unique local assignments and recognized clearing calls preserve typed evidence. Typed byte copies and helper definitions can reveal incompatible layouts. A unique record cast retains independent layout checks when its role is unresolved. Anonymous record identities include their enclosing declaration, and root alignment fails only when the native requirement is greater. The private-copy exceptions in V17 stay unverified and accept waivers. An unproved embedded offset in V18 gives `LAYOUT_POINTER`.
+
+Incomplete registrations set each linked import's JSON `provider_complete` flag to false and defer provider-specific ABI and layout verdicts, including for a known table. Guest facade bypass findings name the caller and source position. Boolean native results against Wasm `i32` remain unverified and suggest `int32_t`. Replay removes known dependency, trace and profiling outputs and accepts reviewed assembler-only options. Unknown forwarded switches and unreviewed `ccac -H` options are rejected. Disposable probes preserve readable objects under LLVM output, LTO and whole-program flags. `ccac -flto` preprocessing remains unsupported. Licensed-toolchain checks and validation on the original embedded build remain separate from this sample.
+
+| ID | Configuration | Result at reviewed commit | Required result after fixes |
 | --- | --- | --- | --- |
 | V7 | [register_entry.c](native/register_entry.c) replaces one entry of a getter's table through `NativeSymbol *entry = &natives[0]`. | `demo_app_port_get_name` is verified against the original wrapper. | Unverified, as with the indexed write in the control. |
 | V8 | [register_count.c](native/register_count.c) computes a count and then excludes the terminator row with `count -= 1`. | The checker uses 1 as the count. The import is verified against the earlier table. | The later table provides the import. The result is a mismatch as in the control, or unverified. |
