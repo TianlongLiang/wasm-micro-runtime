@@ -442,3 +442,27 @@ def test_private_copy_compares_resolved_source_positions(tmp_path, suffix, priva
     issues, checked = memory(reg, guest, native, records)
     assert checked
     assert any(f["code"] == "PRIVATE_RECORD_COPY" for f in issues) is private
+
+
+@pytest.mark.parametrize("body", [
+    "Payload *p=data; return service(p,size);",
+    "return service(data,size);",
+    "const Payload *p=data; return p->value;",
+])
+def test_implicit_record_pointer_conversion_supplies_type(tmp_path, body):
+    facts = extract(tmp_path, ERASED_TYPES + "int wrapper(void *env,void *data,unsigned size) {" + body + "}")
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    assert len([e for e in wrapper["memory_evidence"] if e.get("kind") == "record_cast"]) == 1
+
+
+@pytest.mark.parametrize("body", [
+    "Payload *p=data; return consume(p);",
+    "Payload *p=data; Other *q=data; return p->value+q->other;",
+    "Payload *p=data; return ((char *)p)[0];",
+    "Payload *p=data; p=0; return service(p,size);",
+])
+def test_implicit_conversion_still_requires_single_retained_type(tmp_path, body):
+    facts = extract(tmp_path, ERASED_TYPES + "extern int consume(void *);"
+                    + "int wrapper(void *env,void *data,unsigned size) {" + body + "}")
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    assert not any(e.get("kind") == "record_cast" for e in wrapper["memory_evidence"])

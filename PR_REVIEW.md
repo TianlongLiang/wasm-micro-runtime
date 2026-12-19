@@ -359,7 +359,7 @@ int port_read_info(wasm_exec_env_t exec_env, void *out, uint32_t size)
 
 Only `VisitCStyleCastExpr` in `memory.cpp` records a cast. The two implicit forms above are idiomatic C and give `MEMORY_ROLE` "Erased native pointee has no single observed record type". With explicit casts (`-DDEMO_EXPLICIT_CASTS` in the sample), all three wrappers of this kind verify. On the firmware, this covered 14 unverified imports.
 
-**Fix.** Treat the implicit conversion from `void *` to a record pointer, in a local's initializer and in a call argument, like an explicit cast. Apply the same single-type rule and the V2 rule.
+**Implemented.** Implicit `void *` conversions in local initializers and typed call arguments supply the same evidence as explicit record casts. Mixed pointees, reassigned locals and conversions that erase the type stay unverified.
 
 #### C3. Conversions to scalar pointer types
 

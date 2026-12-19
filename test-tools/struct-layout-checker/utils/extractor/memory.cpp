@@ -267,7 +267,16 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             erasedTypedValues.push_back(cast->getSubExpr());
         return true;
     }
-    bool VisitCStyleCastExpr(CStyleCastExpr *cast)
+    bool VisitCStyleCastExpr(CStyleCastExpr *cast) { return observeCast(cast); }
+    bool VisitImplicitCastExpr(ImplicitCastExpr *cast)
+    {
+        if (erased(cast->getSubExpr()->getType())
+            && cast->getType()->isPointerType()
+            && cast->getType()->getPointeeType()->isRecordType())
+            return observeCast(cast);
+        return true;
+    }
+    bool observeCast(CastExpr *cast)
     {
         if (cast->getType()->isPointerType()) {
             auto *ref = dyn_cast<DeclRefExpr>(
@@ -379,7 +388,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             for (auto *arg : call->arguments()) {
                 auto *ref = dyn_cast<DeclRefExpr>(arg->IgnoreParenImpCasts());
                 auto *p = ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;
-                if (p && erased(p->getType())) {
+                if (p && erased(p->getType()) && erased(arg->getType())) {
                     recordUses[p].insert(ref);
                     rawRecordCalls[p].push_back(call);
                 }
@@ -416,8 +425,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             for (auto q : casts)
                 valid &= ctx.hasSameUnqualifiedType(q, casts.front());
             for (auto &[local, init] : aliases) {
-                auto *cast = dyn_cast_or_null<CStyleCastExpr>(
-                    init->IgnoreParenImpCasts());
+                auto *cast = dyn_cast_or_null<CastExpr>(init->IgnoreParens());
                 if (cast && directParameter(cast->getSubExpr()) == p
                     && (modified.count(local)
                         || local->getType().isVolatileQualified()))
