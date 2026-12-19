@@ -117,6 +117,8 @@ When optimization introduces a libc call such as `env.calloc`, `check` can use a
 
 ### Pointer and facade evidence
 
+The checker uses the calling types for old-style C function definitions. For example, an old-style parameter declared as `float` receives a `double` at the call boundary and needs WAMR argument code `F`. A prototyped `float` parameter needs `f`. The wrapper body still uses its declared type.
+
 `PRIVATE_RECORD_COPY` compares resolved header paths in the mapped build directories and retains the source line and column. Symlinks and `..` components alone do not indicate a private copy.
 
 When a native pointer parameter has no references in the compiled wrapper, the checker verifies the call boundary and skips pointee comparison for that parameter. The text report explains why, and the JSON import includes the same explanation in `notes`. Even a null check or a `sizeof` reference prevents this exemption.

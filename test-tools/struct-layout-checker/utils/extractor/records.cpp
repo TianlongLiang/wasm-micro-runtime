@@ -154,8 +154,16 @@ llvm::json::Object
 functionFact(ASTContext &ctx, const FunctionDecl *f)
 {
     llvm::json::Array params;
-    for (auto *p : f->parameters())
-        params.push_back(typeFact(ctx, p->getType()));
+    auto *prototype = f->getType()->getAs<FunctionProtoType>();
+    for (auto *p : f->parameters()) {
+        // In an old-style definition the body can have a float local
+        // while the caller passes a double. Clang records both types.
+        auto type = p->getType();
+        if (p->isKNRPromoted() && prototype
+            && params.size() < prototype->getNumParams())
+            type = prototype->getParamType(params.size());
+        params.push_back(typeFact(ctx, type));
+    }
     llvm::json::Object out{
         { "name", f->getNameAsString() },
         { "calling_convention",

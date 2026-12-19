@@ -428,3 +428,17 @@ int wrap(int *p) { return raw((unsigned _BitInt(17))(unsigned)p); }
 """, mode="guest", flags=("--target=wasm32-unknown-unknown",))
     wrapper = next(f for f in facts["functions"] if f["name"] == "wrap")
     assert "forwarding_import" not in wrapper
+
+
+def test_old_style_integer_promotions_apply_only_to_the_call_boundary(tmp_path):
+    facts = extract(tmp_path, """
+typedef void *wasm_exec_env_t;
+int legacy(env, x, y, z)
+    wasm_exec_env_t env; unsigned short x; char y; _Bool z;
+{ return x + y + z; }
+int modern(wasm_exec_env_t env, unsigned short x, char y, _Bool z)
+{ return x + y + z; }
+""", flags=("--target=x86_64-linux-gnu",))
+    parameters = {f["name"]: f["params"][1:] for f in facts["functions"]}
+    assert [p["canonical"] for p in parameters["legacy"]] == ["int"] * 3
+    assert [p["size"] for p in parameters["modern"]] == [2, 1, 1]

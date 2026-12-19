@@ -224,3 +224,38 @@ void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
         state = "unverified" if expected == 2 else "mismatch"
         assert report["imports"][0]["status"] == state
         assert any(f["path"].startswith("param[0]") for f in report["findings"])
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+@pytest.mark.parametrize("legacy,argument,code,expected", [
+    (True, "float", "f", 1),
+    (True, "double", "F", 0),
+    (False, "float", "f", 0),
+    (False, "double", "F", 1),
+])
+def test_promoted_parameter_in_old_style_definition(tmp_path, compiler, legacy, argument,
+                                                   code, expected):
+    from .cli_helpers import build_guest, build_native
+
+    guest = tmp_path / "guest.c"
+    guest.write_text(f"extern float api({argument}); float run(void) {{ return api(1); }}")
+    definition = ("wrap(env, x) wasm_exec_env_t env; float x;" if legacy
+                  else "wrap(wasm_exec_env_t env, float x)")
+    (tmp_path / "native.c").write_text(f"""
+typedef struct WASMExecEnv *wasm_exec_env_t;
+typedef struct NativeSymbol {{ const char *symbol; void *func_ptr;
+    const char *signature; void *attachment; }} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+static float {definition} {{ return x; }}
+static NativeSymbol table[] = {{{{"api", wrap, "({code})f", 0}}}};
+void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
+""")
+    build_native(tmp_path, "-std=c11", compiler=compiler)
+    build_guest(guest, tmp_path, "wasm32")
+    for command in ("lint", "check"):
+        report = invoke(tmp_path, command)
+        assert report["exit_code"] == expected, report
+        if expected:
+            assert [(f["code"], f["path"]) for f in report["findings"]] == [
+                ("WRAPPER_TYPE", "param[0]")
+            ]
