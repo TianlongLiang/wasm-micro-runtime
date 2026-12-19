@@ -669,3 +669,51 @@ int wrapper(wasm_exec_env_t env, struct Message *a, struct Message *b) {
     declaration = {"params": copy.deepcopy(wrapper["params"][1:])}
     errors, _ = memory(reg, declaration, native, guest)
     assert [e["path"] for e in errors] == ["param[1].ptr"]
+
+
+@pytest.mark.parametrize("body", [
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return p->value;",
+    "Data *p=wasm_runtime_addr_app_to_native(env,offset); return p->value;",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); Data *q=p; return q->value;",
+    "unsigned copy=offset; return ((Data *)wasm_runtime_addr_app_to_native(env,copy))->value;",
+    "unsigned copy; copy=offset; return ((Data *)wasm_runtime_addr_app_to_native(env,copy))->value;",
+    "return ((Data *)wasm_runtime_addr_app_to_native(env,(unsigned long long)offset))->value;",
+    "return ((Data *)wasm_runtime_addr_app_to_native(env,offset))->value + ((Data *)wasm_runtime_addr_app_to_native(env,offset))->value;",
+])
+def test_raw_offset_requires_retained_typed_consumption(tmp_path, body):
+    facts = extract(tmp_path, BODY + "int wrapper(void *env,unsigned offset) {"+body+"}")
+    offsets = [e for e in fn(facts, "wrapper")["memory_evidence"] if e.get("kind") == "offset"]
+    assert offsets and all(e["native_type"]["kind"] == "record" for e in offsets)
+
+
+@pytest.mark.parametrize("body", [
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return consume(p);",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return ((char *)p)[0];",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return ((Other *)p)->other;",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return 0;",
+    "(Data *)wasm_runtime_addr_app_to_native(env,offset); return 0;",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return p != 0;",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return sizeof(*p);",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); p=0; return p->value;",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,(unsigned char)offset); return p->value;",
+    "unsigned char copy=offset; return ((Data *)wasm_runtime_addr_app_to_native(env,copy))->value;",
+    "unsigned short copy=offset; return ((Data *)wasm_runtime_addr_app_to_native(env,copy))->value;",
+    "volatile unsigned copy=offset; return ((Data *)wasm_runtime_addr_app_to_native(env,copy))->value;",
+    "return ((Data *)wasm_runtime_addr_app_to_native(env,(unsigned)(float)offset))->value;",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset+1); return p->value;",
+    "offset=1; return ((Data *)wasm_runtime_addr_app_to_native(env,offset))->value;",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return p->value+consume(wasm_runtime_addr_app_to_native(env,offset));",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return p->value+((Other *)wasm_runtime_addr_app_to_native(env,offset))->other;",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); wasm_runtime_addr_app_to_native(env,offset); return p->value;",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return p->value+((Data *)wasm_runtime_addr_app_to_native(env,(unsigned char)offset))->value;",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return p->value+consume(wasm_runtime_addr_app_to_native(env,offset+1));",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); return consume(wasm_runtime_addr_app_to_native(env,offset));",
+    "Data *p=(Data *)wasm_runtime_addr_app_to_native(env,offset); unsigned copy=0; copy=offset; return p->value+consume(wasm_runtime_addr_app_to_native(env,copy));",
+    "Data *p=wasm_runtime_addr_app_to_native(env,offset); unsigned copy=0; copy+=offset; return p->value+consume(wasm_runtime_addr_app_to_native(env,copy));",
+    "static unsigned saved; Data *p=wasm_runtime_addr_app_to_native(env,saved); saved=offset; return p->value;",
+    "unsigned copy; if (offset) copy=offset; Data *p=wasm_runtime_addr_app_to_native(env,copy); return p->value;",
+])
+def test_raw_offset_erasure_or_unexplained_conversion_stays_unverified(tmp_path, body):
+    facts = extract(tmp_path, BODY + "typedef struct {unsigned other;} Other; extern int consume(void *);"
+                    + "int wrapper(void *env,unsigned offset) {"+body+"}")
+    assert not any(e.get("kind") == "offset" for e in fn(facts, "wrapper")["memory_evidence"])

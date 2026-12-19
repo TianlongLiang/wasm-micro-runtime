@@ -6,6 +6,7 @@
 #include "facts.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/ParentMapContext.h"
+#include "clang/Basic/SourceManager.h"
 
 using namespace clang;
 namespace wamr {
@@ -26,6 +27,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     std::vector<const Expr *> returned;
     std::vector<const CallExpr *> helperCalls;
     bool convertedReturn = false;
+    std::vector<const CallExpr *> offsetCalls;
     std::map<const ParmVarDecl *, std::vector<const CastExpr *>>
         typedConversions;
     std::map<const ValueDecl *, std::vector<const DeclRefExpr *>> references;
@@ -145,6 +147,98 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             && samePointer(pointer, function->getReturnType())) {
             consumed = true;
             return true;
+        }
+        return false;
+    }
+
+    // Preserve all 32 offset bits through casts and unchanged local aliases.
+    // strip()/resolve() deliberately discard casts and cannot prove this.
+    const ParmVarDecl *offsetParameter(const Expr *expr, unsigned depth = 0)
+    {
+        if (!expr || depth > 24 || !expr->getType()->isIntegerType()
+            || ctx.getTypeSize(expr->getType()) < 32)
+            return nullptr;
+        expr = expr->IgnoreParens();
+        if (auto *cast = dyn_cast<CastExpr>(expr))
+            return offsetParameter(cast->getSubExpr(), depth + 1);
+        auto *ref = dyn_cast<DeclRefExpr>(expr);
+        if (!ref || modified.count(ref->getDecl())
+            || escapedOrIncremented.count(ref->getDecl())
+            || ref->getType().isVolatileQualified())
+            return nullptr;
+        if (auto *p = dyn_cast<ParmVarDecl>(ref->getDecl()))
+            return ctx.getTypeSize(p->getType()) == 32 && !assignments.count(p)
+                       ? p
+                       : nullptr;
+        auto *local = dyn_cast<VarDecl>(ref->getDecl());
+        auto it = aliases.find(ref->getDecl());
+        if (!local || !local->hasLocalStorage() || it == aliases.end()
+            || !ctx.getSourceManager().isBeforeInTranslationUnit(
+                it->second->getEndLoc(), ref->getBeginLoc()))
+            return nullptr;
+        if (!local->hasInit()) {
+            // Do not infer a value from a conditional or deferred write.
+            auto parents = ctx.getParents(*it->second);
+            if (parents.size() != 1 || !parents[0].get<BinaryOperator>())
+                return nullptr;
+            auto outer = ctx.getParents(*parents[0].get<BinaryOperator>());
+            if (outer.size() != 1
+                || outer[0].get<Stmt>() != function->getBody())
+                return nullptr;
+        }
+        return offsetParameter(it->second, depth + 1);
+    }
+
+    // Also find parameters behind unsupported arithmetic or narrowing, so a
+    // second, valid conversion cannot conceal an unexplained conversion.
+    std::set<const ParmVarDecl *> offsetSources(const Expr *argument)
+    {
+        std::set<const ParmVarDecl *> sources;
+        std::set<const Stmt *> seen;
+        std::vector<const Stmt *> pending{ argument };
+        while (!pending.empty()) {
+            auto *stmt = pending.back();
+            pending.pop_back();
+            if (!stmt || !seen.insert(stmt).second)
+                continue;
+            if (auto *ref = dyn_cast<DeclRefExpr>(stmt)) {
+                if (auto *p = dyn_cast<ParmVarDecl>(ref->getDecl()))
+                    sources.insert(p);
+                auto it = assignments.find(ref->getDecl());
+                if (it != assignments.end())
+                    pending.insert(pending.end(), it->second.begin(),
+                                   it->second.end());
+            }
+            for (auto *child : stmt->children())
+                pending.push_back(child);
+        }
+        return sources;
+    }
+
+    bool retainedOffset(const CallExpr *call, QualType &pointer)
+    {
+        const Expr *value = call;
+        for (unsigned depth = 0; depth < 24; ++depth) {
+            auto parents = ctx.getParents(*value);
+            if (parents.size() != 1)
+                return false;
+            if (auto *paren = parents[0].get<ParenExpr>()) {
+                value = paren;
+                continue;
+            }
+            auto *cast = parents[0].get<CastExpr>();
+            if (!cast || !cast->getType()->isPointerType())
+                return false;
+            auto pointee = cast->getType()->getPointeeType();
+            if (pointee->isVoidType()) {
+                value = cast;
+                continue;
+            }
+            if (!supportedPointee(pointee))
+                return false;
+            pointer = cast->getType();
+            bool consumed = false;
+            return retainedUse(cast, pointer, consumed) && consumed;
         }
         return false;
     }
@@ -313,9 +407,8 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
         }
         if (op->isAssignmentOp())
             if (auto *d = dyn_cast_or_null<DeclRefExpr>(strip(op->getLHS()))) {
-                if (op->getOpcode() == BO_Assign)
-                    assignments[d->getDecl()].push_back(op->getRHS());
-                else
+                assignments[d->getDecl()].push_back(op->getRHS());
+                if (op->getOpcode() != BO_Assign)
                     escapedOrIncremented.insert(d->getDecl());
                 // Single assignment temporaries are common for checked sizes.
                 // Reassignments cannot reuse an earlier expression as evidence.
@@ -403,18 +496,6 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                 convertedOrDiscarded.insert(p);
             }
         }
-        auto *call = dyn_cast_or_null<CallExpr>(strip(cast->getSubExpr()));
-        auto *callee = call ? call->getDirectCallee() : nullptr;
-        if (callee
-            && callee->getNameAsString() == "wasm_runtime_addr_app_to_native"
-            && cast->getType()->isPointerType()) {
-            auto pointee = cast->getType()->getPointeeType();
-            if (!pointee->isVoidType())
-                add(parameter(lastArg(call)),
-                    llvm::json::Object{
-                        { "kind", "offset" },
-                        { "native_type", typeFact(ctx, pointee) } });
-        }
         return true;
     }
     bool VisitCallExpr(CallExpr *call)
@@ -423,6 +504,8 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
         if (!callee)
             return true;
         auto name = callee->getNameAsString();
+        if (name == "wasm_runtime_addr_app_to_native")
+            offsetCalls.push_back(call);
         if (name.compare(0, 13, "wasm_runtime_") != 0)
             helperCalls.push_back(call);
         if (name == "wasm_runtime_addr_native_to_app") {
@@ -500,6 +583,30 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     {
         if (function->hasBody())
             TraverseStmt(function->getBody());
+        std::map<const ParmVarDecl *, QualType> offsetTypes;
+        std::set<const ParmVarDecl *> invalidOffsets;
+        for (auto *call : offsetCalls) {
+            auto *argument = lastArg(call);
+            auto sources = offsetSources(argument);
+            auto *p = offsetParameter(argument);
+            QualType pointer;
+            bool valid = p && retainedOffset(call, pointer);
+            for (auto *source : sources) {
+                if (!valid || source != p) {
+                    invalidOffsets.insert(source);
+                    continue;
+                }
+                auto [it, inserted] = offsetTypes.emplace(p, pointer);
+                if (!inserted && !samePointer(it->second, pointer))
+                    invalidOffsets.insert(p);
+            }
+        }
+        for (auto &[p, pointer] : offsetTypes)
+            if (!invalidOffsets.count(p))
+                add(p, llvm::json::Object{
+                           { "kind", "offset" },
+                           { "native_type",
+                             typeFact(ctx, pointer->getPointeeType()) } });
         for (auto *call : helperCalls) {
             for (auto *arg : call->arguments()) {
                 auto *ref = dyn_cast<DeclRefExpr>(arg->IgnoreParenImpCasts());
