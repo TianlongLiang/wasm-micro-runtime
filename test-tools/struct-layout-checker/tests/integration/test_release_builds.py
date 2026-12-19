@@ -157,18 +157,26 @@ def test_preprocessed_native_preserves_layout_and_registration(tmp_path, compile
 
 
 @pytest.mark.parametrize("mutation", [None, "short"])
-def test_preprocessed_text_compiled_as_c_matches_plain_records(tmp_path, mutation):
+@pytest.mark.parametrize("markers", ["normal", "none", "line"])
+def test_preprocessed_text_compiled_as_c_matches_plain_records(tmp_path, mutation, markers):
     build_sample(tmp_path, mutation)
     guest = tmp_path / "guest.c"
     guest.write_text("#include <stddef.h>\n" + guest.read_text())
     build_guest(guest, tmp_path, "wasm32")
     plain = invoke(tmp_path)
+    db = tmp_path / "guest_commands.json"
+    original = json.loads(db.read_text())
     generated = tmp_path / "app_gen.i"
     subprocess.run(
-        ["/opt/wasi-sdk/bin/clang", "--target=wasm32", "-E", guest, "-o", generated],
+        ["/opt/wasi-sdk/bin/clang", "--target=wasm32", "-E",
+         *([] if markers == "normal" else ["-P"]), guest, "-o", generated],
         check=True,
     )
+    if markers == "line":
+        generated.write_text('#line 1 "app.c"\n' + generated.read_text())
     build_guest(generated, tmp_path, "wasm32", "-Oz", "-flto", "-x", "c")
+    if markers == "none":
+        db.write_text(json.dumps(original + json.loads(db.read_text())))
     result = invoke(tmp_path)
     assert result["exit_code"] == plain["exit_code"] == int(mutation == "short"), result
     assert result["coverage"]["records_checked"] == 2
@@ -196,6 +204,7 @@ def test_preprocessed_native_cannot_silently_lose_feature_configuration(
             compiler,
             "-I" + str(ROOT / "core/iwasm/include"),
             "-E",
+            *(["-P"] if explicit_c else []),
             str(source),
             "-o",
             str(generated),

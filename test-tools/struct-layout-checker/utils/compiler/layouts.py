@@ -7,7 +7,7 @@ from .probe import measure, measure_objects
 # C11 generic selection also classifies enums by their compatible integer type.
 # Taking the address makes GCC reject fields with reversed scalar storage
 # order, where object byte order would be misleading. _Generic never evaluates it.
-_SCALAR = """_Generic(*(&({expr})), char: (CHAR_MIN < 0 ? 1 : 2),
+_SCALAR = """_Generic(*(&({expr})), char: ((char)-1 < 0 ? 1 : 2),
     signed char: 1, short: 1, int: 1, long: 1, long long: 1,
     unsigned char: 2, unsigned short: 2, unsigned int: 2,
     unsigned long: 2, unsigned long long: 2,

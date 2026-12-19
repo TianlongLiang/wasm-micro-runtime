@@ -7,7 +7,7 @@ import struct
 import subprocess
 import tempfile
 
-from .commands import has_line_markers, language
+from .commands import language
 
 
 def measure(compiler, source, flags, cwd, expressions):
@@ -59,17 +59,11 @@ def _compile(compiler, source, flags, cwd, text, name):
     if any(f == "-flto" or f.startswith("-flto=") for f in flags):
         # LTO emits compiler IR. Only the disposable measurement needs object data.
         flags.append("-fno-lto")
-    prelude = ('#line 1 "<wamr-layout-probe>"\n'
-            "#include <stddef.h>\n#include <limits.h>\n"
-            "#if CHAR_BIT != 8 || ULLONG_MAX != 18446744073709551615ULL\n"
-            '#error "probe requires octets and 64-bit unsigned long long"\n'
-            "#endif\n")
+    # Generated text compiled with -x c may already contain expanded headers.
+    # Re-including them can redefine types even without any line markers.
     contents = source.read_bytes()
-    if preprocessed or has_line_markers(contents):
-        # Generated files can retain the line markers and expanded headers
-        # from -E even when the build explicitly compiles them with -x c.
-        prelude = f"typedef char {name}_octet[(unsigned char)-1 == 255 ? 1 : -1];\n"
-        text = text.replace("offsetof(", "__builtin_offsetof(").replace("CHAR_MIN", "((char)-1)")
+    prelude = f"typedef char {name}_octet[(unsigned char)-1 == 255 ? 1 : -1];\n"
+    text = re.sub(r"\boffsetof\(", "__builtin_offsetof(", text)
     with tempfile.TemporaryDirectory(prefix="wamr-probe-") as directory:
         # The original is the primary translation unit, so __INCLUDE_LEVEL__
         # and __FILE__ retain their original meanings. Random names prevent a

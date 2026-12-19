@@ -28,7 +28,7 @@ def _read_unit(command, mode):
     else:
         raise ValueError(f"{source} requires Clang 18–21, native GCC or ARC ccac for API discovery. "
                          "Use layout for other native compilers")
-    if mode == "native" and (language(source, command.flags) == "cpp-output"
+    if mode == "native" and (source.suffix == ".i" or language(source, command.flags) == "cpp-output"
                              or has_line_markers(source.read_bytes())):
         unit["feature_macros_lost"] = True
     unit["_command"] = command

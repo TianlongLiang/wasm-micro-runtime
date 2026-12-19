@@ -417,7 +417,7 @@ static inline int demo_app_port_set_gain(const uint32_t *gain)
 
 E1 detects preprocessed text by its `# 1 "` line markers. A generator that runs `clang -E -P`, or that emits `#line` directives, produces text without them. The probe then includes `stddef.h` a second time, and every record fails with `LAYOUT_EVIDENCE`. With two units of which one lacks markers, the false "conflicting guest C declarations" from the earlier review comes back. A native `-P` input also loses its feature macros without a `FEATURE_CONFIG` finding.
 
-**Fix.** `probe.py` already has a prelude without headers for marked input. It uses `__builtin_offsetof` and `(char)-1` instead of `offsetof` and `CHAR_MIN`. Use it for every input. Every record probe already needs GNU builtins such as `__builtin_classify_type`.
+**Implemented.** Probes use `__builtin_offsetof` and target character expressions for every input. They append no system headers, including for `-E -P` output and sources containing `#line` directives. The native discovery step recognizes `.i` inputs even when compiled with `-x c`.
 
 #### C8. `ccac` prints its banner into preprocessed output
 

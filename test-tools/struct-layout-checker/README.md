@@ -143,6 +143,8 @@ Keep native scalar parameters for `i` slots 32 bits wide for portable wrappers. 
 
 A helper call can establish the representation of a buffer even in a dead branch or when its result is ignored. The checker does not prove that validation runs or succeeds before use.
 
+Probes use `__builtin_offsetof` and target character expressions for every input. They append no system headers, including for `-E -P` output and sources containing `#line` directives. The native discovery step recognizes `.i` inputs even when compiled with `-x c`.
+
 Native preprocessed inputs can lose WAMR feature macros. `FEATURE_CONFIG` reports the affected inputs and keeps reference-dependent signatures unverified. Prefer the original native C commands when available. Statistics output options are stripped and explicit diagnostic output destinations are rejected. Vendor listing options remain untested, so use private build outputs when validating a new toolchain.
 
 ### MetaWare ARC and Windows build paths

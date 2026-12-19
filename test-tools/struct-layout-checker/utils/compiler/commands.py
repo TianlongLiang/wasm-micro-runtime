@@ -71,7 +71,7 @@ def language(source, args):
 
 
 def has_line_markers(contents):
-    return re.search(rb'^[ \t]*#[ \t]+1[ \t]+"', contents, re.M) is not None
+    return re.search(rb'^[ \t]*#[ \t]*(?:line[ \t]+)?[0-9]+[ \t]+"', contents, re.M) is not None
 
 
 def _matches_target(target, entry, args):
