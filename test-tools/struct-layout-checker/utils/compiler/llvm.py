@@ -22,6 +22,6 @@ def extract(mode, path, flags=None, cwd=None):
     if flags is not None:
         args += ["--", *flags]
     result = json.loads(run(args, cwd))
-    if result["version"] != 1:
+    if not isinstance(result, dict) or result.get("version") != 1:
         raise ValueError("incompatible extractor version")
     return result

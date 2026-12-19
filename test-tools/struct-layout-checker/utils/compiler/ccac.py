@@ -4,7 +4,7 @@ import re
 from copy import deepcopy
 
 from .preprocessed import parse, preprocess
-from .probe import measure
+from .probe import ConstantBatch, measure
 
 # The definitions for these ARC intrinsics are implicit in MetaWare. A
 # preprocessed file cannot use -include, so prepend declarations for parsing.
@@ -90,16 +90,12 @@ def _measure_batch(unit, functions):
 
 def _measure_types(unit, functions):
     command = unit["_command"]
-    queries = {}
-    enums = []
-
-    def read(expr, item, key):
-        queries.setdefault(expr, []).append((item, key))
+    batch = ConstantBatch()
 
     def collect(typ):
         kind = typ.get("kind")
         if kind == "pointer":
-            read("sizeof(void *)", typ, "size")
+            batch.read(typ, "size", "sizeof(void *)")
             collect(typ.get("pointee", {}))
         elif kind in ("int", "float", "bool", "enum"):
             name = typ["spelling"]
@@ -107,16 +103,12 @@ def _measure_types(unit, functions):
                 raise ValueError("cannot measure anonymous enum type without a C type name")
             if typ.get("block_scope"):
                 raise ValueError(f"type {name} is outside the scope of the file-level probe")
-            read(f"sizeof({name})", typ, "size")
-            read(f"_Alignof({name})", typ, "align")
+            batch.read(typ, "size", f"sizeof({name})")
+            batch.read(typ, "align", f"_Alignof({name})")
             if kind in ("int", "enum"):
-                read(f"(({name})-1 < ({name})0)", typ, "signed")
+                batch.read(typ, "signed", f"(({name})-1 < ({name})0)")
             if kind == "enum":
-                for member in typ["values"]:
-                    parts = {}
-                    read(f"({member}) < 0", parts, "negative")
-                    read(f"(unsigned long long)({member})", parts, "value")
-                    enums.append((typ, member, parts))
+                batch.enum_values(typ)
 
     for fn in functions:
         for typ in [*fn["params"], fn["result"]]:
@@ -129,17 +121,10 @@ def _measure_types(unit, functions):
         command.input_name,
         command.flags,
         command.cwd,
-        ["sizeof(void *)", "sizeof(int)", "sizeof(long)", *queries],
-        undefines={member for _, member, _ in enums},
+        ["sizeof(void *)", "sizeof(int)", "sizeof(long)", *batch.expressions],
+        undefines=batch.identifiers,
     )
     if order != "little" or sizes[:3] != [4, 4, 4]:
         raise ValueError(f"{command.source}: compiler measurements disagree with ILP32 ARC")
     unit["endian"] = order
-    for destinations, value in zip(queries.values(), sizes[3:]):
-        for item, key in destinations:
-            item[key] = bool(value) if key == "signed" else value
-    for typ, member, parts in enums:
-        if typ["size"] > 8:
-            raise ValueError(f"unsupported ccac scalar enum width for {member}")
-        value = parts["value"] - (parts["negative"] << 64)
-        typ["values"][member] = str(value) if value >= 1 << 63 else value
+    batch.assign(sizes[3:])

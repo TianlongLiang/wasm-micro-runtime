@@ -11,7 +11,46 @@ import tempfile
 from pathlib import Path
 
 from .commands import language
-from .process import timeout
+from .process import run
+
+
+class ConstantBatch:
+    """Record each C expression once and fill all facts that need its value."""
+
+    def __init__(self):
+        self._destinations = {}
+        self._enums = []
+        self.identifiers = set()
+
+    def read(self, dest, key, expr):
+        self._destinations.setdefault(expr, []).append((dest, key))
+
+    @property
+    def expressions(self):
+        return list(self._destinations)
+
+    def enum_values(self, typ, *, wide=False):
+        for name in typ["values"]:
+            self.identifiers.add(name)
+            parts = {}
+            self.read(parts, "negative", f"({name}) < 0")
+            self.read(parts, "low", f"(unsigned long long)({name})")
+            if wide:
+                self.read(parts, "high", f"((unsigned __int128)({name})) >> 64")
+            self._enums.append((typ, name, parts))
+
+    def assign(self, values):
+        for destinations, value in zip(self._destinations.values(), values, strict=True):
+            for dest, key in destinations:
+                dest[key] = bool(value) if key == "signed" else value
+        for typ, name, parts in self._enums:
+            width = 128 if "high" in parts else 64
+            if typ.get("size", 0) * 8 > width:
+                raise ValueError(f"unsupported scalar enum width for {name}")
+            value = parts["low"] | (parts.get("high", 0) << 64)
+            if parts["negative"]:
+                value -= 1 << width
+            typ["values"][name] = value if -(1 << 63) <= value < (1 << 63) else str(value)
 
 
 def measure(compiler, source, flags, cwd, expressions, *, undefines=()):
@@ -112,19 +151,10 @@ def _compile(compiler, source, flags, cwd, text, name, *, undefines=()):
                 )
                 flags[first_quote:first_quote] = ["-iquote", directory or "."]
             probe.write_bytes(prefix + contents + b"\n" + (prelude + text).encode())
-            result = subprocess.run(
-                [str(compiler), *flags, "-c", str(probe), "-o", str(obj)],
-                cwd=cwd,
-                capture_output=True,
-                text=True,
-                timeout=timeout(),
-            )
-            if result.returncode or re.search(r"\berror:", result.stderr):
-                raise ValueError(f"compiler probe failed: {result.stderr.strip()}")
-            data = obj.read_bytes()
+            run([str(compiler), *flags, "-c", str(probe), "-o", str(obj)], cwd, probe=True)
+            return obj.read_bytes()
         except (OSError, subprocess.SubprocessError) as exc:
             raise ValueError(f"compiler probe failed: {exc}") from exc
-    return data
 
 
 def measure_objects(compiler, source, flags, cwd, objects, *, undefines=()):

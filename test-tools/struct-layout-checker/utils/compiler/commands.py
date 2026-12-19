@@ -24,94 +24,99 @@ class Command:
             self.input_name = str(self.source)
 
 
+# Output switches are safe to strip. Refuse driver options whose side
+# effects or hidden arguments cannot be isolated in the probe directory.
+_DEPENDENCY_PATHS = ("-MT", "-MF", "-MQ", "-MJ")
+_OUTPUT_PATHS = (
+    *_DEPENDENCY_PATHS,
+    "-o",
+    "--output",
+    "-serialize-diagnostics",
+    "-gen-cdb-fragment-path",
+)
+_OUTPUT_FLAGS = {
+    "-MD",
+    "-MMD",
+    "-MP",
+    "-P",
+    "-c",
+    "-S",
+    "-fsyntax-only",
+    "-fstack-usage",
+    "-fcallgraph-info",
+    "-gsplit-dwarf",
+    "--coverage",
+    "-fprofile-arcs",
+    "-ftest-coverage",
+}
+_OUTPUT_PREFIXES = (
+    *_DEPENDENCY_PATHS,
+    "--output=",
+    "-fcallgraph-info=",
+    "-gsplit-dwarf=",
+    "-fproc-stat-report",
+)
+_UNSUPPORTED_FLAGS = {"-M", "-MM", "-E", "--", "-Xpreprocessor", "-Xassembler"}
+_UNSUPPORTED_PREFIXES = (
+    "@",
+    "-Wp,",
+    "-fplugin",
+    "-fpass-plugin",
+    "-save-temps",
+    "-fdump-",
+    "-ftime-trace",
+    "-foptimization-record-file",
+    "-fdiagnostics-file",
+    "-fprofile-note",
+    "-Xclang",
+    "-Wa,",
+    "-aux-info",
+    "-dumpdir",
+    "-dumpbase",
+    "-fopt-info",
+    "-fsave-optimization-record",
+    "--serialize-diagnostics",
+    "-dependency-file",
+    "-fmodules-cache-path",
+    "-fdiagnostics-format=",
+    "-fprofile-generate",
+    "-fdiagnostics-add-output",
+    "-fdiagnostics-set-output",
+)
+
+
+def _operand(args, option):
+    value = next(args, None)
+    if value is None:
+        raise ValueError(f"missing argument to {option}")
+    return value
+
+
 def _flags(args, source, cwd, output=None):
-    """Preserve build semantics without overwriting the build's outputs."""
+    """Preserve the command's input spelling and semantics without overwriting build outputs."""
     flags = []
     explicit_output = any(a in ("-o", "--output") or a.startswith("--output=") for a in args)
     args = iter(args)
     seen = None
     for arg in args:
-        if re.fullmatch(r"--?save-(?:stats|temps)(?:=.*)?", arg) or arg.startswith(
-            "-fproc-stat-report"
-        ):
+        if arg in _OUTPUT_PATHS:
+            _operand(args, arg)
+        elif arg in _OUTPUT_FLAGS or arg.startswith(_OUTPUT_PREFIXES):
             continue
-        if arg in (
-            "-o",
-            "-MT",
-            "-MF",
-            "-MQ",
-            "-MJ",
-            "--output",
-            "-serialize-diagnostics",
-            "-gen-cdb-fragment-path",
-        ):
-            if next(args, None) is None:
-                raise ValueError(f"missing argument to {arg}")
+        elif re.fullmatch(r"--?save-(?:stats|temps)(?:=.*)?", arg):
+            continue
         elif seen and arg.startswith("-x"):
-            # The disposable input goes at the end of the replay command.
-            # A later language switch did not apply to the recorded input.
-            if arg == "-x" and next(args, None) is None:
-                raise ValueError("missing argument to -x")
+            # Later language switches did not apply to the recorded input.
+            if arg == "-x":
+                _operand(args, arg)
         elif arg in ("-include", "-imacros", "-include-pch", "-D", "-U"):
             # An option operand can itself be a C filename.
-            value = next(args, None)
-            if value is None:
-                raise ValueError(f"missing argument to {arg}")
-            flags.extend((arg, value))
-        # -P affects preprocessor output only. Discovery needs line markers
-        # to locate shared declarations in the original headers.
-        elif arg in (
-            "-MD",
-            "-MMD",
-            "-MP",
-            "-P",
-            "-c",
-            "-S",
-            "-fsyntax-only",
-            "-fstack-usage",
-            "-fcallgraph-info",
-            "-gsplit-dwarf",
-            "--coverage",
-            "-fprofile-arcs",
-            "-ftest-coverage",
-        ):
-            continue
-        elif arg.startswith(
-            ("-MT", "-MF", "-MQ", "-MJ", "--output=", "-fcallgraph-info=", "-gsplit-dwarf=")
-        ):
-            continue
+            flags.extend((arg, _operand(args, arg)))
         elif arg.startswith("-o") and not explicit_output:
             # Avoid silently discarding vendor options that begin with -o.
             if arg[2:] != output and not arg.endswith((".o", ".obj")):
                 raise ValueError(f"ambiguous output option {arg}, use -o FILE")
-        elif arg.startswith(
-            (
-                "@",
-                "-Wp,",
-                "-fplugin",
-                "-fpass-plugin",
-                "-save-temps",
-                "-fdump-",
-                "-ftime-trace",
-                "-foptimization-record-file",
-                "-fdiagnostics-file",
-                "-fprofile-note",
-                "-Xclang",
-                "-Wa,",
-                "-aux-info",
-                "-dumpdir",
-                "-dumpbase",
-                "-fopt-info",
-                "-fsave-optimization-record",
-                "--serialize-diagnostics",
-                "-dependency-file",
-                "-fmodules-cache-path",
-                "-fdiagnostics-format=",
-                "-fprofile-generate",
-                "-fdiagnostics-add-output",
-                "-fdiagnostics-set-output",
-            )
-        ) or arg in ("-M", "-MM", "-E", "--", "-Xpreprocessor", "-Xassembler"):
+        elif arg in _UNSUPPORTED_FLAGS or arg.startswith(_UNSUPPORTED_PREFIXES):
             raise ValueError(f"cannot replay compiler option {arg}")
         elif not arg.startswith("-") and (cwd / arg).resolve() == source:
             if seen:
@@ -135,9 +140,7 @@ def language(source, args, cwd=None):
             source = Path(arg)
             break
         if arg == "-x":
-            explicit = next(options, None)
-            if explicit is None:
-                raise ValueError("missing argument to -x")
+            explicit = _operand(options, arg)
         elif arg.startswith("-x"):
             explicit = arg[2:]
     if explicit and explicit != "none":
@@ -155,9 +158,10 @@ def has_line_markers(contents):
 def _matches_target(target, entry, args):
     output = entry.get("output")
     if not output:
-        for i, arg in enumerate(args):
+        options = iter(args)
+        for arg in options:
             if arg in ("-o", "--output"):
-                output = args[i + 1]
+                output = _operand(options, arg)
             elif arg.startswith("--output="):
                 output = arg.partition("=")[2]
             elif arg.startswith("-o") and arg.endswith((".o", ".obj")):
@@ -166,13 +170,36 @@ def _matches_target(target, entry, args):
     return any(a == "CMakeFiles" and b == target + ".dir" for a, b in zip(parts, parts[1:]))
 
 
+def _entries(path):
+    """Validate the JSON boundary before mapping paths or parsing compiler options."""
+    entries = json.loads(path.read_text())
+    if not isinstance(entries, list):
+        raise ValueError(f"{path} must contain an array of compile commands")
+    for number, entry in enumerate(entries, 1):
+        where = f"{path} entry {number}"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where} must be an object")
+        for key in ("directory", "file"):
+            if not isinstance(entry.get(key), str):
+                raise ValueError(f"{where} needs a string {key}")
+        if "output" in entry and not isinstance(entry["output"], str):
+            raise ValueError(f"{where} needs a string output")
+        args = entry.get("arguments")
+        if args:
+            if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                raise ValueError(f"{where} needs an array of string arguments")
+        elif not isinstance(entry.get("command"), str):
+            raise ValueError(f"{where} needs arguments or a command string")
+        yield entry
+
+
 def commands(database, selected=None, target=None, path_maps=()):
     path = Path(database)
     if path.is_dir():
         path /= "compile_commands.json"
     result = {}
     mappings = parse_mappings(path_maps)
-    for entry in json.loads(path.read_text()):
+    for entry in _entries(path):
         if mappings:
             entry = map_paths(entry, mappings)
         cwd = Path(entry["directory"])

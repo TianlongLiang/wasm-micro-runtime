@@ -38,8 +38,11 @@ def timeout_scope(seconds):
         _TIMEOUT.reset(token)
 
 
-def run(args, cwd=None):
+def run(args, cwd=None, *, probe=False):
+    """Run a tool, including drivers that emit errors but return success."""
     result = subprocess.run(args, cwd=cwd, text=True, capture_output=True, timeout=timeout())
-    if result.returncode or re.search(r"(?:^|: )(?:fatal )?error:", result.stderr, re.M):
-        raise ValueError(f"{args[0]} exited {result.returncode}: {result.stderr.strip()}")
+    error = r"\berror:" if probe else r"(?:^|: )(?:fatal )?error:"
+    if result.returncode or re.search(error, result.stderr, re.M):
+        prefix = "compiler probe failed" if probe else f"{args[0]} exited {result.returncode}"
+        raise ValueError(f"{prefix}: {result.stderr.strip()}")
     return result.stdout

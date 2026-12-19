@@ -91,6 +91,10 @@ def test_anonymous_union_is_measured(tmp_path):
     result = measure_records(unit, {rec["id"]}, command)[rec["id"]]
     assert result["anonymous_union_measured"] is True
     assert compare_record(result, result) == []
+    # A stale extractor cannot establish which alternatives contain a field.
+    rec["fields"][0].pop("anonymous_union_path")
+    with pytest.raises(ValueError, match="rebuild the extractor"):
+        measure_records(unit, {rec["id"]}, command)
 
 
 def test_reversed_field_order_changes_object_masks(tmp_path):

@@ -10,6 +10,24 @@ from utils.compiler.path_mapping import source_position
 from utils.compiler.probe import measure
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"file": None},
+        {"directory": False},
+        {"arguments": "clang -c api.c"},
+        {"arguments": ["clang", None, "api.c"]},
+        {"arguments": [], "command": None},
+    ],
+)
+def test_malformed_compilation_entry_is_an_input_error(tmp_path, change):
+    path = tmp_path / "compile_commands.json"
+    entry = {"file": "api.c", "directory": str(tmp_path), "arguments": ["clang", "-c", "api.c"]}
+    path.write_text(json.dumps([entry, dict(entry, **change)]))
+    with pytest.raises(ValueError, match=r"compile_commands.json.*entry 2"):
+        commands(path)
+
+
 @pytest.mark.parametrize("name", ["-save-stats", "--save-stats", "-save-temps", "--save-temps"])
 @pytest.mark.parametrize("suffix", ["", "=cwd", "=obj"])
 def test_auxiliary_files_are_suppressed_in_probes(tmp_path, name, suffix):
