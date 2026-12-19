@@ -1,5 +1,7 @@
 # WAMR C import and layout checker
 
+See the [build pipeline](#build-pipeline), the [three latest scans](#follow-up-scans-of-8af1eb5d) and the [consolidated enhancement proposals](#potential-enhancements).
+
 A C pointer passed to a wasm32 import appears as an `i32` in the linked module. That type tells the host nothing about the fields behind the pointer. The [checker](test-tools/struct-layout-checker/README.md) matches a linked wasm32 module to its C declarations and WAMR registrations, then asks the guest and native compilers to measure the records passed through those pointers.
 
 In the [record layout sample](samples/wasm-host-struct-consistent/README.md), `env.configure_device` uses `(*~)i` for a converted pointer, a byte length and an integer result. Enabling `-fshort-enums` on the x86-64 host leaves that signature unchanged but changes how the host reads `device_report`.
@@ -83,7 +85,7 @@ The [embedded SDK sample](samples/wasm-api-check-findings/README.md) exercises t
 
 ## Integrate with CMake and CI
 
-Enable `WAMR_CHECK_STRUCT_LAYOUT` to add the [CMake targets](build-scripts/runtime_lib.cmake). With no `WAMR_API_WASM`, `check_wamr_api` runs `lint`. Supplying a linked module switches it to `check`. Set `WAMR_API_GUEST_DB` when the guest commands are stored separately. Set `WAMR_API_LAYOUT_SOURCE` alongside the module to enable `check_wamr_layout`. Use `WAMR_API_DEPENDS` for build prerequisites and `WAMR_API_ARGS` for extra arguments to both targets.
+Enable `WAMR_CHECK_STRUCT_LAYOUT` to add the [CMake targets](build-scripts/runtime_lib.cmake). With no `WAMR_API_WASM`, `check_wamr_api` runs `lint`. Supplying a linked module switches it to `check`. Set `WAMR_API_GUEST_DB` when the guest commands are stored separately. Set `WAMR_API_LAYOUT_SOURCE` alongside the module to enable `check_wamr_layout`. Use `WAMR_API_DEPENDS` for build prerequisites and `WAMR_API_ARGS` for shared options. Each target appends its own list after the shared arguments. Put extra applications in `WAMR_API_CHECK_ARGS` and layout-only options such as `--shared-header` in `WAMR_API_LAYOUT_ARGS`. The [configuration example](test-tools/struct-layout-checker/README.md#cmake-integration) shows both targets in one build.
 
 | Checker exit | Meaning |
 | ---: | --- |
@@ -534,6 +536,19 @@ Unknown reference settings leave the representation of `r` unverified. The check
 
 On 32-bit x86, the [runtime trampoline](core/iwasm/common/arch/invokeNative_ia32.s) pushes arguments onto the stack. Nonzero `regparm` settings require a different convention and produce `WRAPPER_ABI`. On Linux x86-64, equal-width narrow arguments with different signedness or Boolean interpretation remain unverified because the checker cannot prove the values passed by the guest.
 
+### Follow-up scans of `8af1eb5d`
+
+Three independent reviews examined the same revision, including discovery, compiler replay, registrations, memory contracts, layouts, reports, samples and CI. The table distinguishes the original behavior from the checks now exercised by the regression suite. Two reviews independently reproduced the string case.
+
+| Round | Reproduction | Current result and controls |
+| --- | --- | --- |
+| 4 and 5 | Register a wrapper taking `char *p` as `($)i`. Reading `*(unsigned *)p` passed even though `(*)i` reported a width difference. | The [linked tests](test-tools/struct-layout-checker/tests/integration/test_api_e2e.py) exercise `$`, `*` and `*~`. Byte reads pass. A proven wider scalar or incompatible record fails. Conflicting casts stay unverified. A string still needs a byte-compatible guest argument when the wrapper ignores it. |
+| 4 | A Clang command with `-fproc-stat-report=FILE` appended probe statistics to the build’s report. A compilation-database fragment destination could also receive extra files. | [Replay tests](test-tools/struct-layout-checker/tests/compiler/test_commands.py) measure a real record and check both empty and populated output directories. They also cover a generated input compiled with `-x c` followed by `-x none`. The checker now honors the language at the source and rejects additional C inputs. |
+| 5 | Casting `msg->ptr` to an unsigned byte before translation changed address `0x1234` to `0x34`, yet the checker reported the field as verified. | Raw parameters and embedded fields share the [full-width origin check](test-tools/struct-layout-checker/utils/extractor/memory.cpp). Narrow casts, unstable aliases, writes, conflicting uses and validation alone cannot establish an embedded translation. A range check followed by a full-width conversion passes. |
+| 6 | Both declarations use an eight-byte record with its second field at offset four. The wrapper casts the pointer to a different record and reads a field at offset eight. The matching declarations originally hid this access. | The [pointer tests](test-tools/struct-layout-checker/tests/checks/test_pointer_inference.py) check direct casts, local aliases and one resolved helper, including helper definitions in another translation unit. Incompatible reinterpretations give `MEMORY_ROLE` and exit 2. Independent layout or length mismatches still give exit 1. Qualifier changes, ordinary byte copies and unrelated subobject addresses remain valid. |
+
+The checker can identify the representation of an embedded address without proving that the pointed-to object has a compatible layout. It also cannot establish arbitrary call chains, runtime bounds, branch reachability or the contents of external services. The [enhancement list](#potential-enhancements) describes ways to extend that coverage.
+
 ### Pipeline integration
 
 1. Export the release guest and native compilation databases. Preserve generated sources, headers, toolchains and the linked Wasm artifacts for the selected configuration.
@@ -553,3 +568,51 @@ python3 samples/wasm-api-check-review/run.py --native-cc clang-18
 ```
 
 The [embedded SDK sample](samples/wasm-api-check-findings/README.md) checks 11 standard scenarios, including deliberate mismatches. The [review sample](samples/wasm-api-check-review/README.md) distinguishes baseline and corrected outcomes. Its runner exits 1 on `CHANGED`, while the integration test also rejects a return to baseline behavior. Both runners accept `--ccac` for testing a licensed compiler. The test driver exercises the command interface and ILP32 measurements without establishing the behavior of a particular ARC release.
+
+
+## Potential enhancements
+
+This list consolidates the proposals from all six scans. The first table separates changes that have already landed from work that remains open. The remaining tables describe proposals and the tests that would establish their behavior. They are not claims of current coverage.
+
+### Improvements already implemented
+
+| Area | Current behavior | Regression coverage |
+| --- | --- | --- |
+| Shared offset analysis | Raw parameters and embedded members use the same full-width source tracking. The extractor distinguishes range validation, translation, field writes and incomplete conversions. | Direct and aliased offsets, nested unions, separate parameters, narrowing, conflicting conversions, validation-only and validation followed by translation. |
+| Consistent pointer checks | `*`, `*~` and `$` retain incompatible typed accesses. The wrapper’s declared type remains independently checked when a cast or a direct helper changes how the bytes are read. | Compiled scalar and record reads, ambiguous casts, byte-only controls, helper arguments with and without an environment, and different definitions compiled from the same header. |
+| Replay safety | The driver filters known statistics and compilation-database outputs, preserves the input’s language selection and rejects additional C inputs. | Empty and populated report directories, existing artifacts, suffixless generated inputs, joined and separate `-x` switches, forced includes and trailing language resets. |
+| CMake target selection | `WAMR_API_ARGS` remains common. `WAMR_API_CHECK_ARGS` and `WAMR_API_LAYOUT_ARGS` let the two targets coexist with different inputs. | Generated command boundaries and paths with spaces, plus a two-app API check alongside a single-app shared-header check. |
+| Native lint and waivers | JSON lint results identify each provider and its verdict. Exact waivers distinguish module and field boundaries. | Verified, mismatched and waived providers, ambiguous dotted names across apps, invalid and unused rules, and confirmed mismatches. |
+
+### Highest priority for release builds
+
+| Proposal | What it would add | How to validate it |
+| --- | --- | --- |
+| Licensed ARC compiler and hardware CI | Run matching and deliberately incompatible release builds with an installed MetaWare compiler. Keep simulated driver results separate. | Run both SDK samples, then exercise representative registrations and wrappers on the target. Record the compiler release, target settings and any skipped hardware checks. |
+| Build provenance and drift detection | Add an optional manifest with extractor and compiler versions, target, normalized command identity, selected targets, databases, generated headers, source dependencies and linked Wasm fingerprints. Compare it with a manifest captured during the build. | Require deterministic output for identical inputs. Change one header, command flag, target, compiler or module at a time. Flag drift before replay. A fingerprint of the current sources alone cannot establish which inputs produced a binary. |
+| Per-import evidence in JSON | Show every equivalent guest declaration and translation unit, selected facade and provider, command identity, observed conversions, aliases, writes or escapes, accepted role, reason for rejection and skipped measurements. Explain the first differing field when declarations conflict. | Trace duplicate declarations and separate guest configurations. Match each negative fixture to its source expression. Distinguish validation-only from actual translation, including ignored results and dead branches. Exclude random temporary paths. |
+| Compiler side effects | Organize driver options by compiler family and whether they can be removed, redirected or must prevent replay. Extend the current checks to new compiler versions and vendor-specific report options. | Compare directory contents and bytes before and after real discovery and object probes in both clean and populated directories. Check that intended outputs stay in temporary storage and unsupported options fail before writing. |
+| ABI capability reporting | Publish the checks available for each target and compiler, alongside the fallback reasons in JSON. Include register arguments, narrow signedness and Boolean interpretation, references, GC and multiple results. | Exercise supported and unsupported cases in each target configuration. Require explicit incomplete evidence whenever the native convention cannot be established. |
+
+### More precise C and layout checks
+
+| Proposal | What it would add | How to validate it |
+| --- | --- | --- |
+| Pointees behind embedded offsets | Follow the translated pointer to its typed consumer and compare the guest pointee with the native scalar or record, including nested records and enums. The current embedded check establishes the address representation only. | Compare a guest `short *` with an offset consumed as `unsigned *`. Cover width, alignment, signedness, values, nested arrays and recursive records. Stop safely on cycles, lost types and ambiguous consumers. |
+| Read-only helpers and longer alias chains | Prove when selected helpers only inspect mutable strings or buffers. Track writes and escapes across translation units and through additional direct helper calls. Keep unknown services and unresolved indirect calls conservative. | Pair every read-only case with a mutation, alias rewrite, callback escape and conflicting definition. Include cycles, repeated call sites and helpers that validate before accessing a different type. |
+| Registration lifetime | Distinguish an unregister call from an arbitrary table mutation. Explain whether registration, replacement or teardown occurs before the module is loaded when the call order is provable. | Compare register/unregister sequences, helper-mediated removal, re-registration and teardown-only functions. A proven removal before loading must eliminate the provider. Unknown ordering must remain incomplete. |
+| Reverse scalar storage order | Give a specific diagnostic for unsupported GCC storage-order attributes. Any future support needs per-field object representation evidence in addition to target endianness and offsets. | Compare ordinary and reversed integer fields, arrays and bitfields. Require measured agreement or a local incomplete result. Rejection by a generated field-address expression is currently conservative. |
+| Scalar enum semantics | Offer a separate check of enum constants at direct function argument and return boundaries. A matching Wasm integer slot currently establishes the calling representation only. | Change values while keeping the underlying width fixed. Include equivalent renamed constants and unmatched names. Ordinary integer signedness differences should not automatically become ABI errors. |
+| Broader compiler coverage | Exercise packing pragmas, explicit alignment, storage order, enum ABI choices, calling convention attributes and C language modes across GCC, Clang and available vendor drivers. | Run matched and deliberately changed configurations with actual compiler outputs. Compare the measured fields and distinguish compiler limitations from proven mismatches. |
+
+### CI, command-line and reporting improvements
+
+| Proposal | What it would add | How to validate it |
+| --- | --- | --- |
+| LLVM version coverage in CI | Extend the existing LLVM 18 job to cover at least the oldest and newest supported releases. A full 18–21 matrix can run on a schedule. | Compare extractor schemas, compiler-built inference cases and verdicts across versions. Report unavailable licensed compiler checks as skipped with a reason. |
+| Dedicated SDK smoke checks | Make the two SDK runners individually visible in CI alongside the existing pytest integration coverage and CMake sample. Separate Clang, GCC, simulated driver and optional licensed compiler results. | Require the expected diagnostics and exit status for every intentional defect. Reusing a build must preserve unrelated artifacts. Do not count a skipped compiler as a pass. |
+| Strict standalone review runner | Offer an opt-in mode that fails when a fixed case returns to `REPRODUCED`. Preserve the current comparison mode for historical branches. | Force one fixed scenario back to baseline. The strict run should fail, while the default run should identify the baseline. Both must fail on `CHANGED`. |
+| Registration discovery diagnostics | Report discovered and rejected tables separately from wrapper and layout coverage. Include the caller, getter, count and reasons such as escapes, mutable metadata, changing sort prefixes and ambiguous aliases. | Check complete and partial selections and missing external forwarders. An unresolved registration must not be counted as a proved missing provider. |
+| Waiver match details | Show the rule identity and every affected app, import or lint provider index in a structured summary. Retain the original finding, reason and waiver scope. | Test one rule across two apps, repeated provider names, warnings beside mismatches, invalid rules and unused entries. A waiver must never change a confirmed mismatch to a pass. |
+| Text lint inventory | Offer a detailed text view of native providers with index, module, field, table, wrapper, signature, location and status. Keep the concise summary available for CI. | Compare every text entry with the JSON provider inventory, including verified, waived and duplicate entries. |
+| Compilation database diagnostics | Identify malformed entries by database, entry index, source and offending option or property. Distinguish missing fields, malformed argument vectors and ambiguous multiple inputs. | Feed missing directories, non-string arguments, incomplete option pairs and multiple sources. Require a stable JSON input error and exit 2 without a traceback. |
