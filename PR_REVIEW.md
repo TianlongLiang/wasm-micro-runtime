@@ -365,7 +365,7 @@ Only `VisitCStyleCastExpr` in `memory.cpp` records a cast. The two implicit form
 
 A wrapper that receives `const void *` and passes it on as `const int16_t *` stays unverified, even with explicit casts. Record casts are limited to record pointees.
 
-**Fix.** Accept scalar pointee types, and compare their size, alignment and signedness with the guest's.
+**Implemented.** A retained conversion to a scalar pointer supplies the native pointee type. The checker compares category, size, alignment, signedness and applicable enum values, using actual compiler measurements for `ccac`. An ambiguous byte cast alone supplies no wider type. A byte length cannot override a wider typed access.
 
 #### C4. Unused pointer parameters
 

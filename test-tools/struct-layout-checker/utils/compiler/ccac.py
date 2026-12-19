@@ -120,7 +120,7 @@ def _measure_types(unit, functions):
         for typ in [*fn["params"], fn["result"]]:
             collect(typ)
         for evidence in fn.get("memory_evidence", []):
-            if evidence.get("kind") == "offset":
+            if evidence.get("kind") in ("offset", "record_cast"):
                 collect(evidence["native_type"])
     order, sizes = measure(
         command.compiler,

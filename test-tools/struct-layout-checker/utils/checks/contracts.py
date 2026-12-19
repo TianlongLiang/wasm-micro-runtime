@@ -74,6 +74,9 @@ def _roles(nparams, gparams, codes, evidence):
                 and all(_byte_pointer(t, True) for t in (nt, gt))):
             mapping = {"kind": "buffer", "length_param": index + 1, "units": "bytes"}
         candidates = observations.get(index, [])
+        if any(c.get("kind") == "record_cast" for c in candidates):
+            # A byte length alone cannot supersede a typed access.
+            mapping = None
         if candidates and all(c == candidates[0] for c in candidates):
             candidate = candidates[0]
             kind = candidate.get("kind")
@@ -194,12 +197,21 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
         np, gp = nt.get("pointee", {}), gt.get("pointee", {})
         casts = [e for e in evidence if e.get("kind") == "record_cast"
                  and e.get("param") == index]
-        if _byte_pointer(nt, allow_void=True) and gp.get("kind") == "record":
+        if (_byte_pointer(nt, allow_void=True)
+                and gp.get("kind") in SCALAR_KINDS | {"record"}
+                and (casts or not all(_byte_pointer(t, False) for t in (nt, gt)))):
             if len(casts) != 1:
                 add("unverified", "MEMORY_ROLE", path,
-                    "Erased native pointee has no single observed record type")
+                    "Erased native pointee has no single observed type")
                 continue
             observed = casts[0]["native_type"]
+            if gp.get("kind") in SCALAR_KINDS or observed.get("kind") in SCALAR_KINDS:
+                if all(t.get("kind") in SCALAR_KINDS for t in (gp, observed)):
+                    compare_scalars(gp, observed, path)
+                else:
+                    add("mismatch", "MEMORY_ROLE", path,
+                        "Guest and inferred native pointee categories disagree")
+                continue
             native_record = native_records.get(observed.get("record"))
             guest_record = guest_records.get(gp.get("record"))
             if native_record and guest_record:

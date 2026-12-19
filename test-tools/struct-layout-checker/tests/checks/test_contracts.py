@@ -84,3 +84,18 @@ def test_variadic_tail_requires_a_byte_buffer_conversion():
     for signature in ("(i)i", "($)i"):
         reg["signature"] = signature
         assert any(f["status"] == "mismatch" for f in memory(reg, guest, records, records)[0])
+
+
+def test_byte_length_does_not_override_a_wider_scalar_access():
+    reg, guest, records = fixture()
+    byte = dict(scalar(), size=1, align=1)
+    reg["signature"] = "(*~)i"
+    reg["function"]["params"][1:] = [pointer(byte), scalar()]
+    guest["params"] = [pointer(byte), scalar()]
+    reg["function"]["memory_evidence"] = []
+    assert memory(reg, guest, records, records)[0] == []
+    reg["function"]["memory_evidence"] = [
+        {"kind": "record_cast", "param": 0, "native_type": scalar()}
+    ]
+    issues, _ = memory(reg, guest, records, records)
+    assert any(f["code"] == "LAYOUT" for f in issues)

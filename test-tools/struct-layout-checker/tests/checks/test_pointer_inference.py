@@ -466,3 +466,55 @@ def test_implicit_conversion_still_requires_single_retained_type(tmp_path, body)
                     + "int wrapper(void *env,void *data,unsigned size) {" + body + "}")
     wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
     assert not any(e.get("kind") == "record_cast" for e in wrapper["memory_evidence"])
+
+
+@pytest.mark.parametrize("cast", ["(short *)data", "data"])
+def test_scalar_pointer_conversion_supplies_pointee(tmp_path, cast):
+    facts = extract(tmp_path, "extern int service(short *); int wrapper(void *env,void *data) { return service("+cast+"); }")
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    casts = [e for e in wrapper["memory_evidence"] if e.get("kind") == "record_cast"]
+    assert len(casts) == 1
+    assert casts[0]["native_type"]["kind"] == "int"
+    assert casts[0]["native_type"]["size"] == 2
+
+
+@pytest.mark.parametrize("body", [
+    "short *p=(short *)data; return consume(p);",
+    "short *p=(short *)data; return ((unsigned short *)p)[0];",
+    "short *p=(short *)data; return p[0]+((char *)data)[0];",
+])
+def test_scalar_cast_with_erased_or_different_use_stays_unverified(tmp_path, body):
+    facts = extract(tmp_path, "extern int consume(void *); int wrapper(void *env,void *data) {"+body+"}")
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    assert not any(e.get("kind") == "record_cast" for e in wrapper["memory_evidence"])
+
+
+@pytest.mark.parametrize("change,code", [(dict(),None), (dict(signed=False),"LAYOUT_SIGNEDNESS"),
+                                         (dict(size=4),"LAYOUT"), (dict(align=4),"LAYOUT_ALIGNMENT")])
+def test_inferred_scalar_pointee_is_compared(change, code):
+    typ = {"kind":"int","size":2,"align":2,"signed":True}
+    observed = dict(typ, **change)
+    native = {"function":{"params":[{}, {"kind":"pointer","pointee":{"kind":"void"}}],
+                          "memory_evidence":[{"kind":"record_cast","param":0,"native_type":observed}]},
+              "signature":"(*)i"}
+    guest = {"params":[{"kind":"pointer","pointee":typ}]}
+    issues, _ = memory(native,guest,{}, {})
+    assert (not issues) if code is None else any(f["code"] == code for f in issues)
+
+
+
+def test_inferred_scalar_uses_vendor_compiler_measurements(monkeypatch):
+    from types import SimpleNamespace
+    from utils.compiler import ccac
+    typ = dict(kind="int", spelling="short",size=8,align=8,signed=False)
+    fn = dict(params=[], result=dict(kind="void"),
+              memory_evidence=[dict(kind="record_cast",param=0,native_type=typ)])
+    unit = {"_command":SimpleNamespace(compiler="ccac",source="demo.c",flags=[],cwd=".")}
+    def measure(*args):
+        expressions = args[-1]
+        values = {"sizeof(void *)":4,"sizeof(int)":4,"sizeof(long)":4,
+                  "sizeof(short)":2,"_Alignof(short)":2,"((short)-1 < (short)0)":1}
+        return "little", [values[expr] for expr in expressions]
+    monkeypatch.setattr(ccac,"measure",measure)
+    ccac._measure_types(unit,[fn])
+    assert (typ["size"],typ["align"],typ["signed"]) == (2,2,True)

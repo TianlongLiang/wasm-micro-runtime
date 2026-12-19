@@ -33,6 +33,10 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     std::set<const ParmVarDecl *> indirectRecordCasts;
     std::map<const ParmVarDecl *, std::vector<const CallExpr *>> rawRecordCalls;
 
+    bool supportedPointee(QualType q)
+    {
+        return q->isRecordType() || q->isIntegerType() || q->isFloatingType();
+    }
     bool erased(QualType q)
     {
         if (!q->isPointerType())
@@ -259,8 +263,8 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     {
         auto from = cast->getSubExpr()->getType();
         auto to = cast->getType();
-        if (from->isPointerType() && from->getPointeeType()->isRecordType()
-            && cast->getCastKind() != CK_PointerToBoolean
+        if (from->isPointerType() && supportedPointee(from->getPointeeType())
+            && !erased(from) && cast->getCastKind() != CK_PointerToBoolean
             && (!to->isPointerType()
                 || !ctx.hasSameUnqualifiedType(from->getPointeeType(),
                                                to->getPointeeType())))
@@ -272,19 +276,19 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     {
         if (erased(cast->getSubExpr()->getType())
             && cast->getType()->isPointerType()
-            && cast->getType()->getPointeeType()->isRecordType())
+            && supportedPointee(cast->getType()->getPointeeType()))
             return observeCast(cast);
         return true;
     }
     bool observeCast(CastExpr *cast)
     {
-        if (cast->getType()->isPointerType()) {
+        if (cast->getType()->isPointerType() && !erased(cast->getType())) {
             auto *ref = dyn_cast<DeclRefExpr>(
                 cast->getSubExpr()->IgnoreParenImpCasts());
             auto *p = ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;
             auto *alias = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
             auto pointee = cast->getType()->getPointeeType();
-            if (!p && pointee->isRecordType() && alias
+            if (!p && supportedPointee(pointee) && alias
                 && alias->isLocalVarDecl() && !alias->isStaticLocal()
                 && erased(alias->getType()) && alias->hasInit()) {
                 auto *base = dyn_cast<DeclRefExpr>(
@@ -294,7 +298,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                     castAliases[p].insert(alias);
                 }
             }
-            if (p && erased(p->getType()) && pointee->isRecordType()) {
+            if (p && erased(p->getType()) && supportedPointee(pointee)) {
                 recordCasts[p].push_back(pointee);
                 recordUses[p].insert(ref);
             }
