@@ -225,6 +225,8 @@ fields that fit in padding, distinguish an enum from its compatible integer
 type, or establish which wrapper uses the types. Use `check` for native
 registration, signature and pointer-conversion checks.
 
+Probe declarations include external declarations for strict Clang builds. Diagnostic changes for enum bitfield initializers are confined to the generated code. Application warnings retain the recorded build policy.
+
 ### How measurements work
 
 For both `check` and `layout`, Python appends constant expressions to temporary

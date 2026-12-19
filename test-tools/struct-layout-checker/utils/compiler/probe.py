@@ -35,7 +35,8 @@ def measure(compiler, source, flags, cwd, expressions):
         values.append(value)
     values.extend(f"{n}ULL" for n in markers[2:])
     text = (f"typedef char {name}_width[sizeof(unsigned long long) == 8 ? 1 : -1];\n" +
-            "\n".join(checks) + f"\nconst unsigned long long {name}[] = {{" +
+            "\n".join(checks) + f"\nextern const unsigned long long {name}[];\n" +
+            f"const unsigned long long {name}[] = {{" +
             ",\n".join(values) + "};\n")
     data = _compile(compiler, source, flags, cwd, text, name)
     length = 8 * len(expressions)
@@ -100,14 +101,18 @@ def measure_objects(compiler, source, flags, cwd, objects):
     for typ, initializer in objects:
         name = "wamr_object_" + secrets.token_hex(12)
         start, end = secrets.token_bytes(64), secrets.token_bytes(64)
-        declarations.append(f"const struct {{ unsigned char start[64]; {typ} value; "
-                            f"unsigned char end[64]; }} {name} = "
+        declarations.append(f"struct {name}_frame {{ unsigned char start[64]; {typ} value; "
+                            f"unsigned char end[64]; }};\n"
+                            f"extern const struct {name}_frame {name};\n"
+                            f"const struct {name}_frame {name} = "
                             f"{{ {{{frame(start)}}}, {{{initializer}}}, {{{frame(end)}}} }};")
         frames.append((start, end))
     # Negative all-bit patterns intentionally convert into unsigned bitfields.
     # Scope diagnostics to generated declarations. Application warnings retain
     # the exact build policy and the object reader still validates every bit.
     diagnostics = """#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpragmas"
+#pragma GCC diagnostic ignored "-Wassign-enum"
 #pragma GCC diagnostic ignored "-Wsign-conversion"
 #pragma GCC diagnostic ignored "-Woverflow"
 #pragma GCC diagnostic ignored "-Wconversion"

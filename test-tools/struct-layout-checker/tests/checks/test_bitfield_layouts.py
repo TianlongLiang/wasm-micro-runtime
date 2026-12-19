@@ -324,3 +324,20 @@ def test_promoted_anonymous_union_records_and_following_field(tmp_path, compiler
     (tmp_path / "fixture.c").write_text(text.replace("union {", "struct {"))
     with pytest.raises(ValueError, match="anonymous union"):
         measure_records(unit, {rec["id"]}, command)
+
+
+@pytest.mark.parametrize("warning", ["-Wmissing-variable-declarations", "-Wassign-enum"])
+def test_probe_keeps_strict_clang_warnings_scoped_to_app(tmp_path, warning):
+    text = "enum State { IDLE=0, BUSY=2 }; struct Data { enum State state:3; };"
+    unit = extract(tmp_path, text)
+    key = next(r["id"] for r in unit["records"] if r["name"] == "Data")
+    source = tmp_path / "fixture.c"
+    command = Command(shutil.which("clang"), source, [warning, "-Werror"], tmp_path)
+    measured = measure_records(unit, {key}, command)
+    assert measured[key]["fields"][0]["bit_width"] == 3
+    if warning == "-Wassign-enum":
+        source.write_text(text + "\nstatic enum State state = 7;\n")
+    else:
+        source.write_text(text + "\nint missing_declaration;\n")
+    with pytest.raises(ValueError, match="compiler probe failed"):
+        measure_records(unit, {key}, command)
