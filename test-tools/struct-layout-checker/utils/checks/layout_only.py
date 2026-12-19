@@ -41,5 +41,5 @@ def check_layout(args, imports, declarations, coverage, headers):
         coverage["header_records_checked"] = len(shared)
     if (not coverage["records_checked"] and not shared
             and not any(f["code"] == "LAYOUT_POINTER" for f in findings)):
-        findings.append(finding("unverified", "NO_COVERAGE", "no shared record layouts checked"))
+        findings.append(finding("unverified", "NO_COVERAGE", "no complete shared record comparisons"))
     return summarize(findings, coverage, imports=imports, shared_records=shared)

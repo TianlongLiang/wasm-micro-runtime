@@ -140,8 +140,15 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
             findings.append(difference)
 
     def typ(g, n, path, offset=False):
-        equal("LAYOUT", path, g.get("size"), n.get("size"))
         gk, nk = g.get("kind"), n.get("kind")
+        variable_extent = any(t.get("kind") == "array" and
+                              (not isinstance(t.get("count"), int) or t["count"] <= 0)
+                              for t in (g, n))
+        if variable_extent:
+            issue("unverified", "LAYOUT_UNSUPPORTED", path,
+                  message="Cannot establish a flexible or empty array extent")
+        else:
+            equal("LAYOUT", path, g.get("size"), n.get("size"))
         supported = {"int", "enum", "bool", "float", "array", "record", "pointer"}
         if gk not in supported or nk not in supported:
             issue("unverified", "LAYOUT_UNSUPPORTED", path, gk, nk)
@@ -181,10 +188,8 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
                 issue("unverified", "LAYOUT_UNSUPPORTED", path,
                       message="Floating point format outside supported f32/f64")
         elif gk == "array":
-            equal("LAYOUT_EXTENT", path, g.get("count"), n.get("count"))
-            if not isinstance(g.get("count"), int) or g["count"] <= 0:
-                issue("unverified", "LAYOUT_UNSUPPORTED", path,
-                      message="Flexible or unknown array extent")
+            if not variable_extent:
+                equal("LAYOUT_EXTENT", path, g.get("count"), n.get("count"))
             typ(g.get("element", {}), n.get("element", {}), path + "[]")
         elif gk == "record":
             gr = (guest_records or {}).get(g.get("record"))

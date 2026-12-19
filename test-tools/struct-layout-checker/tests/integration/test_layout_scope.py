@@ -146,3 +146,42 @@ void install(void) {wasm_runtime_register_natives("env",symbols,1);}
         assert portable["imports"][0]["records"][0]["union_member_coverage"] == "guest-declarations"
     else:
         assert any(f["code"] == "LAYOUT_FIELD" for f in report["findings"])
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+@pytest.mark.parametrize("count,element,expected,path", [
+    ("unsigned short", "unsigned char", 2, None),
+    ("unsigned", "unsigned char", 1, "param[0].count"),
+    ("unsigned short", "signed char", 1, "param[0].bytes[]"),
+])
+def test_flexible_tail_preserves_fixed_header_and_element_checks(
+    tmp_path, compiler, count, element, expected, path
+):
+    guest = tmp_path / "guest.c"
+    guest.write_text("""
+struct Packet { unsigned short count; unsigned char bytes[]; };
+extern int consume(struct Packet *);
+int run(void) { static struct Packet p = {0}; return consume(&p); }
+""")
+    (tmp_path / "native.c").write_text(f"""
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {{const char *symbol; void *func_ptr;
+    const char *signature; void *attachment;}} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+struct Packet {{ {count} count; {element} bytes[]; }};
+static int wrap(wasm_exec_env_t env, struct Packet *p) {{ return p->count; }}
+static NativeSymbol table[] = {{{{"consume", wrap, "(*)i", 0}}}};
+void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
+""")
+    build_guest(guest, tmp_path, "wasm32")
+    build_native(tmp_path, compiler=compiler)
+    for command in ("check", "layout"):
+        report = invoke(tmp_path, command)
+        assert report["exit_code"] == expected, report
+        assert report["coverage"]["records_checked"] == 0
+        assert report["coverage"]["native_records_probed"] == 1
+        assert any(f["status"] == "unverified" and f["path"] == "param[0].bytes"
+                   and "flexible" in f["message"] for f in report["findings"])
+        if path:
+            assert any(f["status"] == "mismatch" and f["path"] == path
+                       for f in report["findings"])

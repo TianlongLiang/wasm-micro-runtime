@@ -67,15 +67,18 @@ def measure_records(unit, ids, command):
 
     def field_type(typ, value):
         kind = typ["kind"]
-        if kind == "array" and not typ.get("count"):
-            raise ValueError(f"cannot probe flexible or empty array {value}")
-        read(typ, "size", f"sizeof({value})")
+        # A flexible member has no sizeof, but the record, the member's
+        # offset and its complete element type can all be measured.
+        variable_extent = kind == "array" and not typ.get("count")
+        if not variable_extent:
+            read(typ, "size", f"sizeof({value})")
         if kind == "array":
             # A pointer may have exactly the same width as the expected array.
             # Only an actual array differs in type from its decayed pointer.
             require(value, f"!__builtin_types_compatible_p(__typeof__({value}), "
                            f"__typeof__(&{value}[0]))")
-            read(typ, "count", f"sizeof({value}) / sizeof({value}[0])")
+            if not variable_extent:
+                read(typ, "count", f"sizeof({value}) / sizeof({value}[0])")
             field_type(typ["element"], value + "[0]")
         elif kind == "record":
             if typ["record"] not in records:
