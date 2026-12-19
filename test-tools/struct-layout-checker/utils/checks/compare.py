@@ -3,7 +3,20 @@ from copy import deepcopy
 from itertools import groupby
 from os.path import commonprefix
 
+from ..compiler.layouts import union_groups
 from ..report import finding
+
+
+def _memberships(fields):
+    """Use member names to identify anonymous unions across translation units."""
+    paths = {}
+    for group in union_groups(fields).values():
+        members = sorted(f["name"] for arm in group.values() for f in arm)
+        for arm in group.values():
+            alternative = sorted(f["name"] for f in arm)
+            for name in alternative:
+                paths.setdefault(name, []).append({"union": members, "alternative": alternative})
+    return paths
 
 
 def type_shape(value, unit):
@@ -18,7 +31,8 @@ def type_shape(value, unit):
         result = {
             k: deepcopy(v) if k == "values" else semantic(v, active)
             for k, v in value.items()
-            if k not in ("name", "spelling", "canonical", "location", "id", "record", "source")
+            if k not in ("name", "spelling", "canonical", "location", "id", "record", "source",
+                         "anonymous_union_group", "anonymous_union_path")
         }
         key = value.get("record")
         if key:
@@ -34,9 +48,14 @@ def type_shape(value, unit):
                     if k not in ("id", "name", "spelling", "location", "fields")
                 }
                 # Field names remain part of the shared C contract.
+                fields = rec.get("fields") or []
+                memberships = _memberships(fields)
+                ordered = (sorted(fields, key=lambda f: f["name"]) if rec.get("union")
+                           else _member_order(fields))
                 result["record"]["fields"] = [
-                    dict(semantic(f, (*active, key)), name=f["name"])
-                    for f in rec.get("fields") or []
+                    dict(semantic(f, (*active, key)), name=f["name"],
+                         membership=memberships.get(f["name"]))
+                    for f in ordered
                 ]
         return result
 
@@ -103,11 +122,11 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
     offset_paths = {path + "." + field if path else field for field in offset_fields}
     uncertain_paths = {path + "." + field if path else field for field in incomplete_offsets}
 
-    def issue(status, code, path, expected=None, actual=None, message=None):
+    def issue(status, code, path, expected=None, actual=None, message=None, **details):
         findings.append(finding(status, code, message or
                                 f"guest={expected!r} native={actual!r}",
                                 path=path, expected=expected, actual=actual,
-                                **current_locations))
+                                **current_locations, **details))
 
     def equal(code, path, g, n):
         if g is None or n is None:
@@ -235,12 +254,16 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
                       "missing", "present")
         else:
             pairs = zip(_member_order(gfields), _member_order(nfields))
+        guest_membership, native_membership = _memberships(gfields), _memberships(nfields)
         for gf, nf in pairs:
             name = gf["name"]
             child_path = path + "." + name if path else name
-            if gf.get("anonymous_union_group") != nf.get("anonymous_union_group"):
+            gp, np = guest_membership.get(name), native_membership.get(nf["name"])
+            if gp != np:
                 issue("mismatch", "LAYOUT_TYPE", child_path,
-                      message="Promoted union membership differs")
+                      gp, np, "Promoted union membership differs",
+                      guest_field_location=gf.get("location"),
+                      native_field_location=None if n.get("guest_schema") else nf.get("location"))
             if "member_align" in gf or "member_align" in nf:
                 equal("LAYOUT_ALIGNMENT", child_path, gf.get("member_align"), nf.get("member_align"))
             if not name or not nf["name"]:

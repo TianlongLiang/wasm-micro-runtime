@@ -25,6 +25,19 @@ def roots(function, native=False):
     return {t["record"] for t in types if t.get("kind") == "record"}
 
 
+def union_groups(fields):
+    """Group promoted fields by the direct alternative at each level."""
+    groups = {}
+    for field in fields:
+        group = field.get("anonymous_union_group")
+        if group:
+            # Older facts described only flat alternatives.
+            path = field.get("anonymous_union_path", [(group, field["name"])])
+            for union, alternative in path:
+                groups.setdefault(union, {}).setdefault(alternative, []).append(field)
+    return groups
+
+
 def measure_records(unit, ids, command):
     """Compile one batch per source. Return only the measured records.
 
@@ -166,13 +179,12 @@ def measure_records(unit, ids, command):
                 raise ValueError("signed bitfield representation is not two's complement")
     for rec in measured.values():
         if rec.get("anonymous_union"):
-            groups = {}
-            for field in rec["fields"]:
-                group = field.get("anonymous_union_group")
-                if group:
-                    groups.setdefault(group, []).append(field)
-            if not groups or any(len({f["offset"] for f in fields}) != 1
-                                 for fields in groups.values()):
+            groups = union_groups(rec["fields"])
+            # Alternatives overlap at their starts. The later fields of a
+            # struct alternative retain their individual measured offsets.
+            if not groups or any(len({min(f["offset"] for f in arm)
+                                      for arm in group.values()}) != 1
+                                 for group in groups.values()):
                 raise ValueError("anonymous union member offsets are inconsistent")
             rec["anonymous_union_measured"] = True
     for value, outcome in shapes:

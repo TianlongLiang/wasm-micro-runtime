@@ -262,7 +262,7 @@ An embedded offset needs an observed full-width translation of the original memb
 
 A union member can represent a guest pointer as an unsigned 32-bit native offset when the wrapper explicitly converts that member. Active member selection remains unchecked.
 
-For anonymous unions the compiler measures each promoted member through its enclosing record, including offsets, sizes and alignment for addressable members. Members of one union must overlap. The checker also compares nested layouts, following fields and total size. Missing group evidence or inconsistent promoted offsets leave the record unverified.
+For anonymous unions the compiler measures each promoted member through its enclosing record, including offsets, sizes and alignment for addressable members. The direct alternatives of a union start together. Fields inside a struct alternative keep their individual offsets. The checker pairs anonymous groups by their member names at each nesting level, so reordering alternatives is allowed. A membership mismatch includes the two group paths and field locations in JSON when both declarations are available. Missing group evidence or inconsistent starting offsets leave the record unverified.
 
 Union payloads are checked for layout only. The probes use `__builtin_classify_type` to distinguish unions from structs. Members are matched by name and compared recursively, so reordering a union alone is harmless. `check` compares both member lists. `layout` can check only the guest-declared names. See `union_layout_only` and `union_member_coverage` on the record in JSON output. The checker does not prove which member is active.
 

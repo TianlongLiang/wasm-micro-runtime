@@ -249,3 +249,82 @@ def test_vendor_options_are_not_mistaken_for_joined_output_paths(tmp_path):
     db.write_text(json.dumps([entry]))
     subprocess.run(entry["arguments"], cwd=tmp_path, check=True)
     assert invoke(tmp_path, "layout")["exit_code"] == 1
+
+
+def _promoted_build(tmp_path, guest_type, native_type, compiler):
+    guest = tmp_path / "guest.c"
+    guest.write_text(guest_type + """
+extern int api(Payload *);
+int run(void) { Payload data = {0}; return api(&data); }
+""")
+    (tmp_path / "native.c").write_text(native_type + """
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {const char *symbol; void *func_ptr;
+    const char *signature; void *attachment;} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+static int wrap(wasm_exec_env_t env, Payload *p) { return p->a; }
+static NativeSymbol table[] = {{"api", wrap, "(*)i", 0}};
+void install(void) { wasm_runtime_register_natives("env", table, 1); }
+""")
+    build_guest(guest, tmp_path, "wasm32")
+    build_native(tmp_path, compiler=compiler)
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+@pytest.mark.parametrize("regroup", [False, True])
+def test_anonymous_union_membership_is_independent_of_visit_order(tmp_path, compiler, regroup):
+    guest = "typedef union { union { int a; float b; }; union { int c; float d; }; } Payload;"
+    native = ("typedef union { union { int c; float b; }; union { int a; float d; }; } Payload;"
+              if regroup else
+              "typedef union { union { float d; int c; }; union { int a; float b; }; } Payload;")
+    _promoted_build(tmp_path, guest, native, compiler)
+    report = invoke(tmp_path)
+    assert report["exit_code"] == int(regroup), report
+    assert report["imports"][0]["records"][0]["union_layout_only"]
+    if regroup:
+        assert {f["code"] for f in report["findings"]} == {"LAYOUT_TYPE"}
+        assert all(f["guest_field_location"] and f["native_field_location"]
+                   for f in report["findings"])
+        assert all(f["expected"] != f["actual"] for f in report["findings"])
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+@pytest.mark.parametrize("fields,expected", [
+    ("int a; int b;", 0),
+    ("int b; int a;", 1),
+    ("int a; float b;", 1),
+])
+def test_promoted_struct_inside_anonymous_union(tmp_path, compiler, fields, expected):
+    guest = """
+typedef struct { unsigned tag; union { struct { int a; int b; }; long long both; }; } Payload;
+_Static_assert(__builtin_offsetof(Payload, a) == __builtin_offsetof(Payload, both), "start");
+_Static_assert(__builtin_offsetof(Payload, b) == __builtin_offsetof(Payload, a) + 4, "second");
+"""
+    native = ("typedef struct { unsigned tag; union { long long both; struct { "
+              + fields + " }; }; } Payload;")
+    _promoted_build(tmp_path, guest, native, compiler)
+    for command in ("check", "layout"):
+        report = invoke(tmp_path, command)
+        assert report["exit_code"] == expected, report
+        assert report["coverage"]["records_checked"] == 1
+        assert report["imports"][0]["records"][0]["union_layout_only"]
+        if expected:
+            assert any(f["path"].startswith("param[0].b") for f in report["findings"])
+
+
+@pytest.mark.parametrize("inner,expected", [
+    ("union { unsigned c; int a; };", 0),
+    ("union { unsigned c; float a; };", 1),
+    ("struct { unsigned c; int a; };", 1),
+])
+def test_anonymous_union_paths_retain_nested_alternatives(tmp_path, inner, expected):
+    guest = """typedef struct {
+        union { struct { union { int a; unsigned c; }; int b; }; long long both; };
+    } Payload;"""
+    native = ("typedef struct { union { long long both; struct { "
+              + inner + " int b; }; }; } Payload;")
+    _promoted_build(tmp_path, guest, native, "gcc")
+    report = invoke(tmp_path)
+    assert report["exit_code"] == expected, report
+    if expected:
+        assert any(f["path"] == "param[0].a" for f in report["findings"])

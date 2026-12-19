@@ -141,17 +141,25 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
     llvm::json::Array fields;
     bool anonymousUnion = false;
     unsigned nextGroup = 0;
-    std::function<void(const RecordDecl *, uint64_t, unsigned)> appendFields =
-        [&](const RecordDecl *record, uint64_t base, unsigned group) {
+    // Each pair identifies one anonymous union and the direct alternative
+    // containing a promoted field. One alternative can contain many fields.
+    std::vector<std::pair<unsigned, unsigned>> groups;
+    std::function<void(const RecordDecl *, uint64_t)> appendFields =
+        [&](const RecordDecl *record, uint64_t base) {
             unsigned index = 0;
             auto &partLayout = ctx.getASTRecordLayout(record);
             for (auto *f : record->fields()) {
                 uint64_t bits = base + partLayout.getFieldOffset(index++);
+                if (record->isUnion() && !groups.empty())
+                    groups.back().second = index;
                 if (f->isAnonymousStructOrUnion()) {
                     auto *nested = f->getType()->getAs<RecordType>()->getDecl();
                     anonymousUnion |= nested->isUnion();
-                    appendFields(nested, bits,
-                                 nested->isUnion() ? ++nextGroup : group);
+                    if (nested->isUnion())
+                        groups.emplace_back(++nextGroup, 0);
+                    appendFields(nested, bits);
+                    if (nested->isUnion())
+                        groups.pop_back();
                     continue;
                 }
                 if (f->isBitField() && f->getName().empty())
@@ -162,8 +170,15 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
                     { "type", typeFact(ctx, f->getType()) },
                     { "location", location(ctx, f->getLocation()) }
                 };
-                if (group)
-                    item["anonymous_union_group"] = (int64_t)group;
+                if (!groups.empty()) {
+                    item["anonymous_union_group"] =
+                        (int64_t)groups.front().first;
+                    llvm::json::Array path;
+                    for (auto [group, alternative] : groups)
+                        path.push_back(llvm::json::Array{
+                            (int64_t)group, (int64_t)alternative });
+                    item["anonymous_union_path"] = std::move(path);
+                }
                 if (f->isBitField())
                     item["bit_width"] = (int64_t)f->getBitWidth()
                                             ->EvaluateKnownConstInt(ctx)
@@ -171,7 +186,7 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
                 fields.push_back(std::move(item));
             }
         };
-    appendFields(r, 0, 0);
+    appendFields(r, 0);
     return llvm::json::Object{
         { "id", recordId(ctx, r) },
         { "block_scope", !r->isDefinedOutsideFunctionOrMethod() },
