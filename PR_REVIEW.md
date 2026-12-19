@@ -475,6 +475,12 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 - Probe declarations include external declarations for strict Clang builds. Diagnostic changes for enum bitfield initializers are confined to the generated code. Application warnings retain the recorded build policy.
 - Windows path maps match complete directory components case-insensitively and preserve the original suffix, including when Unicode case folding changes the prefix length.
 
+### Additional checks
+
+#### Typed pointer use
+
+Each inferred pointer conversion must reach a typed use. A null comparison or `sizeof` alone is insufficient. Passing the pointer through variadic arguments, erasing a pointer after arithmetic, or losing the type through a local alias leaves the import unverified.
+
 ### Pipeline integration, updated
 
 1. **Guest database.** Configure the release guest tree with `CMAKE_EXPORT_COMPILE_COMMANDS=ON`. No side build is needed. Keep the outputs of the extra configure in its own build directory. A guest SDK configure can also regenerate ignored files inside its source tree, so run it in CI and not in a developer's tree.

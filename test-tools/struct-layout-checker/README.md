@@ -134,6 +134,8 @@ When optimization introduces a libc call such as `env.calloc`, `check` can use a
 
 When a native pointer parameter has no references in the compiled wrapper, the checker verifies the call boundary and skips pointee comparison for that parameter. A text and JSON import note explains the absence of access. Even a null check or a `sizeof` reference prevents this exemption.
 
+Each inferred pointer conversion must reach a typed use. A null comparison or `sizeof` alone is insufficient. Passing the pointer through variadic arguments, erasing a pointer after arithmetic, or losing the type through a local alias leaves the import unverified.
+
 A retained conversion to a scalar pointer supplies the native pointee type. The checker compares category, size, alignment, signedness and applicable enum values, using actual compiler measurements for `ccac`. An ambiguous byte cast alone supplies no wider type. A byte length cannot override a wider typed access.
 
 A wrapper can take a `void *` or byte pointer and cast it to a single record type. The checker follows explicit casts, implicit `void *` conversions in local initializers and typed call arguments, and one unchanged local. It then measures the record. A separate definition triggers `PRIVATE_RECORD_COPY`, a nonfatal warning. Waiving the warning leaves every layout check active. Conflicting casts, reassigned aliases and unexplained pointer uses remain unverified. A conversion back to `void *`, to a different pointee or to an integer invalidates the cast evidence. A validation helper that also reads the pointee cannot justify an independent cast. A typed guest facade may supply a trailing 32-bit `sizeof` argument for its final pointee when it has a complete, fixed-size object type.

@@ -587,3 +587,37 @@ static inline int read_value(POINTEE *p) {
 """.replace("POINTEE", pointee), mode="guest", flags=("--target=wasm32",))
     fn = next(f for f in facts["functions"] if f["name"] == "read_value")
     assert "forwarding_import" not in fn
+
+
+@pytest.mark.parametrize("body", [
+    "return variadic(0,(Payload *)data);",
+    "Payload *p=(Payload *)data; return consume(p+1);",
+    "Payload *p=(Payload *)data; return consume(&*p);",
+    "Payload *p=(Payload *)data; return consume(&p[0]);",
+    "Payload *p=(Payload *)data; return sizeof(*p);",
+    "Payload *p=(Payload *)data; return sizeof(p->value);",
+    "Payload *p=(Payload *)data; return 0;",
+    "(Payload *)data; return 0;",
+    "Payload *p=(Payload *)data; return p != 0;",
+    "Payload *p=(Payload *)data; return variadic(0,&p);",
+    "Payload *p=(Payload *)data; consume(p+1); return p->value;",
+    "Payload *p=(Payload *)data; Payload *q=p; return consume(q);",
+])
+def test_every_cast_use_requires_typed_consumption(tmp_path, body):
+    facts = extract(tmp_path, ERASED_TYPES + "extern int consume(void *); extern int variadic(int,...);"
+                    + "int wrapper(void *env,void *data,unsigned size) {" + body + "}")
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    assert not any(e.get("kind") == "record_cast" for e in wrapper["memory_evidence"])
+
+
+@pytest.mark.parametrize("body", [
+    "Payload *p=(Payload *)data; Payload *q=p; return service(q,size);",
+    "Payload *p=(Payload *)data; if (!p) return 0; return p->value;",
+    "Payload *p=data; if (sizeof(*p) != size) return -1; return p->value;",
+    "return service(((Payload *)data)+1,size);",
+    "Payload *p=(Payload *)data; return p[0].value;",
+])
+def test_typed_consumption_retains_aliases_and_record_arithmetic(tmp_path, body):
+    facts = extract(tmp_path, ERASED_TYPES + "int wrapper(void *env,void *data,unsigned size) {" + body + "}")
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    assert any(e.get("kind") == "record_cast" for e in wrapper["memory_evidence"])

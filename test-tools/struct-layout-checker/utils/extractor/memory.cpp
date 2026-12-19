@@ -5,6 +5,7 @@
 
 #include "facts.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/ParentMapContext.h"
 
 using namespace clang;
 namespace wamr {
@@ -25,8 +26,9 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     std::vector<const Expr *> returned;
     std::vector<const CallExpr *> helperCalls;
     bool convertedReturn = false;
-    std::vector<const Expr *> erasedTypedValues;
-    std::map<const ParmVarDecl *, std::vector<QualType>> recordCasts;
+    std::map<const ParmVarDecl *, std::vector<const CastExpr *>>
+        typedConversions;
+    std::map<const ValueDecl *, std::vector<const DeclRefExpr *>> references;
     std::map<const ValueDecl *, unsigned> aliasUses;
     std::map<const ParmVarDecl *, std::set<const DeclRefExpr *>> recordUses;
     std::map<const ParmVarDecl *, std::set<const VarDecl *>> castAliases;
@@ -44,6 +46,107 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
         auto p = q->getPointeeType();
         return p->isVoidType()
                || (p->isIntegerType() && ctx.getTypeSize(p) == 8);
+    }
+
+    bool samePointer(QualType a, QualType b)
+    {
+        return a->isPointerType() && b->isPointerType()
+               && ctx.hasSameUnqualifiedType(a->getPointeeType(),
+                                             b->getPointeeType());
+    }
+    // Follow the converted value to each consumer, including every local alias.
+    // A type-preserving null test is harmless but supplies no pointee evidence.
+    bool retainedUse(const Expr *value, QualType pointer, bool &consumed,
+                     unsigned depth = 0)
+    {
+        if (depth > 24)
+            return false;
+        auto parents = ctx.getParents(*value);
+        if (parents.size() != 1)
+            return false;
+        const auto &parent = parents[0];
+        if (auto *paren = parent.get<ParenExpr>())
+            return retainedUse(paren, pointer, consumed, depth + 1);
+        if (auto *cast = parent.get<CastExpr>()) {
+            if (cast->getCastKind() == CK_PointerToBoolean)
+                return true;
+            return samePointer(pointer, cast->getType())
+                   && retainedUse(cast, pointer, consumed, depth + 1);
+        }
+        if (auto *local = parent.get<VarDecl>()) {
+            if (!local->isLocalVarDecl() || local->isStaticLocal()
+                || modified.count(local)
+                || !samePointer(pointer, local->getType())
+                || local->getType().isVolatileQualified()
+                || references[local].empty())
+                return false;
+            for (auto *ref : references[local])
+                if (!retainedUse(ref, pointer, consumed, depth + 1))
+                    return false;
+            return true;
+        }
+        // Neither an unevaluated sizeof nor taking the address of a
+        // dereference proves a typed access to the original bytes.
+        auto typedUse = [&](const Expr *use) {
+            const Stmt *cursor = use;
+            while (cursor) {
+                auto above = ctx.getParents(*cursor);
+                if (above.size() != 1)
+                    return false;
+                cursor = above[0].get<Stmt>();
+                if (!cursor)
+                    break;
+                if (isa<UnaryExprOrTypeTraitExpr>(cursor))
+                    return true;
+                if (auto *op = dyn_cast<UnaryOperator>(cursor))
+                    if (op->getOpcode() == UO_AddrOf
+                        && samePointer(pointer, op->getType()))
+                        return false;
+            }
+            consumed = true;
+            return true;
+        };
+        if (auto *member = parent.get<MemberExpr>())
+            return member->getBase() == value && typedUse(member);
+        if (auto *subscript = parent.get<ArraySubscriptExpr>())
+            return subscript->getBase() == value && typedUse(subscript);
+        if (auto *unary = parent.get<UnaryOperator>()) {
+            if (unary->getOpcode() == UO_Deref)
+                return typedUse(unary);
+            return unary->getOpcode() == UO_LNot;
+        }
+        if (auto *binary = parent.get<BinaryOperator>()) {
+            if (binary->getOpcode() == BO_EQ || binary->getOpcode() == BO_NE) {
+                auto *other = binary->getLHS() == value ? binary->getRHS()
+                                                        : binary->getLHS();
+                return other->isNullPointerConstant(
+                    ctx, Expr::NPC_ValueDependentIsNotNull);
+            }
+            if ((binary->getOpcode() == BO_Add || binary->getOpcode() == BO_Sub)
+                && samePointer(pointer, binary->getType()))
+                return retainedUse(binary, pointer, consumed, depth + 1);
+            return false;
+        }
+        if (auto *call = parent.get<CallExpr>()) {
+            auto *callee = call->getDirectCallee();
+            if (!callee)
+                return false;
+            for (unsigned i = 0; i < call->getNumArgs(); ++i)
+                if (call->getArg(i) == value) {
+                    if (i >= callee->getNumParams()
+                        || !samePointer(pointer,
+                                        callee->getParamDecl(i)->getType()))
+                        return false;
+                    return typedUse(call);
+                }
+            return false;
+        }
+        if (parent.get<ReturnStmt>()
+            && samePointer(pointer, function->getReturnType())) {
+            consumed = true;
+            return true;
+        }
+        return false;
     }
 
     // Count syntax nodes only once. A cast in a null test must not also
@@ -225,6 +328,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     }
     bool VisitDeclRefExpr(DeclRefExpr *ref)
     {
+        references[ref->getDecl()].push_back(ref);
         if (auto *p = dyn_cast<ParmVarDecl>(ref->getDecl()))
             ++uses[p];
         else if (ref->getType()->isPointerType())
@@ -259,18 +363,6 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             returned.push_back(ret->getRetValue());
         return true;
     }
-    bool VisitCastExpr(CastExpr *cast)
-    {
-        auto from = cast->getSubExpr()->getType();
-        auto to = cast->getType();
-        if (from->isPointerType() && supportedPointee(from->getPointeeType())
-            && !erased(from) && cast->getCastKind() != CK_PointerToBoolean
-            && (!to->isPointerType()
-                || !ctx.hasSameUnqualifiedType(from->getPointeeType(),
-                                               to->getPointeeType())))
-            erasedTypedValues.push_back(cast->getSubExpr());
-        return true;
-    }
     bool VisitCStyleCastExpr(CStyleCastExpr *cast) { return observeCast(cast); }
     bool VisitImplicitCastExpr(ImplicitCastExpr *cast)
     {
@@ -299,7 +391,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                 }
             }
             if (p && erased(p->getType()) && supportedPointee(pointee)) {
-                recordCasts[p].push_back(pointee);
+                typedConversions[p].push_back(cast);
                 recordUses[p].insert(ref);
             }
             else if (auto *original = parameter(cast->getSubExpr()))
@@ -417,17 +509,18 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                                       == Linkage::Internal },
                     { "arguments", std::move(arguments) } });
         }
-        for (auto *value : erasedTypedValues)
-            if (auto *p = parameter(value))
-                indirectRecordCasts.insert(p);
-        for (auto &[p, casts] : recordCasts) {
+        for (auto &[p, casts] : typedConversions) {
+            auto pointer = casts.front()->getType();
             bool valid = !modified.count(p) && !indirectRecordCasts.count(p)
-                         && !casts.empty() && uses[p] == recordUses[p].size();
+                         && uses[p] == recordUses[p].size();
+            for (auto *cast : casts) {
+                bool consumed = false;
+                valid &= samePointer(pointer, cast->getType())
+                         && retainedUse(cast, pointer, consumed) && consumed;
+            }
             for (auto *alias : castAliases[p])
                 valid &= !modified.count(alias) && aliasUses[alias] == 1
                          && !alias->getType().isVolatileQualified();
-            for (auto q : casts)
-                valid &= ctx.hasSameUnqualifiedType(q, casts.front());
             for (auto &[local, init] : aliases) {
                 auto *cast = dyn_cast_or_null<CastExpr>(init->IgnoreParens());
                 if (cast && directParameter(cast->getSubExpr()) == p
@@ -449,10 +542,11 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                                       == Linkage::Internal },
                     { "positions", std::move(positions) } });
             }
-            add(p, llvm::json::Object{
-                       { "kind", "record_cast" },
-                       { "native_type", typeFact(ctx, casts.front()) },
-                       { "helpers", std::move(helpers) } });
+            add(p,
+                llvm::json::Object{
+                    { "kind", "record_cast" },
+                    { "native_type", typeFact(ctx, pointer->getPointeeType()) },
+                    { "helpers", std::move(helpers) } });
         }
         for (auto *p : function->parameters())
             if (p->getType()->isPointerType() && convertedOrDiscarded.count(p)
