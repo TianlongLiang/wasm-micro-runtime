@@ -100,7 +100,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     llvm::json::Array tables, calls, getters, importUses;
     const FunctionDecl *caller = nullptr;
     std::map<const ValueDecl *, const Expr *> aliases;
-    std::map<const ValueDecl *, std::string> getterAliases;
+    std::map<const ValueDecl *, std::string> getterAliases, countGetterAliases;
     std::map<const ValueDecl *, std::map<std::string, const Expr *>> initFields;
     std::string getterTable, getterModule;
     llvm::json::Value getterCount = nullptr;
@@ -241,11 +241,66 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         return false;
     }
 
+    // Alias lookup must preserve integer conversions. Stripping a cast or
+    // ignoring the declared type can turn a count of one into two providers.
+    llvm::json::Value knownCount(const Expr *expr, unsigned depth = 0)
+    {
+        if (!expr || depth > 40 || !expr->getType()->isIntegerType())
+            return nullptr;
+        if (isa<ImplicitValueInitExpr>(expr))
+            return (int64_t)0;
+        // EvaluateAsInt alone can fold a mutable variable's initializer
+        // after a getter has overwritten it through an output argument.
+        if (expr->isIntegerConstantExpr(ctx))
+            return constant(ctx, expr);
+        auto convert = [&](llvm::json::Value value,
+                           QualType type) -> llvm::json::Value {
+            auto integer = value.getAsInteger();
+            if (!integer || !type->isIntegerType())
+                return nullptr;
+            if (type->isBooleanType())
+                return (int64_t)(*integer != 0);
+            unsigned width = ctx.getIntWidth(type);
+            llvm::APInt bits(width, (uint64_t)*integer, true);
+            if (type->isSignedIntegerType())
+                bits = bits.sextOrTrunc(64);
+            else {
+                if (bits.getActiveBits() > 63)
+                    return nullptr;
+                bits = bits.zextOrTrunc(64);
+            }
+            return bits.getSExtValue();
+        };
+        if (auto *parens = dyn_cast<ParenExpr>(expr))
+            return knownCount(parens->getSubExpr(), depth + 1);
+        if (auto *cast = dyn_cast<CastExpr>(expr))
+            return convert(knownCount(cast->getSubExpr(), depth + 1),
+                           cast->getType());
+        if (auto *wrapped = dyn_cast<ConstantExpr>(expr))
+            return knownCount(wrapped->getSubExpr(), depth + 1);
+        if (auto *ref = dyn_cast<DeclRefExpr>(expr))
+            if (auto *variable = dyn_cast<VarDecl>(ref->getDecl())) {
+                if (unstable.count(variable)
+                    || variable->getType().isVolatileQualified())
+                    return nullptr;
+                if (countGetterAliases.count(variable))
+                    return nullptr;
+                auto found = aliases.find(variable);
+                const Expr *initializer = found == aliases.end()
+                                              ? variable->getInit()
+                                              : found->second;
+                return convert(knownCount(initializer, depth + 1),
+                               variable->getType());
+            }
+        return nullptr;
+    }
+
     void observeGetterCount(const Expr *expr)
     {
-        auto value = constant(ctx, resolve(expr));
-        if (value.getAsInteger()) {
+        auto value = knownCount(expr);
+        if (expr && expr->getType()->isIntegerType())
             getterNeedsLayout |= !portableCount(expr);
+        if (value.getAsInteger()) {
             getterCount = std::move(value);
         }
     }
@@ -365,7 +420,55 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             getterAliases[decl] = getter;
         else
             getterAliases.erase(decl);
+        countGetterAliases.erase(decl);
         aliases[decl] = value;
+    }
+    static bool losslessCountConversion(ASTContext &ctx, QualType from,
+                                        QualType to)
+    {
+        if (!from->isIntegerType() || !to->isIntegerType())
+            return false;
+        unsigned a = ctx.getIntWidth(from), b = ctx.getIntWidth(to);
+        if (to->isBooleanType())
+            return from->isBooleanType();
+        return b >= a
+               && (from->isUnsignedIntegerType()
+                       ? (to->isUnsignedIntegerType() || b > a)
+                       : to->isSignedIntegerType());
+    }
+    std::string countGetter(const Expr *expr, unsigned depth = 0)
+    {
+        if (!expr || depth > 40)
+            return "";
+        if (auto *parens = dyn_cast<ParenExpr>(expr))
+            return countGetter(parens->getSubExpr(), depth + 1);
+        if (auto *cast = dyn_cast<ImplicitCastExpr>(expr)) {
+            auto *sub = cast->getSubExpr();
+            return losslessCountConversion(ctx, sub->getType(), cast->getType())
+                       ? countGetter(sub, depth + 1)
+                       : "";
+        }
+        if (auto *ref = dyn_cast<DeclRefExpr>(expr)) {
+            auto *variable = dyn_cast<VarDecl>(ref->getDecl());
+            if (!variable || unstable.count(variable)
+                || variable->getType().isVolatileQualified())
+                return "";
+            if (countGetterAliases.count(variable))
+                return countGetterAliases[variable];
+            auto it = aliases.find(variable);
+            const Expr *value =
+                it == aliases.end() ? variable->getInit() : it->second;
+            if (!value
+                || !losslessCountConversion(ctx, value->getType(),
+                                            variable->getType()))
+                return "";
+            return countGetter(value, depth + 1);
+        }
+        if (auto *call = dyn_cast<CallExpr>(expr))
+            if (auto *function = call->getDirectCallee())
+                if (function->getReturnType()->isIntegerType())
+                    return function->getNameAsString();
+        return "";
     }
     bool positiveCountGuard(const Expr *condition, const Expr *count)
     {
@@ -745,6 +848,9 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                                ? llvm::json::Value(nullptr)
                                : llvm::json::Value(entry.table) },
                 { "count", std::move(entry.count) },
+                { "count_getter", entry.getter.empty()
+                                      ? llvm::json::Value(nullptr)
+                                      : llvm::json::Value(entry.getter) },
                 { "mode", mode },
                 { "getter", entry.getter.empty()
                                 ? llvm::json::Value(nullptr)
@@ -841,7 +947,8 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             { "function", function },
             { "module", nullptr },
             { "table", nullptr },
-            { "count", constant(ctx, resolve(count)) },
+            { "count", knownCount(count) },
+            { "count_getter", countGetter(count) },
             { "mode", mode },
             { "getter", nullptr },
             { "location", location(ctx, c->getExprLoc()) }
@@ -1144,6 +1251,10 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             auto *variable = address && address->getOpcode() == UO_AddrOf
                                  ? reference(address->getSubExpr())
                                  : nullptr;
+            if (getter && variable && variable->getType()->isIntegerType()) {
+                countGetterAliases[variable] = name;
+                continue;
+            }
             if (getter && variable && variable->getType()->isPointerType()
                 && nativeType(variable->getType()->getPointeeType())) {
                 getterAliases[variable] = name;

@@ -1,4 +1,6 @@
 """Resolve only registrations and definitions visible in the C build."""
+import pytest
+
 from utils.checks.bindings import providers, resolve
 
 
@@ -6,6 +8,7 @@ def call(**changes):
     return dict({"caller": "init", "function": "wasm_runtime_register_natives",
                  "module": "env", "table": "api", "count": 1, "mode": "normal",
                  "conditional": False, "unresolved": False, "getter": None,
+                 "count_getter": changes.get("getter"),
                  "location": "api.c:1"}, **changes)
 
 
@@ -256,10 +259,111 @@ def test_forwarding_chain_requires_the_terminal_definition(tmp_path):
     assert not rows and errors[0]["code"] == "PROVIDER_UNRESOLVED"
     other = tmp_path / "other"
     other.mkdir()
-    target = extract(other, prefix.split("static int impl")[0] + """
+    target = extract(
+        other,
+        prefix.split("static int impl")[0]
+        + """
         int inner(const char *name, NativeSymbol *p, unsigned n) {
             return wasm_runtime_register_natives(name,p,n);
         }
-    """)
+    """,
+    )
     rows, errors = providers([caller, target])
     assert not errors and len(rows) == 1
+
+
+@pytest.mark.parametrize(
+    "expression,expected",
+    [
+        ("(_Bool)2", ["first"]),
+        ("(unsigned char)256", []),
+        ("(_Bool)n", ["first"]),
+        ("n", ["first", "second"]),
+    ],
+)
+def test_registration_count_conversions_keep_their_value(tmp_path, expression, expected):
+    from ..ast_helpers import extract
+
+    text = """
+    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+        const char *signature; void *attachment; } NativeSymbol;
+    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    static int impl(void *env) { return 0; }
+    static NativeSymbol api[] = {{"first",impl,"()i",0},{"second",impl,"()i",0}};
+    void start(void) { unsigned n=2; wasm_runtime_register_natives("env",api,EXPR); }
+    """
+    rows, errors = providers([extract(tmp_path, text.replace("EXPR", expression))])
+    assert not errors, errors
+    assert [r["field"] for r in rows] == expected
+
+
+@pytest.mark.parametrize(
+    "declaration,result,expected",
+    [
+        ("", "(_Bool)2", 1),
+        ("_Bool n=2;", "n", 1),
+        ("unsigned char n=256;", "n", 0),
+        ("unsigned n=2;", "(_Bool)n", 1),
+    ],
+)
+def test_getter_count_conversions_keep_their_value(tmp_path, declaration, result, expected):
+    from ..ast_helpers import extract
+    from .test_table_registration import SOURCE
+
+    text = SOURCE.replace(
+        "*out=symbols; return 1;", declaration + " *out=symbols; return " + result + ";"
+    )
+    unit = extract(tmp_path, text)
+    assert unit["getters"][0]["count"] == expected
+
+
+@pytest.mark.parametrize("argument", ["n-1", "(_Bool)n", "(unsigned char)n", "other"])
+def test_getter_count_fallback_requires_the_same_unchanged_count(tmp_path, argument):
+    from ..ast_helpers import extract
+
+    text = """
+    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+        const char *signature; void *attachment; } NativeSymbol;
+    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    extern unsigned unrelated(void);
+    static int impl(void *env) { return 0; }
+    static NativeSymbol api[]={{"first",impl,"()i",0},{"second",impl,"()i",0}};
+    unsigned getter(NativeSymbol **out) { *out=api;return 2; }
+    void start(void) { NativeSymbol *p;unsigned n=getter(&p);unsigned other=unrelated();
+        wasm_runtime_register_natives("env",p,ARG); }
+    """
+    rows, errors = providers([extract(tmp_path, text.replace("ARG", argument))])
+    assert errors and not rows
+
+
+def test_pointer_return_getter_overwrites_initialized_count(tmp_path):
+    from ..ast_helpers import extract
+
+    text = """
+    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+        const char *signature; void *attachment; } NativeSymbol;
+    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    static int impl(void *env) { return 0; }
+    static NativeSymbol api[]={{"first",impl,"()i",0},{"second",impl,"()i",0}};
+    NativeSymbol *getter(unsigned *count) { *count=1;return api; }
+    void start(void) { unsigned n=2;NativeSymbol *p=getter(&n);
+        wasm_runtime_register_natives("env",p,n); }
+    """
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not errors, errors
+    assert [row["field"] for row in rows] == ["first"]
+
+
+def test_zero_initialized_full_init_has_implicit_zero_count(tmp_path):
+    from ..ast_helpers import extract
+
+    text = GETTER_CALL.split("void start")[0] + """
+    typedef struct {
+        const char *native_module_name;
+        NativeSymbol *native_symbols;
+        unsigned n_native_symbols;
+    } RuntimeInitArgs;
+    extern int wasm_runtime_full_init(RuntimeInitArgs *);
+    void start(void) { RuntimeInitArgs args = {0}; wasm_runtime_full_init(&args); }
+    """
+    assert providers([extract(tmp_path, text)]) == ([], [])

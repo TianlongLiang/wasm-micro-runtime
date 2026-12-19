@@ -188,7 +188,7 @@ def providers(units):
                 continue
             name = getter["table"]
             module = module or getter["module"]
-            if count is None:
+            if count is None and call.get("count_getter") == call["getter"]:
                 count = getter["count"]
         source, table = _lookup(tables, source, name)
         if not table or not module or count is None or not 0 <= count <= len(table["rows"]):
