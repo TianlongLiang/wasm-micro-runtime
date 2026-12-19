@@ -37,9 +37,9 @@ The script returns 1 only if a line says `CHANGED`. With GCC as the native compi
 
 ## Items
 
-| ID | Configuration | Current result | Expected after the fix |
+| ID | Configuration | Baseline result | Expected result |
 | --- | --- | --- | --- |
-| V1 | [register_patch.c](native/register_patch.c) replaces one entry of the table returned by a getter before registering it. | `demo_app_port_get_name` is verified against the original wrapper. | Unverified, because the registered table was changed. |
+| V1 | [register_patch.c](native/register_patch.c) replaces one entry of the table returned by a getter before registering it. | `demo_app_port_get_name` is verified against the original wrapper. | `TABLE_DYNAMIC` leaves the affected import unverified. |
 | V2 | `port_submit` casts to a record and passes the result on as `const void *`. The service reads it with another layout. | Verified against the cast type. | Unverified, because the cast result is not used as that record. |
 | V3 | [register_extern.c](native/register_extern.c) registers through a helper that is not in the database. | `MISSING_PROVIDER`, exit 1. | `PROVIDER_UNRESOLVED`, exit 2. |
 | V4 | The native selection contains no registration at all. | `MISSING_PROVIDER` for every import, exit 1. | Unverified, exit 2. |

@@ -124,3 +124,53 @@ def test_changed_or_unrelated_helpers_are_not_registration_forwarders(tmp_path):
         assert errors and not rows
     rows, _ = providers([extract(tmp_path, common.replace("BODY", "return n > 0;"))])
     assert not rows
+
+
+GETTER_CALL = """
+typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+    const char *signature; void *attachment; } NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+static int impl(void *env) { return 0; }
+static NativeSymbol api[] = {{"read", impl, "()i", 0}};
+unsigned get_api(NativeSymbol **out) { *out = api; return 1; }
+NativeSymbol *pointer(void) { return api; }
+int helper(const char *name, NativeSymbol *p, unsigned n) { p->symbol = name; return n; }
+void start(void (*change)(NativeSymbol *)) {
+    NativeSymbol *p;
+    unsigned count = get_api(&p);
+    NativeSymbol *alias = p;
+    ACTION
+    wasm_runtime_register_natives("sensor", p, count);
+}
+"""
+
+
+def test_modified_or_escaped_getter_tables_are_dynamic(tmp_path):
+    from ..ast_helpers import extract
+    for action in ('p[0].func_ptr = 0;', 'alias->signature = 0;', 'pointer()->attachment++;',
+                   'helper("other", p, count);', 'change(alias);', 'change(api);'):
+        rows, errors = providers([extract(tmp_path, GETTER_CALL.replace("ACTION", action))])
+        assert not rows and "TABLE_DYNAMIC" in {e["code"] for e in errors}, action
+
+
+def test_getter_escape_resolves_in_defining_unit(tmp_path):
+    from ..ast_helpers import extract
+    start = GETTER_CALL.index("void start")
+    owner = extract(tmp_path, GETTER_CALL[:start])
+    other = tmp_path / "other"
+    other.mkdir()
+    declaration = GETTER_CALL[:GETTER_CALL.index("static int")] + "unsigned get_api(NativeSymbol **);"
+    for action in ("", "change(p);"):
+        caller = extract(other, declaration + GETTER_CALL[start:].replace("ACTION", action))
+        rows, errors = providers([owner, caller])
+        assert bool(errors) == bool(action)
+        assert len(rows) == (0 if action else 1)
+
+
+def test_function_pointer_registration_does_not_establish_a_provider(tmp_path):
+    from ..ast_helpers import extract
+    text = GETTER_CALL.replace("ACTION", """
+        int (*reg)(const char *, NativeSymbol *, unsigned) = wasm_runtime_register_natives;
+    """).replace('wasm_runtime_register_natives("sensor"', 'reg("sensor"')
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not rows and "PROVIDER_UNRESOLVED" in {e["code"] for e in errors}

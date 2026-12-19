@@ -101,6 +101,8 @@ Both CMake targets fail on either nonzero result. Use the CLI with `--format jso
 
 ## Review of the squashed branch
 
+The findings and counts below describe the baseline before the fixes. Each **Implemented** paragraph describes the checker’s current behavior.
+
 This section reviews the six commits `e14f7458..e42620b1` against an earlier review of this checker. That review listed sixteen findings and ten enhancements, E1–E10. This review combined a code review of the extractor and the Python checks, the test suite, both existing samples and a run on a production firmware and its Wasm SDK. A [dummy SDK](samples/wasm-api-check-review/README.md) with neutral names reproduces every new item, so the items can be checked without access to that code base.
 
 ### Verdict
@@ -185,7 +187,7 @@ The 47 unverified imports:
 | [C10](#c10-more-forwarder-shapes) | Coverage | Chained and some typed forwarders are not recognized. | No |
 | [C11](#c11-cmake-targets-cannot-pass-the-options-a-firmware-needs) | Integration | The CMake targets cannot pass target, waiver or path-map options. | No |
 
-Run the [review sample](samples/wasm-api-check-review/README.md) from the repository root. Each item prints `REPRODUCED` today and `FIXED` once the proposed change lands.
+Run the [review sample](samples/wasm-api-check-review/README.md) from the repository root. The runner prints `REPRODUCED` for baseline behavior and `FIXED` when the checker gives the expected result.
 
 ```sh
 cd samples/wasm-api-check-review
@@ -210,7 +212,7 @@ The checker verifies `demo_app_port_get_name` against `port_get_name`, but WAMR 
 - A defined helper that is not a forwarder can change the table it receives. `_registrations` in `bindings.py` looks up only named tables.
 - `VisitCallExpr` returns for a call through a function pointer before it visits the arguments. A table passed to such a call is not marked, and a registration made through it is invisible. On its own, such a registration gives a false `MISSING_PROVIDER`.
 
-**Fix.** Treat a pointer obtained from a getter like the named table it aliases. Any write through it, or any escape to a function that is not a proven forwarder, makes the table dynamic. Treat a table passed to an indirect call as escaped. Treat a registration call through a function pointer as unresolved.
+**Implemented.** Writes through a getter result and escapes to unproved helpers invalidate the underlying `NativeSymbol` table, even when the getter is defined in another file. Calls through registration function pointers stay unresolved.
 
 #### V2. A cast is trusted when its result is passed on as `void *`
 

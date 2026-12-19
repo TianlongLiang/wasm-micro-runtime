@@ -88,7 +88,7 @@ SCENARIOS += [
     dict(id="V1", title="getter table changed before registration", config="patch",
          field="demo_app_port_get_name",
          current=dict(status="verified", findings=[]),
-         fixed=dict(status="unverified")),
+         fixed=dict(status="unverified", findings=[_f("unverified", "PROVIDER_UNRESOLVED")])),
     dict(id="V2", title="cast result passed on as const void *", config="direct",
          field="demo_app_port_submit",
          current=dict(status="verified", findings=[]),

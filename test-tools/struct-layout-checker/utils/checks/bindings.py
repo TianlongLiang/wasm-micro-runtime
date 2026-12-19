@@ -4,10 +4,23 @@ from collections import defaultdict
 from ..report import finding
 
 
-def _registrations(units, functions, tables, findings):
+def _registrations(units, functions, tables, getters, findings):
     """Resolve direct calls to proved forwarding functions in source order."""
     calls = []
+
+    def mark_dynamic(unit, name=None, getter=None):
+        if getter:
+            unit, definition = _lookup(getters, unit, getter)
+            if not definition:
+                return
+            name = definition["table"]
+        _, table = _lookup(tables, unit, name)
+        if table:
+            table["dynamic"] = True
+
     for unit in units:
+        for getter in unit.get("dynamic_getters", []):
+            mark_dynamic(unit, getter=getter)
         for call in unit["registration_calls"]:
             if call["function"] == "wasm_runtime_full_init" and call["count"] == 0:
                 continue
@@ -17,10 +30,8 @@ def _registrations(units, functions, tables, findings):
                 if not mode:
                     # Passing a symbol table to an unrelated function can
                     # change it, even when that function has the same ABI.
-                    _, table = _lookup(tables, unit, call["table"])
-                    if table:
-                        table["dynamic"] = True
-                    if not fn and call["table"]:
+                    mark_dynamic(unit, call["table"], call["getter"])
+                    if not fn and (call["table"] or call["function"] == "<indirect>"):
                         findings.append(finding("unverified", "PROVIDER_UNRESOLVED",
                                                 f"unresolved helper {call['function']}",
                                                 location=call["location"]))
@@ -116,7 +127,8 @@ def providers(units):
     getters = _index(units, "getters", "function")
     functions = _index(units, "functions", "name")
     modified = {name for u in units for name in u["dynamic_tables"]}
-    for order, (unit, call) in enumerate(_registrations(units, functions, tables, findings)):
+    calls = _registrations(units, functions, tables, getters, findings)
+    for order, (unit, call) in enumerate(calls):
         def incomplete(code, message):
             findings.append(finding("unverified", code, message, location=call["location"]))
 

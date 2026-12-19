@@ -131,6 +131,8 @@ For wasm32 C variadic imports the final argument buffer requires a converted
 byte pointer. This checks the call shape only, leaving format strings and
 individual variadic values outside the check.
 
+Writes through a getter result and escapes to unproved helpers invalidate the underlying `NativeSymbol` table, even when the getter is defined in another file. Calls through registration function pointers stay unresolved.
+
 The checker can follow a full walk over a constant table, including a count assigned to an existing local and guards such as `count && !register(...)`. The failure path may log the module name and leave by returning failure, breaking or jumping to cleanup. Partial loops, modified operands and unknown getters remain unverified.
 
 Keep native scalar parameters for `i` slots 32 bits wide for portable wrappers. Narrow arguments remain unverified outside the supported Linux x86-64 calling convention.

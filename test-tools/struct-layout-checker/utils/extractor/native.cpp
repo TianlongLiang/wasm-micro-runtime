@@ -92,6 +92,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     std::map<std::string, std::string> forwarders;
     std::set<const RecordDecl *> records;
     std::set<std::string> dynamicTables;
+    std::set<std::string> dynamicGetters;
     std::set<std::string> externalTables;
     std::set<const ValueDecl *> unstable;
     llvm::json::Array tables, calls, getters;
@@ -234,20 +235,22 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                 return true;
         return false;
     }
-    std::string touchedTable(const Expr *e, unsigned depth = 0)
+    void markModified(const Expr *e)
     {
-        if (!e || depth > 30)
-            return "";
+        if (!e)
+            return;
         auto name = tableName(e);
         if (!name.empty())
-            return name;
+            dynamicTables.insert(name);
+        auto getter = getterName(e);
+        if (!getter.empty())
+            dynamicGetters.insert(getter);
+        // A call's arguments are handled independently in VisitCallExpr.
+        if (isa<CallExpr>(e))
+            return;
         for (auto *child : e->children())
-            if (auto *expr = dyn_cast_or_null<Expr>(child)) {
-                name = touchedTable(expr, depth + 1);
-                if (!name.empty())
-                    return name;
-            }
-        return "";
+            if (auto *expr = dyn_cast_or_null<Expr>(child))
+                markModified(expr);
     }
     const Expr *resolve(const Expr *e, unsigned n = 0)
     {
@@ -285,9 +288,21 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                 return getterAliases[d];
         e = resolve(e);
         if (auto *c = dyn_cast_or_null<CallExpr>(e))
-            if (auto *f = c->getDirectCallee())
-                return f->getNameAsString();
+            if (c->getType()->isPointerType()
+                && nativeType(c->getType()->getPointeeType()))
+                if (auto *f = c->getDirectCallee())
+                    return f->getNameAsString();
         return "";
+    }
+    void rememberAlias(const ValueDecl *decl, const Expr *value)
+    {
+        // Snapshot the getter before an output variable is reused.
+        auto getter = getterName(value);
+        if (!getter.empty())
+            getterAliases[decl] = getter;
+        else
+            getterAliases.erase(decl);
+        aliases[decl] = value;
     }
     bool positiveCountGuard(const Expr *condition, const Expr *count)
     {
@@ -720,7 +735,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                 && v->getFormalLinkage() == Linkage::External)
                 externalTables.insert(v->getNameAsString());
         if (v->hasInit()) {
-            aliases[v] = v->getInit();
+            rememberAlias(v, v->getInit());
             if (auto *l = dyn_cast_or_null<InitListExpr>(strip(v->getInit()))) {
                 if (auto *r = v->getType()->getAs<RecordType>()) {
                     auto *d = r->getDecl()->getDefinition();
@@ -799,13 +814,11 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         if (!b->isAssignmentOp())
             return true;
         auto *lhs = strip(b->getLHS());
-        auto touched = touchedTable(lhs);
-        if (!touched.empty())
-            dynamicTables.insert(touched);
+        markModified(lhs);
         if (auto *d = dyn_cast_or_null<DeclRefExpr>(lhs)) {
             if (executionGuards(b).first || referencesUnstable(b->getRHS()))
                 unstable.insert(d->getDecl());
-            aliases[d->getDecl()] = b->getRHS();
+            rememberAlias(d->getDecl(), b->getRHS());
         }
         if (auto *m = dyn_cast_or_null<MemberExpr>(lhs)) {
             if (auto *base = reference(m->getBase())) {
@@ -834,9 +847,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         if (u->isIncrementDecrementOp()) {
             if (auto *v = reference(u->getSubExpr()))
                 unstable.insert(v);
-            auto table = touchedTable(u->getSubExpr());
-            if (!table.empty())
-                dynamicTables.insert(table);
+            markModified(u->getSubExpr());
         }
         return true;
     }
@@ -854,9 +865,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     bool VisitCallExpr(CallExpr *c)
     {
         auto *f = c->getDirectCallee();
-        if (!f)
-            return true;
-        std::string name = f->getNameAsString();
+        std::string name = f ? f->getNameAsString() : "<indirect>";
         bool fullInit = name == "wasm_runtime_full_init";
         bool registration = name == "wasm_runtime_register_natives"
                             || name == "wasm_native_register_natives"
@@ -875,34 +884,38 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         // A definition in another translation unit can establish whether
         // this is a forwarder. Preserve the call site and its source order.
         bool candidate =
-            !registration && c->getNumArgs() == 3 && f->getNumParams() == 3
+            !registration && c->getNumArgs() == 3
+            && (!f || f->getNumParams() == 3)
             && c->getArg(0)->getType()->isPointerType()
             && c->getArg(1)->getType()->isPointerType()
             && nativeType(c->getArg(1)->getType()->getPointeeType())
             && c->getArg(2)->getType()->isIntegerType();
-        bool getter = f->getReturnType()->isPointerType()
+        bool getter = f && f->getReturnType()->isPointerType()
                       && nativeType(f->getReturnType()->getPointeeType());
-        for (auto *p : f->parameters()) {
-            auto q = p->getType();
-            if (q->isPointerType() && q->getPointeeType()->isPointerType()
-                && nativeType(q->getPointeeType()->getPointeeType()))
-                getter = true;
-        }
+        if (f)
+            for (auto *p : f->parameters()) {
+                auto q = p->getType();
+                if (q->isPointerType() && q->getPointeeType()->isPointerType()
+                    && nativeType(q->getPointeeType()->getPointeeType()))
+                    getter = true;
+            }
         for (unsigned i = 0; i < c->getNumArgs(); i++) {
             auto *address =
                 dyn_cast_or_null<UnaryOperator>(strip(c->getArg(i)));
             auto *variable = address && address->getOpcode() == UO_AddrOf
                                  ? reference(address->getSubExpr())
                                  : nullptr;
-            if (variable && variable->getType()->isPointerType()
-                && nativeType(variable->getType()->getPointeeType()))
+            if (getter && variable && variable->getType()->isPointerType()
+                && nativeType(variable->getType()->getPointeeType())) {
                 getterAliases[variable] = name;
-            if (registration
-                || (candidate && i == 1 && !tableName(c->getArg(i)).empty()))
                 continue;
-            auto table = touchedTable(c->getArg(i));
-            if (!table.empty())
-                dynamicTables.insert(table);
+            }
+            if (registration
+                || (f && candidate && i == 1
+                    && (!tableName(c->getArg(i)).empty()
+                        || !getterName(c->getArg(i)).empty())))
+                continue;
+            markModified(c->getArg(i));
             if (getter || !variable)
                 continue;
             bool zeroInit = false;
@@ -964,6 +977,10 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             if (externalTables.count(name))
                 dynamic.push_back(name);
         out["dynamic_tables"] = std::move(dynamic);
+        llvm::json::Array escaped;
+        for (const auto &name : dynamicGetters)
+            escaped.push_back(name);
+        out["dynamic_getters"] = std::move(escaped);
         for (auto &table : tables)
             if (auto name = table.getAsObject()->getString("name"))
                 if (dynamicTables.count(name->str())) {
