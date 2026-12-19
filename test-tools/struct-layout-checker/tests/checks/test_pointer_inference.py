@@ -918,3 +918,108 @@ void install(void) { wasm_runtime_register_natives("env", table, 1); }
     guest = {"params": [pointer(dict(scalar(), size=1, align=1)), scalar()]}
     findings, _ = memory(rows[0], guest, {}, {})
     assert any(f["status"] == "unverified" and f["code"] == "MEMORY_ROLE" for f in findings)
+
+
+@pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("parameter", ["Data", "void"])
+@pytest.mark.parametrize("read_as", ["Data", "struct Other"])
+def test_typed_access_in_deeper_helpers(tmp_path, separate, parameter, read_as):
+    from utils.checks.bindings import providers
+
+    header = tmp_path / "shared.h"
+    header.write_text(
+        BODY
+        + """
+struct Other { long long pad; unsigned value; };
+typedef struct NativeSymbol {const char *symbol;void *func_ptr;
+    const char *signature;void *attachment;} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
+"""
+        + f"int wasm_runtime_demo({parameter} *p);"
+    )
+    helper = f"int wasm_runtime_demo({parameter} *p) {{ return (({read_as} *)p)->value; }}"
+    caller = f"""
+static int middle({parameter} *p) {{ return wasm_runtime_demo(p); }}
+static int forward(Data *a, Data *b) {{ return a->value + middle(b); }}
+int wrap(wasm_exec_env_t env, Data *first, Data *second) {{ return forward(second, first); }}
+static NativeSymbol table[] = {{{{"api", wrap, "(**)i", 0}}}};
+void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
+"""
+    if separate:
+        subdir = tmp_path / "subdir"
+        subdir.mkdir()
+        units = [
+            extract(subdir, '#include "../shared.h"\n' + helper),
+            extract(tmp_path, '#include "shared.h"\n' + caller),
+        ]
+    else:
+        units = [extract(tmp_path, '#include "shared.h"\n' + helper + caller)]
+    rows, issues = providers(units)
+    assert not issues
+    observed = rows[0]["function"]["memory_evidence"]
+    changed = [e["param"] for e in observed if e["kind"] == "typed_reinterpretation"]
+    assert changed == ([0] if read_as == "struct Other" else [])
+
+
+@pytest.mark.parametrize("read_as", ["Data", "struct Other"])
+def test_recursive_helpers_revisit_only_new_parameter_bindings(tmp_path, read_as):
+    from utils.checks.bindings import providers
+
+    unit = extract(
+        tmp_path,
+        BODY
+        + """
+struct Other { long long pad; unsigned value; };
+typedef struct NativeSymbol {const char *symbol;void *func_ptr;
+    const char *signature;void *attachment;} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
+static int walk(void *a, void *b, unsigned depth) {
+    if (depth) return walk(b, a, depth - 1);
+    return ((READ_AS *)a)->value;
+}
+static int wrap(wasm_exec_env_t env, Data *p, Data *q, unsigned n) { return walk(p, q, n); }
+static NativeSymbol table[] = {{"api", wrap, "(**i)i", 0}};
+void install(void) { wasm_runtime_register_natives("env", table, 1); }
+""".replace("READ_AS", read_as),
+    )
+    rows, issues = providers([unit])
+    assert not issues
+    observed = rows[0]["function"]["memory_evidence"]
+    changed = sorted(e["param"] for e in observed if e["kind"] == "typed_reinterpretation")
+    assert changed == ([0, 1] if read_as == "struct Other" else [])
+
+
+@pytest.mark.parametrize("element", ["unsigned", "long long"])
+def test_helper_definition_can_use_a_different_record_layout_without_a_cast(tmp_path, element):
+    from utils.checks.bindings import providers
+
+    (tmp_path / "shared.h").write_text("""
+typedef struct Data { ELEMENT value; } Data;
+int read_data(Data *p);
+""")
+    subdir = tmp_path / "reader"
+    subdir.mkdir()
+    reader = extract(
+        subdir,
+        '#include "../shared.h"\nint read_data(Data *p) { return p->value; }',
+        flags=("-DELEMENT=" + element,),
+    )
+    caller = extract(
+        tmp_path,
+        """
+#include "shared.h"
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {const char *symbol;void *func_ptr;
+    const char *signature;void *attachment;} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
+static int middle(Data *p) { return read_data(p); }
+static int wrap(wasm_exec_env_t env, Data *p) { return middle(p); }
+static NativeSymbol table[] = {{"api", wrap, "(*)i", 0}};
+void install(void) { wasm_runtime_register_natives("env", table, 1); }
+""",
+        flags=("-DELEMENT=unsigned",),
+    )
+    rows, issues = providers([caller, reader])
+    assert not issues
+    observed = rows[0]["function"]["memory_evidence"]
+    assert ({"kind": "typed_reinterpretation", "param": 0} in observed) == (element != "unsigned")

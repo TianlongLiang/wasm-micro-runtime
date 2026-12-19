@@ -613,18 +613,22 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             return true;
         auto name = callee->getNameAsString();
         if (name == "wasm_runtime_addr_app_to_native"
-            || name == "wasm_runtime_validate_app_addr")
+            || name == "wasm_runtime_validate_app_addr") {
             offsetCalls.push_back(call);
-        if (name.compare(0, 13, "wasm_runtime_") != 0)
-            helperCalls.push_back(call);
+            return true;
+        }
         if (name == "wasm_runtime_addr_native_to_app") {
             if (auto *p = directParameter(lastArg(call))) {
                 ++handleUses[p];
                 convertedOrDiscarded.insert(p);
             }
+            return true;
         }
-        if (name != "wasm_runtime_validate_native_addr"
-            || call->getNumArgs() != 3)
+        if (name != "wasm_runtime_validate_native_addr") {
+            helperCalls.push_back(call);
+            return true;
+        }
+        if (call->getNumArgs() != 3)
             return true;
         allowRecordUse(call->getArg(1));
         if (auto *handle = directParameter(call->getArg(1)))
@@ -710,7 +714,9 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                 if (p && !modified.count(p)) {
                     arguments.push_back((int64_t)p->getFunctionScopeIndex()
                                         - 1);
-                    mapped |= p->getFunctionScopeIndex() != 0;
+                    // A helper's first argument may carry the wrapper's data.
+                    // Only the bound wrapper reserves it for the environment.
+                    mapped = true;
                 }
                 else
                     arguments.push_back(nullptr);

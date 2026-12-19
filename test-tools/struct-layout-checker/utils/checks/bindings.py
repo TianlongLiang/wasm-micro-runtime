@@ -140,8 +140,50 @@ def _changes_pointee(unit, declared, owner, observed):
         dict(observed, const=False), owner)
 
 
+def _helper_calls(functions, unit, function):
+    """Yield direct calls whose callee and parameter positions are known."""
+    for call in function.get("memory_evidence", []):
+        if call.get("kind") != "helper_call":
+            continue
+        owner, helper = _lookup(functions, unit, call["function"])
+        if not helper or (call["internal"] and owner["source"] != unit["source"]):
+            continue
+        arguments = call["arguments"]
+        if len(arguments) == len(helper.get("params", [])):
+            yield owner, helper, arguments
+
+
+def _helper_reinterprets(functions, unit, function, index, declared):
+    """Follow one wrapper pointer through every directly mapped helper argument."""
+    pending = [(unit, function, index)]
+    seen = set()
+    while pending:
+        scope, caller, source = pending.pop()
+        for owner, helper, arguments in _helper_calls(functions, scope, caller):
+            # Evidence numbers parameters relative to the wrapper environment.
+            # Slot -1 is ordinary data in a helper with no environment.
+            for slot, argument in enumerate(arguments, start=-1):
+                key = id(helper), slot
+                if argument != source or key in seen:
+                    continue
+                seen.add(key)
+                # The definition can see a different layout of a shared
+                # header even when neither side contains an explicit cast.
+                target = helper["params"][slot + 1].get("pointee", {})
+                if (owner is not unit and declared.get("kind") == target.get("kind") == "record"
+                        and _changes_pointee(unit, declared, owner, target)):
+                    return True
+                for item in helper.get("memory_evidence", []):
+                    if (item.get("param") == slot and item.get("kind") in
+                            ("record_cast", "typed_reinterpretation", "unresolved_cast")
+                            and _changes_pointee(unit, declared, owner, item.get("native_type", {}))):
+                        return True
+                pending.append((owner, helper, slot))
+    return False
+
+
 def _helper_memory(functions, unit, function):
-    """Transfer buffer checks and incompatible casts from a uniquely resolved helper."""
+    """Transfer direct buffer checks and detect incompatible uses along helper chains."""
     evidence = []
     for item in function.get("memory_evidence", []):
         if item.get("param") == -1:
@@ -162,25 +204,13 @@ def _helper_memory(functions, unit, function):
                 evidence.append({"kind": "unresolved_cast", "param": item["param"]})
                 continue
         evidence.append(item)
-    for call in function.get("memory_evidence", []):
-        if call.get("kind") != "helper_call":
-            continue
-        owner, helper = _lookup(functions, unit, call["function"])
-        if not helper or (call["internal"] and owner["source"] != unit["source"]):
-            continue
-        arguments = call["arguments"]
-        if len(arguments) != len(helper.get("params", [])):
-            continue
+    for index, param in enumerate(function.get("params", [])[1:]):
+        marker = {"kind": "typed_reinterpretation", "param": index}
+        if (param.get("pointee") and marker not in evidence
+                and _helper_reinterprets(functions, unit, function, index, param["pointee"])):
+            evidence.append(marker)
+    for _, helper, arguments in _helper_calls(functions, unit, function):
         for item in helper.get("memory_evidence", []):
-            if item.get("kind") in ("record_cast", "typed_reinterpretation", "unresolved_cast"):
-                position = item["param"] + 1
-                index = arguments[position] if 0 <= position < len(arguments) else None
-                if index is not None and 0 <= index < len(function["params"]) - 1:
-                    declared = function["params"][index + 1].get("pointee", {})
-                    if _changes_pointee(unit, declared, owner, item.get("native_type", {})):
-                        marker = {"kind": "typed_reinterpretation", "param": index}
-                        if marker not in evidence:
-                            evidence.append(marker)
             if item.get("kind") != "buffer":
                 continue
             pointer, length = item["param"] + 1, item["length_param"] + 1
