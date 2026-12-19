@@ -117,6 +117,8 @@ A wrapper can take a `void *` or byte pointer and cast it to a single record typ
 
 The checker recognizes direct typed forwarding calls, including float and double arguments and a local result returned unchanged. A raw i32 import behind a pointer conversion needs a typed facade to verify the pointee. For wasm32 C variadic imports the final argument buffer requires a converted byte pointer. This checks the call shape only, leaving format strings and individual variadic values outside the check.
 
+Missing native feature settings and unsupported GC references leave the native representation of `r` unverified. Signature syntax, numeric arguments, the execution environment and linked parameter types are still checked. Waiving `FEATURE_CONFIG` cannot hide those mismatches. Multiple linked results leave result lowering unverified while parameter checks continue.
+
 ### Registration evidence
 
 Writes through a getter result and escapes to unproved helpers invalidate the underlying `NativeSymbol` table, even when the getter is defined in another file. Calls through registration function pointers stay unresolved.

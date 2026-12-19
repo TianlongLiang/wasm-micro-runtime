@@ -210,3 +210,30 @@ def test_reference_feature_matches_runtime(wamr_checker):
         decode("(r)r", {"reference_types": False})
     assert subprocess.run([wamr_checker[1], "(r)r", "r", "r"]).returncode == 0
     assert decode("(r)r", {"reference_types": True})["results"] == ["externref"]
+
+
+@pytest.mark.parametrize("features", [{"unknown": True}, {"reference_types": True, "gc": True}])
+def test_reference_uncertainty_does_not_hide_independent_mismatches(features):
+    reg = registration("(ri)i", [integer(), integer(8), integer(8)])
+    reg["features"] = features
+    rows = check_wrapper(reg, {"params": ["externref", "f32"], "results": ["f64"]})
+    failures = {(f["code"], f["path"]) for f in rows if f["status"] == "mismatch"}
+    assert failures == {("WRAPPER_ENV", "environment"), ("WRAPPER_TYPE", "param[1]"),
+                        ("IMPORT_TYPE", "param[1]"), ("IMPORT_TYPE", "result")}
+    assert any(f["status"] == "unverified" for f in rows)
+
+
+def test_unknown_reference_settings_still_require_valid_signature_and_reference_slot():
+    reg = dict(registration("(r~)i"), features={"unknown": True})
+    assert any(f["code"] == "SIGNATURE" and f["status"] == "mismatch"
+               for f in check_wrapper(reg))
+    reg["signature"] = "(r)i"
+    rows = check_wrapper(reg, {"params": ["i32"], "results": ["i32"]})
+    assert any(f["code"] == "IMPORT_TYPE" and f["status"] == "mismatch" for f in rows)
+    assert not any(f["code"] == "WRAPPER_TYPE" for f in rows)
+
+
+def test_multivalue_does_not_hide_parameter_mismatch():
+    issues = check_wrapper(registration(), {"params": ["f32"], "results": ["i32", "i32"]})
+    assert any(f["status"] == "unverified" and f["path"] == "result" for f in issues)
+    assert any(f["status"] == "mismatch" and f["path"] == "param[0]" for f in issues)

@@ -77,7 +77,7 @@ def check_lowering(fn, imp):
     return errors
 
 
-def _check_import(shape, import_):
+def _check_import(shape, import_, *, uncertain_refs=False):
     """Check linked vectors even when no C declaration is available."""
     rows = []
     for key, path in (("params", "param"), ("results", "result")):
@@ -88,13 +88,15 @@ def _check_import(shape, import_):
                                     path=f"param[{index}]" if key == "params" else path))
         if shape["state"] != "present":
             continue
-        if len(import_["results"]) > 1:
+        if key == "results" and len(actual) > 1:
             continue
         expected = shape[key]
         if len(expected) != len(actual):
             rows.append(finding("mismatch", "IMPORT_TYPE",
                                 f"{path} arity expected {len(expected)}, found {len(actual)}", path=path))
         for index, (left, right) in enumerate(zip(expected, actual)):
+            if uncertain_refs and left == "externref" and right in ("funcref", "unsupported"):
+                continue
             if left != right:
                 rows.append(finding("mismatch", "IMPORT_TYPE", f"expected {left}, found {right}",
                                     path=f"param[{index}]" if key == "params" else path,
@@ -169,18 +171,28 @@ def check_wrapper(registration, import_=None):
     if reg.get("signature_state") == "unresolved":
         return rows + [finding("unverified", "SIGNATURE_UNRESOLVED", "signature expression is unresolved and cannot be treated as NULL")]
     features = reg.get("features", {})
-    if features.get("unknown") and "r" in (reg.get("signature") or ""):
-        message = "reference signature requires known native feature settings"
-        if features.get("preprocessed"):
-            message += " lost during preprocessing of " + ", ".join(features["preprocessed"])
-        return rows + [finding("unverified", "FEATURE_CONFIG", message)]
+    # Uncertain reference representation cannot excuse an invalid signature,
+    # a numeric import in a reference slot or an unrelated wrapper mismatch.
+    uncertain_refs = "r" in (reg.get("signature") or "") and (
+        features.get("unknown") or (features.get("reference_types") and features.get("gc"))
+    )
+    if uncertain_refs:
+        if features.get("unknown"):
+            message = "reference signature requires known native feature settings"
+            if features.get("preprocessed"):
+                message += " lost during preprocessing of " + ", ".join(features["preprocessed"])
+            rows.append(finding("unverified", "FEATURE_CONFIG", message))
+        else:
+            rows.append(finding("unverified", "SIGNATURE",
+                                "GC reference representations require a supported target rule"))
+        # Decode the syntax only. No native representation is assumed for r.
+        features = {"reference_types": True}
     try:
         shape = decode(reg.get("signature"), features)
     except ValueError as exc:
-        status = "unverified" if "GC reference" in str(exc) else "mismatch"
-        return rows + [finding(status, "SIGNATURE", str(exc))]
+        return rows + [finding("mismatch", "SIGNATURE", str(exc))]
     if import_ is not None:
-        rows.extend(_check_import(shape, import_))
+        rows.extend(_check_import(shape, import_, uncertain_refs=uncertain_refs))
     if function is None:
         return rows
     if function.get("probe_error"):
@@ -205,6 +217,9 @@ def check_wrapper(registration, import_=None):
     codes = shape["codes"] if present else [None] * len(expected["params"])
     guest = ((import_ or {}).get("guest") or {}).get("params", [])
     for index, (type_, wasm_type, code) in enumerate(zip(native_params, expected["params"], codes)):
+        if uncertain_refs and code == "r":
+            continue
         rows.extend(_check_parameter(type_, wasm_type, code, pointer_size, reg, index, guest))
-    rows.extend(_check_result(result, expected["results"], shape["result_code"], pointer_size))
+    if not (uncertain_refs and shape["result_code"] == "r"):
+        rows.extend(_check_result(result, expected["results"], shape["result_code"], pointer_size))
     return rows

@@ -241,6 +241,12 @@ def test_preprocessed_native_cannot_silently_lose_feature_configuration(
                                    "path": "", "reason": "Reviewed generated configuration"}]))
     waived = invoke(tmp_path, "lint", "--waivers", waiver)
     assert waived["exit_code"] == 0 and len(waived["waived"]) == 1
+    # The linked import takes i32. No supported feature setting turns it
+    # into a reference, even if the reviewer accepts the lost macros.
+    linked = invoke(tmp_path, "check", "--waivers", waiver)
+    assert linked["exit_code"] == 1
+    assert any(f["code"] == "IMPORT_TYPE" and f["field"] == "print_int"
+               for f in linked["findings"])
 
 
 def test_lost_reference_configuration_cannot_become_a_signature_mismatch():
