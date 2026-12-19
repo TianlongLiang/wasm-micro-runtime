@@ -9,20 +9,33 @@ def extract(tmp_path, text, mode="native", flags=()):
     return read_facts(mode, source, ["-std=c11", *flags])
 
 
-PRELUDE = """
-typedef void *wasm_exec_env_t;
+NATIVE_SYMBOL = """
 typedef struct NativeSymbol {
-    const char *symbol; void *func_ptr; const char *signature; void *attachment;
+    const char *symbol;
+    void *func_ptr;
+    const char *signature;
+    void *attachment;
 } NativeSymbol;
+"""
+
+REGISTRATION_DECL = (
+    "extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);\n"
+)
+NATIVE_SYMBOLS = NATIVE_SYMBOL + REGISTRATION_DECL
+
+PRELUDE = (
+    NATIVE_SYMBOL
+    + """
+typedef void *wasm_exec_env_t;
 typedef struct { unsigned value; float matrix[2][3]; } Payload;
 static int wrapper(wasm_exec_env_t env, const Payload *p, unsigned n) { return 0; }
 """
-
+)
 
 REGISTRATION = (
     PRELUDE
     + """
 static NativeSymbol table[] = {{"api", wrapper, "(*~)i", 0}};
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
 """
+    + REGISTRATION_DECL
 )

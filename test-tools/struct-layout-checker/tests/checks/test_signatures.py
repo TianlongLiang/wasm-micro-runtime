@@ -5,6 +5,7 @@ import subprocess
 
 import pytest
 
+from utils.checks.bindings import _features
 from utils.checks.signatures import check_wrapper, decode
 
 from ..paths import FIXTURES, ROOT
@@ -344,3 +345,19 @@ def test_unknown_signature_cannot_assume_pointer_or_reference_conversion():
     imp = {"params": ["i32", "externref"], "results": ["externref"]}
     issues = check_wrapper(reg, imp)
     assert [(f["status"], f["code"]) for f in issues] == [("unverified", "SIGNATURE_UNRESOLVED")]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"source": "native.i", "feature_macros": {}, "feature_macros_lost": True},
+        {"source": "native.c", "feature_macros": {"WASM_ENABLE_REF_TYPES": None}},
+    ],
+)
+def test_missing_reference_configuration_is_not_a_proven_mismatch(settings):
+    reg = {"signature": "(r)i", "features": _features([settings], []), "function": None}
+    issues = check_wrapper(reg)
+    assert "FEATURE_CONFIG" in codes(issues)
+    assert not any(f["status"] == "mismatch" for f in issues)
+    reg["features"] = {"reference_types": False}
+    assert any(f["status"] == "mismatch" for f in check_wrapper(reg))

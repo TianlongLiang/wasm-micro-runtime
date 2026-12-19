@@ -6,7 +6,7 @@ import pytest
 
 from utils.compiler.layouts import roots
 
-from ..ast_helpers import extract
+from ..ast_helpers import NATIVE_SYMBOLS, extract
 from .helpers import BODY, fixture, fn, memory, pointer
 
 
@@ -121,9 +121,8 @@ def test_raw_pointer_call_requires_resolved_validator(tmp_path):
 
     source = (
         ERASED_TYPES
+        + NATIVE_SYMBOLS
         + """
-typedef struct NativeSymbol {const char *symbol;void *func_ptr;const char *signature;void *attachment;} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
 extern int check(void *, void *, unsigned);
 int wrapper(wasm_exec_env_t env,void *data,unsigned size) {
  Payload *p=(Payload *)data;
@@ -201,9 +200,8 @@ def test_validating_helper_must_not_read_a_different_representation(tmp_path, re
 
     source = (
         ERASED_TYPES
+        + NATIVE_SYMBOLS
         + """
-typedef struct NativeSymbol {const char *symbol;void *func_ptr;const char *signature;void *attachment;} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
 extern int wasm_runtime_validate_native_addr(void *,void *,unsigned);
 int check(void *env,void *p,unsigned n) {
  return wasm_runtime_validate_native_addr(env,p,n) && READ;

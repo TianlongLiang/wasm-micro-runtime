@@ -174,25 +174,17 @@ cat "$object.copy" >> "$object"
 
 
 @pytest.mark.parametrize("compiler", ["gcc", "clang"])
-def test_primary_source_include_level_is_preserved(tmp_path, compiler):
-    source = tmp_path / "api.c"
-    source.write_text(
-        "#if __INCLUDE_LEVEL__ == 0\n"
-        "struct Data { char values[8]; };\n"
-        "#else\nstruct Data { char values[4]; };\n#endif\n"
-    )
-    assert measure(compiler, source, [], tmp_path, ["sizeof(struct Data)"])[1] == [8]
-
-
-@pytest.mark.parametrize("compiler", ["gcc", "clang"])
-def test_primary_source_filename_and_line_are_preserved(tmp_path, compiler):
+def test_primary_source_builtins_are_preserved(tmp_path, compiler):
     source = tmp_path / "api.c"
     source.write_text(
         '_Static_assert(__INCLUDE_LEVEL__ == 0, "primary source");\n'
         '_Static_assert(__LINE__ == 2, "line number");\n'
         f'_Static_assert(sizeof(__FILE__) == sizeof({json.dumps(str(source))}), "file name");\n'
+        "#if __INCLUDE_LEVEL__ == 0\n"
+        "struct Data { char values[8]; };\n"
+        "#else\nstruct Data { char values[4]; };\n#endif\n"
     )
-    assert measure(compiler, source, [], tmp_path, ["sizeof(unsigned)"])[1] == [4]
+    assert measure(compiler, source, [], tmp_path, ["sizeof(struct Data)"])[1] == [8]
 
 
 def test_local_headers_precede_user_quote_search_path(tmp_path):

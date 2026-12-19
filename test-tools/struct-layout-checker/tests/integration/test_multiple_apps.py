@@ -58,6 +58,10 @@ def _multi_app(tmp_path, *, bad_wasm=False, waivers=False):
 
 def test_multiple_apps_share_one_native_pass(tmp_path):
     report = _multi_app(tmp_path)
+    assert report["imports"] == []
+    assert report["waived"] == []
+    assert all(r["waived"] == [] for r in report["modules"])
+    assert all(r["coverage"]["native_records_probed"] == 4 for r in report["modules"])
     assert [(r["guest_target"], r["exit_code"]) for r in report["modules"]] == [
         ("vision", 0),
         ("sensor", 1),
@@ -79,7 +83,6 @@ def test_missing_app_does_not_hide_a_mismatch_in_another_app(tmp_path):
 
 
 def test_multiple_apps_require_exact_target_pairing(tmp_path):
-    build_sample(tmp_path)
     report = run_cli(tmp_path, "check", "--wasm", "main.wasm", "--wasm", "main.wasm")
     assert report["exit_code"] == 2
     assert "--guest-target" in report["findings"][0]["message"]
@@ -113,11 +116,3 @@ def test_layout_multiple_inputs_reports_layout_rule_first(tmp_path):
     report = run_cli(tmp_path, "layout", "--wasm", "a.wasm", "--wasm", "b.wasm")
     assert report["exit_code"] == 2
     assert "layout requires exactly one --wasm" in report["findings"][0]["message"]
-
-
-def test_shared_native_probe_counts_are_available_per_app(tmp_path):
-    report = _multi_app(tmp_path)
-    assert report["imports"] == []
-    assert report["waived"] == []
-    assert all(r["waived"] == [] for r in report["modules"])
-    assert all(r["coverage"]["native_records_probed"] == 4 for r in report["modules"])

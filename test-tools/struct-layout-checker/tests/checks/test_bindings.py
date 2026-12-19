@@ -4,7 +4,7 @@ import pytest
 
 from utils.checks.bindings import providers, resolve
 
-from ..ast_helpers import extract
+from ..ast_helpers import NATIVE_SYMBOLS, extract
 
 
 def call(**changes):
@@ -121,12 +121,12 @@ def test_inconsistent_feature_macros():
 
 
 def test_registration_forwarder_resolved_at_calls_across_units(tmp_path):
-    common = """
-    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-        const char *signature; void *attachment; } NativeSymbol;
-    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    common = (
+        NATIVE_SYMBOLS
+        + """
     extern int demo_register(const char *, NativeSymbol *, unsigned);
     """
+    )
     definition = extract(
         tmp_path,
         common
@@ -151,15 +151,15 @@ def test_registration_forwarder_resolved_at_calls_across_units(tmp_path):
 
 
 def test_changed_or_unrelated_helpers_are_not_registration_forwarders(tmp_path):
-    common = """
-    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-        const char *signature; void *attachment; } NativeSymbol;
-    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    common = (
+        NATIVE_SYMBOLS
+        + """
     static int impl(void *env) { return 0; }
     static NativeSymbol api[] = {{"read", impl, "()i", 0}};
     int demo_register(const char *name, NativeSymbol *p, unsigned n) { BODY }
     void start(void) { demo_register("sensor", api, 1); }
     """
+    )
     for body in (
         "n--; return wasm_runtime_register_natives(name, p, n);",
         "return wasm_runtime_register_natives(name, p, (unsigned char)n);",
@@ -171,10 +171,9 @@ def test_changed_or_unrelated_helpers_are_not_registration_forwarders(tmp_path):
     assert not rows
 
 
-GETTER_CALL = """
-typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-    const char *signature; void *attachment; } NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+GETTER_CALL = (
+    NATIVE_SYMBOLS
+    + """
 static int impl(void *env) { return 0; }
 static NativeSymbol api[] = {{"read", impl, "()i", 0}};
 unsigned get_api(NativeSymbol **out) { *out = api; return 1; }
@@ -188,6 +187,7 @@ void start(void (*change)(NativeSymbol *)) {
     wasm_runtime_register_natives("sensor", p, count);
 }
 """
+)
 
 
 def test_modified_or_escaped_getter_tables_are_dynamic(tmp_path):
@@ -245,10 +245,9 @@ def test_external_helper_receiving_getter_result_is_unresolved(tmp_path):
 
 
 def test_forwarder_chain_qualifiers_and_void_discard(tmp_path):
-    common = """
-    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-        const char *signature; void *attachment; } NativeSymbol;
-    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    common = (
+        NATIVE_SYMBOLS
+        + """
     static int impl(void *env) { return 0; }
     static NativeSymbol api[] = {{"read", impl, "()i", 0}};
     int inner(const char *n, NativeSymbol *p, unsigned c) {
@@ -259,6 +258,7 @@ def test_forwarder_chain_qualifiers_and_void_discard(tmp_path):
     }
     void start(void) { outer("port", api, 1); }
     """
+    )
     rows, errors = providers([extract(tmp_path, common)])
     assert not errors, errors
     assert [(r["module"], r["field"]) for r in rows] == [("port", "read")]
@@ -280,10 +280,9 @@ def test_cyclic_forwarders_do_not_prove_registration(tmp_path):
 
 
 def test_forwarder_chain_keeps_changed_argument_unverified(tmp_path):
-    text = """
-    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-        const char *signature; void *attachment; } NativeSymbol;
-    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    text = (
+        NATIVE_SYMBOLS
+        + """
     static int impl(void *env) { return 0; }
     static NativeSymbol api[] = {{"read", impl, "()i", 0}};
     int inner(const char *n, NativeSymbol *p, unsigned c) {
@@ -292,6 +291,7 @@ def test_forwarder_chain_keeps_changed_argument_unverified(tmp_path):
     void outer(char *n, NativeSymbol *p, unsigned c) { (void)inner(n,p,c+1); }
     void start(void) { outer("port",api,1); }
     """
+    )
     rows, errors = providers([extract(tmp_path, text)])
     assert not rows and errors
 
@@ -334,14 +334,14 @@ def test_forwarding_chain_requires_the_terminal_definition(tmp_path):
     ],
 )
 def test_registration_count_conversions_keep_their_value(tmp_path, expression, expected):
-    text = """
-    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-        const char *signature; void *attachment; } NativeSymbol;
-    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    text = (
+        NATIVE_SYMBOLS
+        + """
     static int impl(void *env) { return 0; }
     static NativeSymbol api[] = {{"first",impl,"()i",0},{"second",impl,"()i",0}};
     void start(void) { unsigned n=2; wasm_runtime_register_natives("env",api,EXPR); }
     """
+    )
     rows, errors = providers([extract(tmp_path, text.replace("EXPR", expression))])
     assert not errors, errors
     assert [r["field"] for r in rows] == expected
@@ -349,10 +349,9 @@ def test_registration_count_conversions_keep_their_value(tmp_path, expression, e
 
 @pytest.mark.parametrize("argument", ["n-1", "(_Bool)n", "(unsigned char)n", "other"])
 def test_getter_count_fallback_requires_the_same_unchanged_count(tmp_path, argument):
-    text = """
-    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-        const char *signature; void *attachment; } NativeSymbol;
-    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    text = (
+        NATIVE_SYMBOLS
+        + """
     extern unsigned unrelated(void);
     static int impl(void *env) { return 0; }
     static NativeSymbol api[]={{"first",impl,"()i",0},{"second",impl,"()i",0}};
@@ -360,21 +359,22 @@ def test_getter_count_fallback_requires_the_same_unchanged_count(tmp_path, argum
     void start(void) { NativeSymbol *p;unsigned n=getter(&p);unsigned other=unrelated();
         wasm_runtime_register_natives("env",p,ARG); }
     """
+    )
     rows, errors = providers([extract(tmp_path, text.replace("ARG", argument))])
     assert errors and not rows
 
 
 def test_pointer_return_getter_overwrites_initialized_count(tmp_path):
-    text = """
-    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-        const char *signature; void *attachment; } NativeSymbol;
-    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    text = (
+        NATIVE_SYMBOLS
+        + """
     static int impl(void *env) { return 0; }
     static NativeSymbol api[]={{"first",impl,"()i",0},{"second",impl,"()i",0}};
     NativeSymbol *getter(unsigned *count) { *count=1;return api; }
     void start(void) { unsigned n=2;NativeSymbol *p=getter(&n);
         wasm_runtime_register_natives("env",p,n); }
     """
+    )
     rows, errors = providers([extract(tmp_path, text)])
     assert not errors, errors
     assert [row["field"] for row in rows] == ["first"]
@@ -408,10 +408,9 @@ def test_zero_initialized_full_init_has_implicit_zero_count(tmp_path):
     ],
 )
 def test_getter_output_rewrites_cannot_leave_static_providers(tmp_path, body):
-    text = """
-    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-        const char *signature; void *attachment; } NativeSymbol;
-    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    text = (
+        NATIVE_SYMBOLS
+        + """
     extern void replace(NativeSymbol **);
     static int impl(void *env) { return 0; }
     static NativeSymbol api[]={{"first",impl,"()i",0}}, other[]={{"second",impl,"()i",0}};
@@ -419,6 +418,7 @@ def test_getter_output_rewrites_cannot_leave_static_providers(tmp_path, body):
     void start(void) { NativeSymbol *p;unsigned n=getter(&p);
         wasm_runtime_register_natives("env",p,n); }
     """
+    )
     rows, errors = providers([extract(tmp_path, text.replace("BODY", body))])
     assert errors and not rows
 
@@ -468,13 +468,13 @@ def test_ambiguous_precedence_never_selects_an_arbitrary_wrapper():
         u["registration_calls"] = u["registration_calls"][::-1]
 
 
-STRING_HEADER = """
+STRING_HEADER = (
+    NATIVE_SYMBOLS
+    + """
 typedef struct WASMExecEnv *wasm_exec_env_t;
-typedef struct NativeSymbol { const char *symbol; void *func_ptr;
- const char *signature; void *attachment; } NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
 static int impl(wasm_exec_env_t env, int x) { return x; }
 """
+)
 
 
 def string_registration(

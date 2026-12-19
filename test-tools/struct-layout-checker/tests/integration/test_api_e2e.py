@@ -7,10 +7,16 @@ import sys
 
 import pytest
 
-from utils.compiler import gcc
-
-from ..paths import ROOT, TOOL_DIR
-from .cli_helpers import SAMPLE, build_sample, invoke
+from ..paths import TOOL_DIR
+from .cli_helpers import (
+    NATIVE_API,
+    SAMPLE,
+    build_api,
+    build_guest,
+    build_native,
+    build_sample,
+    invoke,
+)
 
 
 @pytest.mark.parametrize(
@@ -171,14 +177,9 @@ def test_lint_invalid_database_has_empty_provider_list(tmp_path):
 
 @pytest.mark.parametrize("mutation", ["signature[1]='I'", "field[0]='x'", "module[0]='x'"])
 def test_runtime_registration_text_cannot_be_verified_from_the_initializer(tmp_path, mutation):
-    from .cli_helpers import build_guest, build_native
-
     (tmp_path / "native.c").write_text(
-        """
-typedef struct WASMExecEnv *wasm_exec_env_t;
-typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-    const char *signature; void *attachment; } NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+        NATIVE_API
+        + """
 static int impl(wasm_exec_env_t env, int x) { return x; }
 static char signature[]="(i)i", field[]="api", module[]="env";
 static NativeSymbol table[]={{field, impl, signature, 0}};
@@ -208,27 +209,17 @@ void install(void) {
     ],
 )
 def test_byte_signatures_cannot_hide_wider_native_access(tmp_path, signature, body, expected):
-    from .cli_helpers import build_guest, build_native
-
     extra = ", unsigned n" if "~" in signature else ""
     length = ", sizeof(text)" if extra else ""
-    guest = tmp_path / "guest.c"
-    guest.write_text(f"""
+    guest = f"""
 extern int api(char *p{extra});
 int run(void) {{ char text[8] = {{0}}; return api(text{length}); }}
-""")
-    (tmp_path / "native.c").write_text(f"""
-typedef void *wasm_exec_env_t;
-typedef struct NativeSymbol {{ const char *symbol; void *func_ptr;
-    const char *signature; void *attachment; }} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+"""
+    wrapper = f"""
 struct Packet {{ unsigned value; }};
-static int wrapper(wasm_exec_env_t env, char *p{extra}) {{ {body} }}
-static NativeSymbol table[] = {{{{"api", wrapper, "{signature}", 0}}}};
-void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
-""")
-    build_native(tmp_path, compiler="clang")
-    build_guest(guest, tmp_path, "wasm32")
+static int wrap(wasm_exec_env_t env, char *p{extra}) {{ {body} }}
+"""
+    build_api(tmp_path, guest, wrapper, signature, compiler="clang")
     report = invoke(tmp_path)
     assert report["exit_code"] == expected, report
     if expected:
@@ -250,26 +241,14 @@ void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
 def test_promoted_parameter_in_old_style_definition(
     tmp_path, compiler, legacy, argument, code, expected
 ):
-    from .cli_helpers import build_guest, build_native
-
-    guest = tmp_path / "guest.c"
-    guest.write_text(f"extern float api({argument}); float run(void) {{ return api(1); }}")
+    guest = f"extern float api({argument}); float run(void) {{ return api(1); }}"
     definition = (
         "wrap(env, x) wasm_exec_env_t env; float x;"
         if legacy
         else "wrap(wasm_exec_env_t env, float x)"
     )
-    (tmp_path / "native.c").write_text(f"""
-typedef struct WASMExecEnv *wasm_exec_env_t;
-typedef struct NativeSymbol {{ const char *symbol; void *func_ptr;
-    const char *signature; void *attachment; }} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
-static float {definition} {{ return x; }}
-static NativeSymbol table[] = {{{{"api", wrap, "({code})f", 0}}}};
-void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
-""")
-    build_native(tmp_path, "-std=c11", compiler=compiler)
-    build_guest(guest, tmp_path, "wasm32")
+    wrapper = f"static float {definition} {{ return x; }}"
+    build_api(tmp_path, guest, wrapper, f"({code})f", compiler=compiler, flags=("-std=c11",))
     for command in ("lint", "check"):
         report = invoke(tmp_path, command)
         assert report["exit_code"] == expected, report
@@ -290,30 +269,20 @@ void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
     ],
 )
 def test_optional_scalar_enum_comparison(tmp_path, native_param, native_result, exit_code, paths):
-    from .cli_helpers import build_guest, build_native
-
-    guest = tmp_path / "guest.c"
-    guest.write_text("""
+    guest = """
 enum Mode { DEMO_ON=1, DEMO_OFF=3 };
 enum Status { DEMO_OK=0, DEMO_ERR=1 };
 extern enum Status api(enum Mode, unsigned);
 int run(void) { return api(DEMO_ON, 3); }
-""")
-    (tmp_path / "native.c").write_text(f"""
-typedef void *wasm_exec_env_t;
-typedef struct NativeSymbol {{const char *symbol; void *func_ptr;
-    const char *signature; void *attachment;}} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+"""
+    wrapper = f"""
 enum Mode {{ {native_param} }};
 enum Status {{ {native_result} }};
 static enum Status wrap(wasm_exec_env_t env, enum Mode mode, int value) {{
     return mode == value ? SVC_OK : SVC_ERR;
 }}
-static NativeSymbol table[] = {{{{"api", wrap, "(ii)i", 0}}}};
-void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
-""")
-    build_guest(guest, tmp_path, "wasm32")
-    build_native(tmp_path)
+"""
+    build_api(tmp_path, guest, wrapper, "(ii)i")
     default = invoke(tmp_path)
     assert default["exit_code"] == 0 and "scalar_enums_checked" not in default["coverage"]
     report = invoke(tmp_path, "check", "--check-scalar-enums")
@@ -337,31 +306,21 @@ void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
 def test_local_record_cannot_be_measured_as_a_file_scope_namesake(
     tmp_path, compiler, spelling, definition, shadow
 ):
-    from .cli_helpers import build_guest, build_native
-
-    source = tmp_path / "guest.c"
-    source.write_text("""
+    guest = """
 struct Packet { unsigned value; };
 extern int api(struct Packet *);
 int run(void) { struct Packet p = {1}; return api(&p); }
-""")
+"""
     outer = definition.replace("TYPE", "unsigned")
     inner = definition.replace("TYPE", "unsigned long long") if shadow else ""
-    (tmp_path / "native.c").write_text(f"""
-typedef void *wasm_exec_env_t;
-typedef struct NativeSymbol {{const char *symbol; void *func_ptr;
-    const char *signature; void *attachment;}} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    wrapper = f"""
 {outer}
 static int wrap(wasm_exec_env_t env, void *p) {{
     {inner}
     return (({spelling} *)p)->value;
 }}
-static NativeSymbol table[] = {{{{"api", wrap, "(*)i", 0}}}};
-void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
-""")
-    build_native(tmp_path, compiler=compiler)
-    build_guest(source, tmp_path, "wasm32")
+"""
+    build_api(tmp_path, guest, wrapper, "(*)i", compiler=compiler)
     report = invoke(tmp_path)
     assert report["exit_code"] == (2 if shadow else 0), report
     assert report["coverage"]["native_records_probed"] == (0 if shadow else 1)
@@ -376,30 +335,19 @@ void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
 )
 @pytest.mark.parametrize("parameter,expected", [("int", 0), ("long long", 1)])
 def test_omitted_signature_has_the_same_scalar_abi_as_null(tmp_path, row, parameter, expected):
-    from .cli_helpers import build_guest, build_native
-
     guest = tmp_path / "guest.c"
     guest.write_text("extern int api(int); int run(void) { return api(1); }")
-    (tmp_path / "native.c").write_text(f"""
-typedef void *wasm_exec_env_t;
-typedef struct NativeSymbol {{const char *symbol; void *func_ptr;
-    const char *signature; void *attachment;}} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    (tmp_path / "native.c").write_text(
+        NATIVE_API
+        + f"""
 static int wrap(wasm_exec_env_t env, {parameter} x) {{ return x; }}
 static NativeSymbol table[] = {{{{{row}}}}};
 void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
-""")
+"""
+    )
     build_guest(guest, tmp_path, "wasm32")
     build_native(tmp_path)
     assert invoke(tmp_path)["exit_code"] == expected
     lint = invoke(tmp_path, "lint")
     assert lint["exit_code"] == 2
     assert [f["code"] for f in lint["findings"]] == ["MISSING_SIGNATURE"]
-
-
-def test_gcc_sample_native_registration():
-    source = SAMPLE / "src/native_impl.c"
-    flags = ["-I" + str(ROOT / "core/iwasm/include"), "-I" + str(SAMPLE / "shared")]
-    unit = gcc.discover(shutil.which("gcc"), source, flags, source.parent)
-    assert len(unit["tables"][0]["rows"]) == 3
-    assert any(r["name"] == "device_report" for r in unit["records"])

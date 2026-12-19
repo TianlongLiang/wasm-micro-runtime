@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ..ast_helpers import NATIVE_SYMBOLS
 from ..paths import ROOT, TOOL_DIR
 
 SAMPLE = ROOT / "samples/wasm-host-struct-consistent"
@@ -55,6 +56,24 @@ def build_native(build, *flags, compiler="gcc"):
     (build / "compile_commands.json").write_text(
         json.dumps([{"directory": str(build), "file": "native.c", "arguments": args}])
     )
+
+
+NATIVE_API = "typedef struct WASMExecEnv *wasm_exec_env_t;\n" + NATIVE_SYMBOLS
+
+
+def build_api(build, guest, wrapper, signature, *, compiler="gcc", flags=()):
+    """Link a guest calling env.api and register its native function named wrap."""
+    source = build / "guest.c"
+    source.write_text(guest)
+    registration = """
+static NativeSymbol table[] = {{"api", wrap, "SIGNATURE", 0}};
+void install(void) { wasm_runtime_register_natives("env", table, 1); }
+"""
+    (build / "native.c").write_text(
+        NATIVE_API + wrapper + registration.replace("SIGNATURE", signature)
+    )
+    build_guest(source, build, "wasm32")
+    build_native(build, *flags, compiler=compiler)
 
 
 def build_sample(tmp, change=None):

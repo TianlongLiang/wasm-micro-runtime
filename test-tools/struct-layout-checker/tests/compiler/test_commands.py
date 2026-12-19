@@ -6,8 +6,17 @@ import subprocess
 import pytest
 
 from utils.compiler.commands import commands
+from utils.compiler.discovery import read_units
+from utils.compiler.layouts import measure_records
 from utils.compiler.path_mapping import source_position
 from utils.compiler.probe import measure
+
+
+def _database(tmp_path, arguments, source="api.c"):
+    path = tmp_path / "compile_commands.json"
+    entry = {"directory": str(tmp_path), "file": str(source), "arguments": arguments}
+    path.write_text(json.dumps([entry]))
+    return path
 
 
 @pytest.mark.parametrize(
@@ -30,27 +39,17 @@ def test_malformed_compilation_entry_is_an_input_error(tmp_path, change):
 
 @pytest.mark.parametrize("name", ["-save-stats", "--save-stats", "-save-temps", "--save-temps"])
 @pytest.mark.parametrize("suffix", ["", "=cwd", "=obj"])
-def test_auxiliary_files_are_suppressed_in_probes(tmp_path, name, suffix):
-    option = name + suffix
+def test_auxiliary_output_flags_are_filtered(tmp_path, name, suffix):
+    db = _database(tmp_path, ["clang", name + suffix, "-c", "api.c", "-o", "api.o"])
+    assert commands(db)[0].flags == []
 
-    source = tmp_path / "api.c"
-    source.write_text("struct Data { int x; };")
-    database = tmp_path / "compile_commands.json"
-    database.write_text(
-        json.dumps(
-            [
-                {
-                    "directory": str(tmp_path),
-                    "file": str(source),
-                    "arguments": ["clang", option, "-c", str(source), "-o", "api.o"],
-                }
-            ]
-        )
-    )
+
+def test_repeated_probes_leave_existing_outputs_untouched(tmp_path):
+    (tmp_path / "api.c").write_text("struct Data { int x; };")
+    database = _database(tmp_path, ["clang", "--save-temps", "-c", "api.c", "-o", "api.o"])
     (tmp_path / "wamr_probe_existing.i").write_bytes(b"existing build output")
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
     (command,) = commands(database)
-    assert option not in command.flags
     for _ in range(2):
         assert measure(
             command.compiler,
@@ -64,27 +63,8 @@ def test_auxiliary_files_are_suppressed_in_probes(tmp_path, name, suffix):
 
 @pytest.mark.parametrize("action", ["add", "set"])
 def test_explicit_diagnostic_file_output_is_rejected(tmp_path, action):
-    source = tmp_path / "api.c"
-    source.write_text("int x;")
-    database = tmp_path / "compile_commands.json"
-    database.write_text(
-        json.dumps(
-            [
-                {
-                    "directory": str(tmp_path),
-                    "file": str(source),
-                    "arguments": [
-                        "gcc",
-                        f"-fdiagnostics-{action}-output=json:dest=report.json",
-                        "-c",
-                        str(source),
-                        "-o",
-                        "api.o",
-                    ],
-                }
-            ]
-        )
-    )
+    option = f"-fdiagnostics-{action}-output=json:dest=report.json"
+    database = _database(tmp_path, ["gcc", option, "-c", "api.c", "-o", "api.o"])
     with pytest.raises(ValueError, match="cannot replay"):
         commands(database)
 
@@ -157,28 +137,8 @@ def test_windows_command_handles_quoted_paths_ending_with_separator(tmp_path):
 
 
 def test_posix_mapping_remains_case_sensitive(tmp_path):
-    source = tmp_path / "api.c"
-    source.write_text("int x;")
-    database = tmp_path / "compile_commands.json"
-    database.write_text(
-        json.dumps(
-            [
-                {
-                    "directory": str(tmp_path),
-                    "file": str(source),
-                    "arguments": [
-                        "gcc",
-                        "-I/SDK/include",
-                        "-I/sdk/include",
-                        "-c",
-                        str(source),
-                        "-o",
-                        "api.o",
-                    ],
-                }
-            ]
-        )
-    )
+    args = ["gcc", "-I/SDK/include", "-I/sdk/include", "-c", "api.c", "-o", "api.o"]
+    database = _database(tmp_path, args)
     (command,) = commands(database, path_maps=["/SDK=/mapped"])
     assert command.flags == ["-I/mapped/include", "-I/sdk/include"]
 
@@ -232,9 +192,6 @@ def test_windows_path_map_preserves_suffix_when_casefold_expands(recorded, optio
 @pytest.mark.parametrize("populated", [False, True])
 @pytest.mark.parametrize("mode", ["statistics", "compilation-database"])
 def test_replay_does_not_write_driver_side_reports(tmp_path, mode, populated):
-    from utils.compiler.discovery import read_units
-    from utils.compiler.layouts import measure_records
-
     source = tmp_path / "api.c"
     source.write_text("struct Data { int x; };")
     directory = tmp_path / "reports"
@@ -247,18 +204,7 @@ def test_replay_does_not_write_driver_side_reports(tmp_path, mode, populated):
         if mode == "statistics"
         else ["-gen-cdb-fragment-path", str(directory)]
     )
-    db = tmp_path / "compile_commands.json"
-    db.write_text(
-        json.dumps(
-            [
-                {
-                    "directory": str(tmp_path),
-                    "file": "api.c",
-                    "arguments": ["clang", *flags, "-c", "api.c", "-o", "api.o"],
-                }
-            ]
-        )
-    )
+    db = _database(tmp_path, ["clang", *flags, "-c", "api.c", "-o", "api.o"])
 
     def outputs():
         return {p.name: p.read_bytes() for p in directory.iterdir()}
@@ -272,17 +218,11 @@ def test_replay_does_not_write_driver_side_reports(tmp_path, mode, populated):
 
 @pytest.mark.parametrize("switch", [["-x", "c"], ["-xc"]])
 def test_language_is_the_one_in_effect_at_the_source(tmp_path, switch):
-    from utils.compiler.discovery import read_units
-    from utils.compiler.layouts import measure_records
-
     source = tmp_path / "generated.input"
     source.write_text("struct Data { unsigned x; };")
     args = ["clang", *switch, source.name, "-x", "none", "-c", "-o", "data.o"]
     subprocess.run(args, cwd=tmp_path, check=True)
-    db = tmp_path / "compile_commands.json"
-    db.write_text(
-        json.dumps([{"directory": str(tmp_path), "file": source.name, "arguments": args}])
-    )
+    db = _database(tmp_path, args, source.name)
     (unit,) = read_units(db, "native")
     key = next(r["id"] for r in unit["records"] if r["name"] == "Data")
     assert measure_records(unit, {key}, unit["_command"])[key]["size"] == 4
@@ -306,41 +246,21 @@ def test_replay_rejects_multiple_inputs_without_mistaking_forced_includes(tmp_pa
 
 
 def test_process_statistics_switches_are_never_replayed(tmp_path):
-    db = tmp_path / "compile_commands.json"
-    db.write_text(
-        json.dumps(
-            [
-                {
-                    "directory": str(tmp_path),
-                    "file": "api.c",
-                    "arguments": [
-                        "clang",
-                        "-fproc-stat-report",
-                        "-fproc-stat-reportstats.csv",
-                        "-c",
-                        "api.c",
-                    ],
-                }
-            ]
-        )
+    db = _database(
+        tmp_path, ["clang", "-fproc-stat-report", "-fproc-stat-reportstats.csv", "-c", "api.c"]
     )
     assert not commands(db)[0].flags
 
 
 @pytest.mark.parametrize("compiler", ["clang", "gcc"])
 def test_analysis_preserves_source_locations_when_build_disables_line_markers(tmp_path, compiler):
-    from utils.compiler.discovery import read_units
-
     header = tmp_path / "payload.h"
     header.write_text("struct Payload { unsigned value; };\n")
     source = tmp_path / "api.c"
     source.write_text('#include "payload.h"\n')
     args = [compiler, "-P", "-c", source.name, "-o", "api.o"]
     subprocess.run(args, cwd=tmp_path, check=True)
-    db = tmp_path / "compile_commands.json"
-    db.write_text(
-        json.dumps([{"directory": str(tmp_path), "file": source.name, "arguments": args}])
-    )
+    db = _database(tmp_path, args, source.name)
     (unit,) = read_units(db, "native")
     record = next(r for r in unit["records"] if r["name"] == "Payload")
     assert source_position(unit, record["location"]) == (header, "1", "8")
@@ -348,8 +268,6 @@ def test_analysis_preserves_source_locations_when_build_disables_line_markers(tm
 
 @pytest.mark.parametrize("mode", ["native", "guest"])
 def test_clang_discovery_uses_the_recorded_drivers_preprocessor(tmp_path, mode):
-    from utils.compiler.discovery import read_units
-
     # Simulate a distribution-specific builtin, without requiring a second LLVM.
     driver = tmp_path / "driver"
     driver.write_text('#!/bin/sh\nexec clang -DDEMO_DRIVER=1 "$@"\n')
@@ -383,10 +301,7 @@ extern Value demo(struct Header *p);
         "api.o",
     ]
     subprocess.run(args, cwd=tmp_path, check=True)
-    db = tmp_path / "compile_commands.json"
-    db.write_text(
-        json.dumps([{"directory": str(tmp_path), "file": source.name, "arguments": args}])
-    )
+    db = _database(tmp_path, args, source.name)
     (unit,) = read_units(db, mode)
     demo = next(f for f in unit["functions"] if f["name"] == "demo")
     assert demo["result"]["size"] == 8

@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from .cli_helpers import build_guest, build_native, invoke
+from .cli_helpers import build_api, build_guest, build_native, invoke
 
 
 def build_modules(tmp, flexible=False):
@@ -160,24 +160,16 @@ void install(void) {wasm_runtime_register_natives("env",symbols,1);}
 def test_flexible_tail_preserves_fixed_header_and_element_checks(
     tmp_path, compiler, count, element, expected, path
 ):
-    guest = tmp_path / "guest.c"
-    guest.write_text("""
+    guest = """
 struct Packet { unsigned short count; unsigned char bytes[]; };
-extern int consume(struct Packet *);
-int run(void) { static struct Packet p = {0}; return consume(&p); }
-""")
-    (tmp_path / "native.c").write_text(f"""
-typedef void *wasm_exec_env_t;
-typedef struct NativeSymbol {{const char *symbol; void *func_ptr;
-    const char *signature; void *attachment;}} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+extern int api(struct Packet *);
+int run(void) { static struct Packet p = {0}; return api(&p); }
+"""
+    wrapper = f"""
 struct Packet {{ {count} count; {element} bytes[]; }};
 static int wrap(wasm_exec_env_t env, struct Packet *p) {{ return p->count; }}
-static NativeSymbol table[] = {{{{"consume", wrap, "(*)i", 0}}}};
-void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
-""")
-    build_guest(guest, tmp_path, "wasm32")
-    build_native(tmp_path, compiler=compiler)
+"""
+    build_api(tmp_path, guest, wrapper, "(*)i", compiler=compiler)
     for command in ("check", "layout"):
         report = invoke(tmp_path, command)
         assert report["exit_code"] == expected, report

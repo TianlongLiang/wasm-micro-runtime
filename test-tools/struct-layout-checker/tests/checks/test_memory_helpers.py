@@ -5,7 +5,7 @@ import pytest
 from utils.checks.bindings import providers
 from utils.checks.contracts import check_memory
 
-from ..ast_helpers import extract
+from ..ast_helpers import NATIVE_SYMBOLS, extract
 from .helpers import BODY, memory, pointer, scalar
 
 HEADER = """
@@ -181,10 +181,9 @@ def test_typed_pointer_casts_in_one_level_helpers(
 ):
     common = (
         BODY
+        + NATIVE_SYMBOLS
         + """
 struct Other { long long pad; unsigned value; };
-typedef struct NativeSymbol {const char *symbol;void *func_ptr;const char *signature;void *attachment;} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
 """
     )
     helper = (
@@ -229,10 +228,8 @@ void install(void) {wasm_runtime_register_natives("env",symbols,1);}
 def test_erased_helper_read_cannot_hide_behind_byte_count(tmp_path, declared):
     text = (
         BODY
+        + NATIVE_SYMBOLS
         + """
-typedef struct NativeSymbol { const char *symbol; void *func_ptr;
-    const char *signature; void *attachment; } NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
 static int read_word(void *p) { return *(int *)p; }
 int wrapper(wasm_exec_env_t env, TYPE *p, unsigned n) { return read_word(p); }
 static NativeSymbol table[] = {{"api", wrapper, "(*~)i", 0}};
@@ -253,11 +250,9 @@ def test_typed_access_in_deeper_helpers(tmp_path, separate, parameter, read_as):
     header = tmp_path / "shared.h"
     header.write_text(
         BODY
+        + NATIVE_SYMBOLS
         + """
 struct Other { long long pad; unsigned value; };
-typedef struct NativeSymbol {const char *symbol;void *func_ptr;
-    const char *signature;void *attachment;} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
 """
         + f"int wasm_runtime_demo({parameter} *p);"
     )
@@ -290,11 +285,9 @@ def test_recursive_helpers_revisit_only_new_parameter_bindings(tmp_path, read_as
     unit = extract(
         tmp_path,
         BODY
+        + NATIVE_SYMBOLS
         + """
 struct Other { long long pad; unsigned value; };
-typedef struct NativeSymbol {const char *symbol;void *func_ptr;
-    const char *signature;void *attachment;} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
 static int walk(void *a, void *b, unsigned depth) {
     if (depth) return walk(b, a, depth - 1);
     return ((READ_AS *)a)->value;
@@ -326,12 +319,10 @@ int read_data(Data *p);
     )
     caller = extract(
         tmp_path,
-        """
+        NATIVE_SYMBOLS
+        + """
 #include "shared.h"
 typedef void *wasm_exec_env_t;
-typedef struct NativeSymbol {const char *symbol;void *func_ptr;
-    const char *signature;void *attachment;} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
 static int middle(Data *p) { return read_data(p); }
 static int wrap(wasm_exec_env_t env, Data *p) { return middle(p); }
 static NativeSymbol table[] = {{"api", wrap, "(*)i", 0}};

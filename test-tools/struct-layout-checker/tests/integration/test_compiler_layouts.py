@@ -6,7 +6,14 @@ import subprocess
 
 import pytest
 
-from .cli_helpers import build_guest, build_native, build_sample, invoke, link_guest
+from .cli_helpers import (
+    build_api,
+    build_guest,
+    build_native,
+    build_sample,
+    invoke,
+    link_guest,
+)
 
 
 def shared_build(build, native_type="unsigned", *options):
@@ -164,6 +171,7 @@ def test_gcc_full_check_with_native_headers(tmp_path):
     result = invoke(tmp_path)
     assert result["exit_code"] == 1, result
     assert result["coverage"]["providers"] == 3
+    assert any(r["native"] == "device_report" for imp in result["imports"] for r in imp["records"])
     assert any(f["code"] == "LAYOUT" and f["path"] == "param[0].status" for f in result["findings"])
 
 
@@ -257,28 +265,15 @@ def test_vendor_options_are_not_mistaken_for_joined_output_paths(tmp_path):
 
 
 def _promoted_build(tmp_path, guest_type, native_type, compiler):
-    guest = tmp_path / "guest.c"
-    guest.write_text(
+    guest = (
         guest_type
         + """
 extern int api(Payload *);
 int run(void) { Payload data = {0}; return api(&data); }
 """
     )
-    (tmp_path / "native.c").write_text(
-        native_type
-        + """
-typedef void *wasm_exec_env_t;
-typedef struct NativeSymbol {const char *symbol; void *func_ptr;
-    const char *signature; void *attachment;} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
-static int wrap(wasm_exec_env_t env, Payload *p) { return p->a; }
-static NativeSymbol table[] = {{"api", wrap, "(*)i", 0}};
-void install(void) { wasm_runtime_register_natives("env", table, 1); }
-"""
-    )
-    build_guest(guest, tmp_path, "wasm32")
-    build_native(tmp_path, compiler=compiler)
+    wrapper = native_type + " static int wrap(wasm_exec_env_t env, Payload *p) { return p->a; }"
+    build_api(tmp_path, guest, wrapper, "(*)i", compiler=compiler)
 
 
 @pytest.mark.parametrize("compiler", ["gcc", "clang"])
@@ -357,32 +352,22 @@ def test_anonymous_union_paths_retain_nested_alternatives(tmp_path, inner, expec
 @pytest.mark.parametrize("native_name", ["addr", "addr_offset", "translated"])
 @pytest.mark.parametrize("translate", [True, False])
 def test_promoted_offset_membership_uses_the_translated_name(tmp_path, native_name, translate):
-    guest = tmp_path / "guest.c"
-    guest.write_text("""
+    guest = """
 struct Message { union { char *addr; unsigned bits; }; };
 extern int api(struct Message *);
 int run(void) { struct Message m = {0}; return api(&m); }
-""")
+"""
     action = (
-        "return !!wasm_runtime_addr_app_to_native(env, p->FIELD);"
+        f"wasm_runtime_addr_app_to_native(env, p->{native_name})"
         if translate
-        else "return p->FIELD != 0;"
+        else f"p->{native_name}"
     )
-    (tmp_path / "native.c").write_text(
-        """
-typedef void *wasm_exec_env_t;
-typedef struct NativeSymbol {const char *symbol; void *func_ptr;
-    const char *signature; void *attachment;} NativeSymbol;
-extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    wrapper = f"""
 extern void *wasm_runtime_addr_app_to_native(void *, unsigned);
-struct Message { union { unsigned bits; unsigned FIELD; }; };
-static int wrap(wasm_exec_env_t env, struct Message *p) { ACTION }
-static NativeSymbol table[] = {{"api", wrap, "(*)i", 0}};
-void install(void) { wasm_runtime_register_natives("env", table, 1); }
-""".replace("ACTION", action).replace("FIELD", native_name)
-    )
-    build_guest(guest, tmp_path, "wasm32")
-    build_native(tmp_path)
+struct Message {{ union {{ unsigned bits; unsigned {native_name}; }}; }};
+static int wrap(wasm_exec_env_t env, struct Message *p) {{ return !!{action}; }}
+"""
+    build_api(tmp_path, guest, wrapper, "(*)i")
     report = invoke(tmp_path)
     assert report["exit_code"] == (0 if translate else 1), report
     assert report["imports"][0]["records"][0]["union_layout_only"]

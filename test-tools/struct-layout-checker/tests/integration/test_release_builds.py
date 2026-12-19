@@ -268,35 +268,6 @@ def test_preprocessed_native_cannot_silently_lose_feature_configuration(
     assert any(f["code"] == "IMPORT_TYPE" and f["field"] == "print_int" for f in linked["findings"])
 
 
-def test_lost_reference_configuration_cannot_become_a_signature_mismatch():
-    from utils.checks.bindings import _features
-    from utils.checks.signatures import check_wrapper
-
-    diagnostics = []
-    features = _features(
-        [{"source": "native.i", "feature_macros": {}, "feature_macros_lost": True}], diagnostics
-    )
-    registration = {"signature": "(r)i", "features": features, "function": None}
-    errors = check_wrapper(registration)
-    assert any(f["code"] == "FEATURE_CONFIG" for f in errors)
-    assert not any(f["status"] == "mismatch" for f in errors)
-    registration["features"] = {"reference_types": False}
-    assert any(f["status"] == "mismatch" for f in check_wrapper(registration))
-
-
-def test_unresolved_feature_macro_cannot_become_a_signature_mismatch():
-    from utils.checks.bindings import _features
-    from utils.checks.signatures import check_wrapper
-
-    diagnostics = []
-    features = _features(
-        [{"source": "native.c", "feature_macros": {"WASM_ENABLE_REF_TYPES": None}}], diagnostics
-    )
-    errors = check_wrapper({"signature": "(r)i", "features": features, "function": None})
-    assert any(f["code"] == "FEATURE_CONFIG" for f in errors)
-    assert not any(f["status"] == "mismatch" for f in errors)
-
-
 @pytest.mark.parametrize(
     "flags, unsigned",
     [
