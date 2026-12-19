@@ -354,3 +354,49 @@ def test_overaligned_bitfield_record_measures_without_frame_padding(tmp_path, co
     assert result["fields"][0]["bit_width"] == 3
     assert len(bytes.fromhex(result["fields"][0]["bit_mask"])) == 128
     assert compare_record(result, result) == []
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+@pytest.mark.parametrize("member", ["enum Mode mode;", "enum Mode mode:3;"])
+def test_later_macro_cannot_replace_measured_enum_values(tmp_path, compiler, member):
+    text = """enum Mode { DEMO_LOW=-1, DEMO_HIGH=2 };
+    struct Data { MEMBER };
+    #define DEMO_LOW 0
+    #define DEMO_HIGH 0
+    """.replace("MEMBER", member)
+    unit = extract(tmp_path, text)
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(shutil.which(compiler), tmp_path / "fixture.c", [], tmp_path)
+    guest = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert guest["fields"][0]["type"]["values"] == {"DEMO_LOW": -1, "DEMO_HIGH": 2}
+    (tmp_path / "fixture.c").write_text(text.replace("DEMO_LOW=-1", "DEMO_LOW=-2"))
+    native = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert "LAYOUT_ENUM" in {f["code"] for f in compare_record(guest, native)}
+
+
+def test_scalar_enum_measurement_uses_constants_before_later_macros(tmp_path):
+    from utils.compiler.ccac import _measure_types
+    unit = extract(tmp_path, """
+enum Mode { DEMO_LOW=-1, DEMO_HIGH=2 };
+int wrapper(void *env, enum Mode mode) { return mode; }
+#define DEMO_LOW 0
+#define DEMO_HIGH 0
+""")
+    unit["_command"] = Command(shutil.which("gcc"), tmp_path / "fixture.c", ["-m32"], tmp_path)
+    functions = [f for f in unit["functions"] if f["name"] == "wrapper"]
+    _measure_types(unit, functions)
+    assert functions[0]["params"][1]["values"] == {"DEMO_LOW": -1, "DEMO_HIGH": 2}
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_later_macro_cannot_redirect_fields(tmp_path, compiler):
+    unit = extract(tmp_path, """
+struct Data { unsigned first; unsigned second; unsigned flag:1; unsigned other:1; };
+#define first second
+#define flag other
+""")
+    key = next(r["id"] for r in unit["records"] if r["name"] == "Data")
+    command = Command(shutil.which(compiler), tmp_path / "fixture.c", [], tmp_path)
+    fields = measure_records(unit, {key}, command)[key]["fields"]
+    assert [field["offset"] for field in fields[:2]] == [0, 4]
+    assert fields[2]["bit_mask"] != fields[3]["bit_mask"]

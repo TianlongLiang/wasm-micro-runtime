@@ -510,7 +510,8 @@ def test_inferred_scalar_uses_vendor_compiler_measurements(monkeypatch):
     fn = dict(params=[], result=dict(kind="void"),
               memory_evidence=[dict(kind="record_cast",param=0,native_type=typ)])
     unit = {"_command":SimpleNamespace(compiler="ccac",source="demo.c",flags=[],cwd=".")}
-    def measure(*args):
+    def measure(*args, undefines):
+        assert not undefines
         expressions = args[-1]
         values = {"sizeof(void *)":4,"sizeof(int)":4,"sizeof(long)":4,
                   "sizeof(short)":2,"_Alignof(short)":2,"((short)-1 < (short)0)":1}

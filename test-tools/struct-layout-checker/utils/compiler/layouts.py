@@ -118,8 +118,14 @@ def measure_records(unit, ids, command):
 
     for key in sorted(ids):
         record(key)
+    identifiers = {name for _, name, _ in enums}
+    for rec in measured.values():
+        identifiers.update(field["name"] for field in rec["fields"] if field["name"])
+        if rec.get("name"):
+            identifiers.add(rec["name"])
     order, values = measure(command.compiler, command.source, command.flags, command.cwd,
-                            [e for _, _, e in expressions])
+                            [e for _, _, e in expressions],
+                            undefines=identifiers)
     for rec in measured.values():
         rec["endian"] = order
     for (dest, key, _), value in zip(expressions, values):
@@ -127,7 +133,8 @@ def measure_records(unit, ids, command):
     if bitfields:
         inputs = [(typ, f".{field['name']} = -1", rec["align"])
                   for rec, typ, field, _ in bitfields]
-        blobs = measure_objects(command.compiler, command.source, command.flags, command.cwd, inputs)
+        blobs = measure_objects(command.compiler, command.source, command.flags, command.cwd,
+                                inputs, undefines=identifiers)
         for (rec, _, field, sign), blob in zip(bitfields, blobs):
             if len(blob) != rec["size"] or not any(blob):
                 raise ValueError("bitfield object payload has unsupported padding or empty bits")
@@ -142,7 +149,8 @@ def measure_records(unit, ids, command):
                        ("-2" if sign["signed"] and field["bit_width"] > 1 else
                         "-1" if sign["signed"] else "1"), rec["align"])
                       for rec, typ, field, sign in bitfields)
-        blobs = measure_objects(command.compiler, command.source, command.flags, command.cwd, inputs)
+        blobs = measure_objects(command.compiler, command.source, command.flags, command.cwd,
+                                inputs, undefines=identifiers)
         for index, ((rec, _, field, sign), blob) in enumerate(zip(bitfields, blobs)):
             mask = bytes.fromhex(field["bit_mask"])
             if (len(blob) != rec["size"] or sum(b.bit_count() for b in blob) != 1

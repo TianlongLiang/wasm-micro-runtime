@@ -128,6 +128,7 @@ def _measure_types(unit, functions):
         command.flags,
         command.cwd,
         ["sizeof(void *)", "sizeof(int)", "sizeof(long)", *queries],
+        undefines={member for _, member, _ in enums},
     )
     if order != "little" or sizes[:3] != [4, 4, 4]:
         raise ValueError(f"{command.source}: compiler measurements disagree with ILP32 ARC")

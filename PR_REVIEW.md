@@ -489,6 +489,10 @@ Bitfield measurements place the record’s required padding before the leading m
 
 A typed facade describes a raw import only when every observed reference to that import is a direct call inside a recognized forwarding function. A direct bypass or an escaped function pointer leaves an erased pointer unverified. This conservative check includes callers in selected sources even when linking might discard them.
 
+#### Macro shadowing in measurements
+
+A macro defined after a declaration can replace the name of an enumerator or field in a later probe. Temporary probes undefine those identifiers after processing the original source, so they measure the declarations. Preprocessed compiler input already has its macros expanded.
+
 ### Pipeline integration, updated
 
 1. **Guest database.** Configure the release guest tree with `CMAKE_EXPORT_COMPILE_COMMANDS=ON`. No side build is needed. Keep the outputs of the extra configure in its own build directory. A guest SDK configure can also regenerate ignored files inside its source tree, so run it in CI and not in a developer's tree.

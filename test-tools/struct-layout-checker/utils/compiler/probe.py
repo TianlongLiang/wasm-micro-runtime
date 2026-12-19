@@ -11,7 +11,7 @@ from .commands import language
 from .llvm import timeout
 
 
-def measure(compiler, source, flags, cwd, expressions):
+def measure(compiler, source, flags, cwd, expressions, *, undefines=()):
     """Read the target byte order and unsigned measurements from one object.
 
     The caller supplies build flags with output and dependency options removed.
@@ -38,7 +38,7 @@ def measure(compiler, source, flags, cwd, expressions):
             "\n".join(checks) + f"\nextern const unsigned long long {name}[];\n" +
             f"const unsigned long long {name}[] = {{" +
             ",\n".join(values) + "};\n")
-    data = _compile(compiler, source, flags, cwd, text, name)
+    data = _compile(compiler, source, flags, cwd, text, name, undefines=undefines)
     length = 8 * len(expressions)
     candidates = []
     for order, prefix in (("little", "<"), ("big", ">")):
@@ -54,7 +54,7 @@ def measure(compiler, source, flags, cwd, expressions):
     return candidates[0]
 
 
-def _compile(compiler, source, flags, cwd, text, name):
+def _compile(compiler, source, flags, cwd, text, name, *, undefines=()):
     source = (Path(cwd) / source).resolve()
     flags = list(flags)
     preprocessed = language(source, flags) == "cpp-output"
@@ -65,6 +65,9 @@ def _compile(compiler, source, flags, cwd, text, name):
     # Re-including them can redefine types even without any line markers.
     contents = source.read_bytes()
     prelude = f"typedef char {name}_octet[(unsigned char)-1 == 255 ? 1 : -1];\n"
+    if not preprocessed:
+        # Later macros must not replace identifiers from earlier declarations.
+        prelude = "".join(f"#undef {symbol}\n" for symbol in sorted(undefines)) + prelude
     text = re.sub(r"\boffsetof\(", "__builtin_offsetof(", text)
     with tempfile.TemporaryDirectory(prefix="wamr-probe-") as directory:
         # The original is the primary translation unit, so __INCLUDE_LEVEL__
@@ -90,7 +93,7 @@ def _compile(compiler, source, flags, cwd, text, name):
     return data
 
 
-def measure_objects(compiler, source, flags, cwd, objects):
+def measure_objects(compiler, source, flags, cwd, objects, *, undefines=()):
     """Read initialized record bytes framed by unique octet arrays."""
     if not objects:
         return []
@@ -123,7 +126,7 @@ def measure_objects(compiler, source, flags, cwd, objects):
 """
     generated = diagnostics + "\n".join(declarations) + "\n#pragma GCC diagnostic pop\n"
     data = _compile(compiler, source, flags, cwd, generated,
-                    "wamr_objects_" + secrets.token_hex(12))
+                    "wamr_objects_" + secrets.token_hex(12), undefines=undefines)
     result = []
     for start, end in frames:
         if data.count(start) != 1 or data.count(end) != 1:
