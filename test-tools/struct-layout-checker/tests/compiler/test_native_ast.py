@@ -498,3 +498,42 @@ def test_only_evaluated_registrations_supply_a_provider(tmp_path, expression, ac
     rows, findings = providers([facts])
     assert not findings
     assert [r["field"] for r in rows] == (["api"] if active else [])
+
+
+@pytest.mark.parametrize("operation", [
+    'table[0].signature = "(I)i"',
+    'table[0].symbol++',
+    "signature[0] = '!'",
+    "signature[0]++",
+    "change(signature)",
+    "n++",
+    "n = 0",
+])
+@pytest.mark.parametrize("expression,active", [
+    ("sizeof(OP)", False),
+    ("_Generic(1, int: 0, default: (OP))", False),
+    ("__builtin_choose_expr(0, (OP), 0)", False),
+    ("__builtin_constant_p(OP)", False),
+    ("_Generic(1, int: (OP), default: 0)", True),
+    ("__builtin_choose_expr(1, (OP), 0)", True),
+])
+def test_only_evaluated_mutations_affect_registrations(tmp_path, operation, expression, active):
+    from utils.checks.bindings import providers
+
+    facts = extract(tmp_path, PRELUDE + """
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+extern int change(char *);
+static char signature[] = "(*~)i";
+static NativeSymbol table[] = {{"api", wrapper, signature, 0}};
+void reg(void) {
+    unsigned n = 1;
+    (void)(EXPRESSION);
+    wasm_runtime_register_natives("env", table, n);
+}
+""".replace("EXPRESSION", expression.replace("OP", operation)))
+    rows, issues = providers([facts])
+    if active:
+        assert issues or not rows or rows[0]["signature_state"] == "unresolved"
+    else:
+        assert not issues
+        assert [row["signature"] for row in rows] == ["(*~)i"]

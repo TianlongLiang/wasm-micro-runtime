@@ -5,7 +5,6 @@
 
 #include "facts.h"
 #include <functional>
-#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/ParentMapContext.h"
 #include "clang/Frontend/CompilerInstance.h"
@@ -46,13 +45,14 @@ nativeType(QualType q);
 
 // Collect storage mutations before reading string initializers. A table can
 // precede the function that changes one of its backing strings.
-class StringMutations : public RecursiveASTVisitor<StringMutations>
+class StringMutations : public EvaluatedVisitor<StringMutations>
 {
     std::map<const Decl *, std::set<const Decl *>> aliases;
     std::set<const Decl *> storage;
 
     void references(const Stmt *stmt, std::set<const Decl *> &out)
     {
+        stmt = evaluatedPart(ctx, stmt);
         if (!stmt)
             return;
         if (auto *ref = dyn_cast<DeclRefExpr>(stmt))
@@ -71,6 +71,7 @@ class StringMutations : public RecursiveASTVisitor<StringMutations>
     }
 
   public:
+    using EvaluatedVisitor::EvaluatedVisitor;
     std::set<const Decl *> invalid;
     bool VisitVarDecl(VarDecl *decl)
     {
@@ -187,7 +188,7 @@ nativeType(QualType q)
            == std::vector<std::string>{ "symbol", "func_ptr", "signature",
                                         "attachment" };
 }
-class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
+class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
 {
     StringMutations stringMutations;
     // Follow constant string aliases without confusing an empty string with
@@ -220,7 +221,6 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         auto *literal = stringLiteral(e);
         return literal ? literal->getString().split('\0').first.str() : "";
     }
-    ASTContext &ctx;
     llvm::json::Object &out;
     std::map<std::string, const FunctionDecl *> funcs;
     std::map<std::string, std::set<std::string>> functionCalls;
@@ -277,6 +277,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                 bool escaped = false;
                 std::function<void(const Stmt *)> inspect =
                     [&](const Stmt *stmt) {
+                        stmt = evaluatedPart(ctx, stmt);
                         if (!stmt)
                             return;
                         if (auto *binary = dyn_cast<BinaryOperator>(stmt)) {
@@ -484,6 +485,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     }
     bool referencesUnstable(const Stmt *stmt, unsigned depth = 0)
     {
+        stmt = evaluatedPart(ctx, stmt);
         if (!stmt || depth > 30)
             return false;
         if (auto *d = dyn_cast<DeclRefExpr>(stmt))
@@ -496,6 +498,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     }
     void markModified(const Expr *e)
     {
+        e = dyn_cast_or_null<Expr>(evaluatedPart(ctx, e));
         if (!e)
             return;
         auto name = tableName(e);
@@ -530,6 +533,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     }
     bool invalidStringReference(const Stmt *stmt)
     {
+        stmt = evaluatedPart(ctx, stmt);
         if (!stmt)
             return false;
         if (auto *ref = dyn_cast<DeclRefExpr>(stmt))
@@ -840,6 +844,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             // loop.
             std::function<bool(const Stmt *, unsigned)> harmless =
                 [&](const Stmt *stmt, unsigned depth) -> bool {
+                stmt = evaluatedPart(ctx, stmt);
                 if (!stmt)
                     return true;
                 if (depth > 80
@@ -1180,6 +1185,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         const ReturnStmt *lastReturn = nullptr;
         bool safe = true;
         std::function<void(const Stmt *)> inspect = [&](const Stmt *statement) {
+            statement = evaluatedPart(ctx, statement);
             if (!statement || !safe)
                 return;
             if (auto *ret = dyn_cast<ReturnStmt>(statement)) {
@@ -1254,7 +1260,8 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         stringMutations.finish();
     }
     FactsVisitor(ASTContext &ctx, llvm::json::Object &out)
-      : ctx(ctx)
+      : EvaluatedVisitor(ctx)
+      , stringMutations(ctx)
       , out(out)
     {
     }
@@ -1470,7 +1477,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         if (!function || function->hasBody())
             return true;
         auto identity = explicitImport(function);
-        if (!identity || unevaluated(ctx, ref))
+        if (!identity)
             return true;
         const Expr *value = ref;
         bool direct = false;
@@ -1500,8 +1507,6 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     }
     bool VisitCallExpr(CallExpr *c)
     {
-        if (unevaluated(ctx, c))
-            return true;
         auto *f = c->getDirectCallee();
         std::string name = f ? f->getNameAsString() : "<indirect>";
         if (caller)

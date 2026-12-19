@@ -7,6 +7,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "llvm/Support/JSON.h"
 #include <map>
 #include <optional>
@@ -32,8 +33,33 @@ const clang::Expr *
 strip(const clang::Expr *);
 const clang::ValueDecl *
 reference(const clang::Expr *);
-bool
-unevaluated(clang::ASTContext &, const clang::Expr *);
+const clang::Stmt *
+evaluatedPart(clang::ASTContext &, const clang::Stmt *);
+
+// Apply the same expression selection before recording mutations, aliases,
+// calls and pointer uses. Unselected subtrees must contribute no evidence.
+template<typename Derived>
+class EvaluatedVisitor : public clang::RecursiveASTVisitor<Derived>
+{
+  protected:
+    clang::ASTContext &ctx;
+
+  public:
+    explicit EvaluatedVisitor(clang::ASTContext &ctx)
+      : ctx(ctx)
+    {
+    }
+    bool dataTraverseStmtPre(clang::Stmt *stmt)
+    {
+        auto *part = evaluatedPart(ctx, stmt);
+        if (part == stmt)
+            return true;
+        if (part)
+            this->getDerived().TraverseStmt(const_cast<clang::Stmt *>(part));
+        return false;
+    }
+};
+
 llvm::json::Value
 constant(clang::ASTContext &, const clang::Expr *);
 }

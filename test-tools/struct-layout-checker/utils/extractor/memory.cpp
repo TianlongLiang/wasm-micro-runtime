@@ -4,7 +4,6 @@
  */
 
 #include "facts.h"
-#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/ParentMapContext.h"
 #include "clang/Basic/SourceManager.h"
 
@@ -13,9 +12,8 @@ namespace wamr {
 namespace {
 // Body observations describe memory representation. They do not establish
 // runtime bounds or prove that a validation dominates every memory access.
-class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
+class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
 {
-    ASTContext &ctx;
     const FunctionDecl *function;
     std::map<const ValueDecl *, const Expr *> aliases;
     std::map<const ValueDecl *, std::vector<const Expr *>> assignments;
@@ -232,7 +230,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
         std::set<const Stmt *> seen;
         std::vector<const Stmt *> pending{ argument };
         while (!pending.empty()) {
-            auto *stmt = pending.back();
+            auto *stmt = evaluatedPart(ctx, pending.back());
             pending.pop_back();
             if (!stmt || !seen.insert(stmt).second)
                 continue;
@@ -471,7 +469,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
 
   public:
     MemoryFacts(ASTContext &ctx, const FunctionDecl *function)
-      : ctx(ctx)
+      : EvaluatedVisitor(ctx)
       , function(function)
     {
     }
@@ -609,7 +607,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     bool VisitCallExpr(CallExpr *call)
     {
         auto *callee = call->getDirectCallee();
-        if (!callee || unevaluated(ctx, call))
+        if (!callee)
             return true;
         auto name = callee->getNameAsString();
         if (name == "wasm_runtime_addr_app_to_native"

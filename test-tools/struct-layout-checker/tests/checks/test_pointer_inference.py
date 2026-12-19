@@ -1039,3 +1039,36 @@ void wrap(wasm_exec_env_t env, struct IO *p) { (void)(EXPR); }
 """.replace("EXPR", expression.replace("CALL", call)))
     evidence = fn(facts, "wrap")["memory_evidence"]
     assert any(e.get("offset_use") == "conversion" for e in evidence) == converted
+
+
+@pytest.mark.parametrize("expression,active", [
+    ("sizeof(offset = 0)", False),
+    ("sizeof(++offset)", False),
+    ("_Generic(1, int: 0, default: ++offset)", False),
+    ("__builtin_choose_expr(1, ++offset, 0)", True),
+])
+def test_only_evaluated_writes_invalidate_offsets(tmp_path, expression, active):
+    facts = extract(tmp_path, BODY + """
+int wrap(wasm_exec_env_t env, unsigned offset) {
+    (void)(EXPR);
+    return ((Data *)wasm_runtime_addr_app_to_native(env, offset))->value;
+}
+""".replace("EXPR", expression))
+    evidence = fn(facts, "wrap")["memory_evidence"]
+    assert any(e["kind"] == "offset" for e in evidence) == (not active)
+
+
+@pytest.mark.parametrize("expression,active", [
+    ("sizeof(((long long *)p)[0])", False),
+    ("_Generic(1, int: 0, default: ((long long *)p)[0])", False),
+    ("__builtin_choose_expr(1, ((long long *)p)[0], 0)", True),
+])
+def test_only_evaluated_casts_change_pointer_contracts(tmp_path, expression, active):
+    facts = extract(tmp_path, BODY + """
+int wrap(wasm_exec_env_t env, Data *p) {
+    (void)(EXPR);
+    return p->value;
+}
+""".replace("EXPR", expression))
+    evidence = fn(facts, "wrap")["memory_evidence"]
+    assert any(e["kind"] == "typed_reinterpretation" for e in evidence) == active

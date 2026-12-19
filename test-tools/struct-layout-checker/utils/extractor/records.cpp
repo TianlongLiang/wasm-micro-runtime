@@ -6,43 +6,40 @@
 #include "facts.h"
 #include <functional>
 #include "clang/AST/Attr.h"
-#include "clang/AST/ParentMapContext.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/SourceManager.h"
 #include "llvm/ADT/SmallString.h"
 using namespace clang;
 namespace wamr {
-// RecursiveASTVisitor visits the operands of sizeof and every generic
-// association. Only an evaluated call can register a table or convert an
-// address. A variable-length array may still evaluate its size expression.
-bool
-unevaluated(ASTContext &ctx, const Expr *expression)
+// Variable-length array bounds can be evaluated even inside sizeof.
+const Stmt *
+evaluatedPart(ASTContext &ctx, const Stmt *stmt)
 {
-    auto node = DynTypedNode::create(*expression);
-    while (true) {
-        auto parents = ctx.getParents(node);
-        if (parents.size() != 1 || parents[0].get<FunctionDecl>())
-            return false;
-        const auto &parent = parents[0];
-        if (auto *trait = parent.get<UnaryExprOrTypeTraitExpr>()) {
+    while (stmt) {
+        if (auto *trait = dyn_cast<UnaryExprOrTypeTraitExpr>(stmt)) {
             if (trait->getKind() != UETT_SizeOf
                 || !trait->getTypeOfArgument()->isVariableArrayType())
-                return true;
+                return nullptr;
         }
-        if (auto *selection = parent.get<GenericSelectionExpr>())
-            if (!selection->isResultDependent()
-                && node.get<Expr>() != selection->getResultExpr())
-                return true;
-        if (auto *choice = parent.get<ChooseExpr>())
-            if (!choice->isConditionDependent()
-                && node.get<Expr>() != choice->getChosenSubExpr())
-                return true;
-        if (auto *call = parent.get<CallExpr>())
+        if (auto *selection = dyn_cast<GenericSelectionExpr>(stmt)) {
+            if (selection->isResultDependent())
+                break;
+            stmt = selection->getResultExpr();
+            continue;
+        }
+        if (auto *choice = dyn_cast<ChooseExpr>(stmt)) {
+            if (choice->isConditionDependent())
+                break;
+            stmt = choice->getChosenSubExpr();
+            continue;
+        }
+        if (auto *call = dyn_cast<CallExpr>(stmt))
             if (call->isUnevaluatedBuiltinCall(ctx))
-                return true;
-        node = parent;
+                return nullptr;
+        break;
     }
+    return stmt;
 }
 
 std::string
