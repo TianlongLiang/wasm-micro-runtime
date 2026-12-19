@@ -41,7 +41,7 @@ The script returns 1 only if a line says `CHANGED`. With GCC as the native compi
 | --- | --- | --- | --- |
 | V1 | [register_patch.c](native/register_patch.c) replaces one entry of the table returned by a getter before registering it. | `demo_app_port_get_name` is verified against the original wrapper. | `TABLE_DYNAMIC` leaves the affected import unverified. |
 | V2 | `port_submit` casts to a record and passes the result on as `const void *`. The service reads it with another layout. | Verified against the cast type. | `MEMORY_ROLE` stays unverified because the next parameter erases the type. |
-| V3 | [register_extern.c](native/register_extern.c) registers through a helper that is not in the database. | `MISSING_PROVIDER`, exit 1. | `PROVIDER_UNRESOLVED`, exit 2. |
+| V3 | [register_extern.c](native/register_extern.c) registers through a helper that is not in the database. | `MISSING_PROVIDER`, exit 1. | `PROVIDER_UNRESOLVED` for both the unresolved helper and the affected import, exit 2. |
 | V4 | The native selection contains no registration at all. | `MISSING_PROVIDER` for every import, exit 1. | Unverified, exit 2. |
 | V5 | `port_configure` casts to the service's copy of the record, whose enumerators use another prefix with the same values. | `LAYOUT_ENUM` mismatch. | Verified, with the `PRIVATE_RECORD_COPY` warning only. |
 | P1 | The native library is built with `-funsigned-char`, as on Arm and ARC targets. The shared record has a `char` array. | `LAYOUT_SIGNEDNESS` mismatch with no hint at the cause. | A dedicated finding, for example `CHAR_SIGNEDNESS`, that names the remedy. |

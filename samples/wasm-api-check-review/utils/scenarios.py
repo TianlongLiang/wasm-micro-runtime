@@ -96,7 +96,7 @@ SCENARIOS += [
     dict(id="V3", title="registration through a function outside the database",
          config="extern", field="demo_app_port_get_name",
          current=dict(status="mismatch", findings=[_f("mismatch", "MISSING_PROVIDER")]),
-         fixed=dict(status="unverified")),
+         fixed=dict(status="unverified", findings=[_f("unverified", "PROVIDER_UNRESOLVED")])),
     dict(id="V4", title="native selection without any registration", config="no-registration",
          field="demo_app_port_get_name",
          current=dict(status="mismatch", findings=[_f("mismatch", "MISSING_PROVIDER")]),

@@ -135,6 +135,8 @@ Writes through a getter result and escapes to unproved helpers invalidate the un
 
 The checker can follow a full walk over a constant table, including a count assigned to an existing local and guards such as `count && !register(...)`. The failure path may log the module name and leave by returning failure, breaking or jumping to cleanup. Partial loops, modified operands and unknown getters remain unverified.
 
+An external registration helper receiving a table or getter result produces `PROVIDER_UNRESOLVED`. Include its definition in the native selection to establish forwarding.
+
 Keep native scalar parameters for `i` slots 32 bits wide for portable wrappers. Narrow arguments remain unverified outside the supported Linux x86-64 calling convention.
 
 A helper call can establish the representation of a buffer even in a dead branch or when its result is ignored. The checker does not prove that validation runs or succeeds before use.

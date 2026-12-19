@@ -31,7 +31,8 @@ def _registrations(units, functions, tables, getters, findings):
                     # Passing a symbol table to an unrelated function can
                     # change it, even when that function has the same ABI.
                     mark_dynamic(unit, call["table"], call["getter"])
-                    if not fn and (call["table"] or call["function"] == "<indirect>"):
+                    if not fn and (call["table"] or call["getter"]
+                                   or call["function"] == "<indirect>"):
                         findings.append(finding("unverified", "PROVIDER_UNRESOLVED",
                                                 f"unresolved helper {call['function']}",
                                                 location=call["location"]))

@@ -245,7 +245,7 @@ if (!sdk_register_module("port", natives, count))
 
 With a named table, this gives `PROVIDER_UNRESOLVED`. With a table from a getter, the call is dropped without a finding, because `_registrations` in `bindings.py` checks only `call["table"]`. The registrations then count as complete, and every import of the module becomes `MISSING_PROVIDER`, exit 1.
 
-**Fix.** Report `PROVIDER_UNRESOLVED` for an unresolved helper whenever it receives a table or a getter result.
+**Implemented.** An external registration helper receiving a table or getter result produces `PROVIDER_UNRESOLVED`. Include its definition in the native selection to establish forwarding.
 
 #### V4. A native selection without registrations gives exit 1
 

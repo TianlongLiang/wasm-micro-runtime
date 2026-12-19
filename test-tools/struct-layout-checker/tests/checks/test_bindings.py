@@ -174,3 +174,16 @@ def test_function_pointer_registration_does_not_establish_a_provider(tmp_path):
     """).replace('wasm_runtime_register_natives("sensor"', 'reg("sensor"')
     rows, errors = providers([extract(tmp_path, text)])
     assert not rows and "PROVIDER_UNRESOLVED" in {e["code"] for e in errors}
+
+
+def test_external_helper_receiving_getter_result_is_unresolved(tmp_path):
+    from ..ast_helpers import extract
+    source = GETTER_CALL.replace("ACTION", "").replace(
+        'wasm_runtime_register_natives("sensor"', 'sdk_register("sensor"'
+    )
+    for table in ("p", "pointer()", "api"):
+        text = source.replace('"sensor", p, count', f'"sensor", {table}, count')
+        text = text.replace("void start", "extern int sdk_register(const char *, NativeSymbol *, unsigned);\nvoid start")
+        rows, errors = providers([extract(tmp_path, text)])
+        assert not rows
+        assert [e["code"] for e in errors] == ["PROVIDER_UNRESOLVED"]
