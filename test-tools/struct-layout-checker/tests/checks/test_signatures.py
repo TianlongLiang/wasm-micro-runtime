@@ -265,3 +265,24 @@ def test_unsigned_byte_cannot_establish_a_boolean_contract():
     assert "WRAPPER_NARROW" in codes(check_wrapper(reg, imp))
     imp["guest"]["params"] = [native]
     assert not check_wrapper(reg, imp)
+
+
+def test_unknown_signature_retains_environment_and_arity_findings():
+    reg = registration(None, [integer(), integer(8)])
+    reg["signature_state"] = "unresolved"
+    imp = {"params": ["i32", "f32"], "results": ["i32"]}
+    issues = check_wrapper(reg, imp)
+    assert {(f["code"], f["path"]) for f in issues if f["status"] == "mismatch"} == {
+        ("WRAPPER_ENV", "environment"), ("WRAPPER_TYPE", "param"), ("WRAPPER_TYPE", "param[0]")
+    }
+    assert codes(check_wrapper(reg)) == {"SIGNATURE_UNRESOLVED", "WRAPPER_ENV"}
+
+
+def test_unknown_signature_cannot_assume_pointer_or_reference_conversion():
+    reg = registration(None, [pointer("wasm_exec_env_t"), pointer(), integer(8)], integer(8))
+    reg["signature_state"] = "unresolved"
+    imp = {"params": ["i32", "externref"], "results": ["externref"]}
+    issues = check_wrapper(reg, imp)
+    assert [(f["status"], f["code"]) for f in issues] == [
+        ("unverified", "SIGNATURE_UNRESOLVED")
+    ]

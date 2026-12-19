@@ -149,3 +149,33 @@ def test_ambiguous_or_deep_waiver_input_is_rejected(tmp_path, invalid):
     assert report["exit_code"] == 2
     assert not report["waived"]
     assert any(f["code"] == "WAIVER_INVALID" for f in report["findings"])
+
+
+@pytest.mark.parametrize("parameter,result,expected", [
+    ("int", "int", 0),
+    ("long long", "int", 1),
+    ("int", "double", 1),
+])
+def test_unknown_signature_waiver_keeps_linked_numeric_checks(tmp_path, parameter, result, expected):
+    guest = tmp_path / "guest.c"
+    guest.write_text("extern int api(int); int run(void) { return api(1); }")
+    (tmp_path / "native.c").write_text(f"""
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {{const char *symbol; void *func_ptr;
+    const char *signature; void *attachment;}} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+extern const char signature[];
+static {result} wrap(wasm_exec_env_t env, {parameter} x) {{ return x; }}
+static NativeSymbol table[] = {{{{"api", wrap, signature, 0}}}};
+void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
+""")
+    build_guest(guest, tmp_path, "wasm32")
+    build_native(tmp_path)
+    original = invoke(tmp_path)
+    rule = {"import": "env.api", "code": "SIGNATURE_UNRESOLVED",
+            "path": "", "reason": "Reviewed signature in another build unit"}
+    report = _with_waivers(tmp_path, [rule])
+    assert report["exit_code"] == expected
+    assert original["exit_code"] == (expected or 2)
+    assert [f["code"] for f in report["waived"]] == ["SIGNATURE_UNRESOLVED"]
+    assert [f["code"] for f in report["findings"]] == (["WRAPPER_TYPE"] if expected else [])

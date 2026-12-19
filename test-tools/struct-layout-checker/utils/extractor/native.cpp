@@ -1376,7 +1376,8 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                     item["signature_state"] =
                         text.empty() ? "empty" : "present";
                 }
-                else if (signature->isNullPointerConstant(
+                else if (isa<ImplicitValueInitExpr>(signature)
+                         || signature->isNullPointerConstant(
                              ctx, Expr::NPC_ValueDependentIsNotNull)) {
                     item["signature_state"] = "null";
                 }

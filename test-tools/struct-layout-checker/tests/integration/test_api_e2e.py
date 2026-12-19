@@ -344,3 +344,28 @@ void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
     if shadow:
         assert any(f["code"] == "LAYOUT_EVIDENCE" and "scope" in f["message"]
                    for f in report["findings"])
+
+
+@pytest.mark.parametrize("row", ['"api", wrap', '.symbol="api", .func_ptr=wrap',
+                                 '"api", wrap, 0, 0'])
+@pytest.mark.parametrize("parameter,expected", [("int", 0), ("long long", 1)])
+def test_omitted_signature_has_the_same_scalar_abi_as_null(tmp_path, row, parameter, expected):
+    from .cli_helpers import build_guest, build_native
+
+    guest = tmp_path / "guest.c"
+    guest.write_text("extern int api(int); int run(void) { return api(1); }")
+    (tmp_path / "native.c").write_text(f"""
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {{const char *symbol; void *func_ptr;
+    const char *signature; void *attachment;}} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+static int wrap(wasm_exec_env_t env, {parameter} x) {{ return x; }}
+static NativeSymbol table[] = {{{{{row}}}}};
+void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
+""")
+    build_guest(guest, tmp_path, "wasm32")
+    build_native(tmp_path)
+    assert invoke(tmp_path)["exit_code"] == expected
+    lint = invoke(tmp_path, "lint")
+    assert lint["exit_code"] == 2
+    assert [f["code"] for f in lint["findings"]] == ["MISSING_SIGNATURE"]

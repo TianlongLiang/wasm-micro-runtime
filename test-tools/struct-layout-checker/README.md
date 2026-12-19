@@ -149,6 +149,8 @@ Missing native feature settings and unsupported GC references leave the native r
 
 ### Registration evidence
 
+C initializes an omitted `NativeSymbol.signature` to a null pointer. A linked check can use the direct scalar ABI in that case. An expression whose value is unknown gives `SIGNATURE_UNRESOLVED`. The checker still checks the environment, arity and independent numeric slots, so a waiver for the unknown signature cannot suppress a proven mismatch.
+
 Registrations in local initializers inherit the surrounding branch or loop. A count guard must test the value passed to WAMR through conversions that preserve the count. Negation and narrowing cannot establish a positive count.
 
 Calls inside fixed-size `sizeof` operands, unselected `_Generic` or `__builtin_choose_expr` branches, and unevaluated builtin arguments cannot establish a registration, an address translation or a bypass of a guest facade. Variable-length array bounds can still evaluate calls. General branch reachability is outside this check.

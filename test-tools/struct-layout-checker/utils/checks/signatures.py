@@ -176,8 +176,12 @@ def check_wrapper(registration, import_=None):
         rows.append(finding("unverified", "WRAPPER_MISSING", "registered function declaration is unresolved"))
     elif not function["defined"]:
         rows.append(finding("unverified", "WRAPPER_DEFINITION", "registered wrapper definition is outside the extracted build inputs"))
-    if reg.get("signature_state") == "unresolved":
-        return rows + [finding("unverified", "SIGNATURE_UNRESOLVED", "signature expression is unresolved and cannot be treated as NULL")]
+    unresolved = reg.get("signature_state") == "unresolved"
+    if unresolved:
+        # No conversion code can change the arity or a numeric slot's width.
+        # Keep those independent checks active even if this finding is waived.
+        rows.append(finding("unverified", "SIGNATURE_UNRESOLVED",
+                            "signature expression is unresolved and cannot be treated as NULL"))
     features = reg.get("features", {})
     # Uncertain reference representation cannot excuse an invalid signature,
     # a numeric import in a reference slot or an unrelated wrapper mismatch.
@@ -218,6 +222,8 @@ def check_wrapper(registration, import_=None):
     present = shape["state"] == "present"
     expected = shape if present else import_
     if expected is None:
+        if unresolved:
+            return rows
         return rows + [finding("unverified", "MISSING_SIGNATURE", "no signature or linked guest type supplies the call shape")]
     if len(native_params) != len(expected["params"]):
         rows.append(finding("mismatch", "WRAPPER_TYPE", f"native arity expected {len(expected['params'])}, found {len(native_params)}", path="param"))
@@ -225,9 +231,12 @@ def check_wrapper(registration, import_=None):
     codes = shape["codes"] if present else [None] * len(expected["params"])
     guest = ((import_ or {}).get("guest") or {}).get("params", [])
     for index, (type_, wasm_type, code) in enumerate(zip(native_params, expected["params"], codes)):
-        if uncertain_refs and code == "r":
+        if (uncertain_refs and code == "r") or (unresolved and wasm_type == "externref"):
             continue
+        if unresolved and wasm_type == "i32" and type_.get("kind") == "pointer":
+            continue  # A conversion might apply. Its signature is unknown.
         rows.extend(_check_parameter(type_, wasm_type, code, pointer_size, reg, index, guest))
-    if not (uncertain_refs and shape["result_code"] == "r"):
+    if not ((uncertain_refs and shape["result_code"] == "r")
+            or (unresolved and expected["results"] == ["externref"])):
         rows.extend(_check_result(result, expected["results"], shape["result_code"], pointer_size))
     return rows
