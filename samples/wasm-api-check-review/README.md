@@ -1,6 +1,6 @@
 # Reproduce the checker review items
 
-This dummy SDK exercises the items from the [checker review](../../PR_REVIEW.md#review-of-the-squashed-branch). Guest applications call a native "port" module through typed facades. The native library is compiled in several configurations, and each configuration models one pattern found in a real embedded code base. The runner builds everything, runs the [checker](../../test-tools/struct-layout-checker/README.md) and compares each result with the behavior described in the review. The checker is a build-time static analysis tool, so no application code runs. All names are invented for this sample.
+This dummy SDK exercises the items from the [checker review](../../PR_REVIEW.md#review-of-the-squashed-branch) and from the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes). Guest applications call a native "port" module through typed facades. The native library is compiled in several configurations, and each configuration models one pattern found in a real embedded code base. The runner builds everything, runs the [checker](../../test-tools/struct-layout-checker/README.md) and compares each result with the behavior described in the review. The checker is a build-time static analysis tool, so no application code runs. All names are invented for this sample.
 
 | Path | Purpose |
 | --- | --- |
@@ -15,6 +15,8 @@ This dummy SDK exercises the items from the [checker review](../../PR_REVIEW.md#
 | [native/svc_types.h](native/svc_types.h) | The service's own copies of the shared types. |
 | [native/svc_wide.c](native/svc_wide.c) | A service file built with another definition of a shared record. |
 | [native/register_*.c](native/) | One registration style per file. [register_direct.c](native/register_direct.c) is the plain form. |
+| [native/register_project.c](native/register_project.c) | Follow-up: runtime setup in the style of an embedded host, with one selector per registration item. [lookup_bsearch.c](native/lookup_bsearch.c) and [register_partial.c](native/register_partial.c) belong to C20 and C25. |
+| [native/port_more.c](native/port_more.c) | Follow-up: the wrappers of a second module, "more". [register_more.c](native/register_more.c) registers it, [more_api.h](guest/include/more_api.h) declares its guest side and [app_more.c](guest/apps/app_more.c) calls all eight imports. |
 
 ## Run
 
@@ -26,6 +28,8 @@ python3 run.py --wasi-cc /opt/wasi-sdk/bin/clang --native-cc clang-18
 ```
 
 Add `--ccac /path/to/ccac` to include the two scenarios that need a licensed MetaWare compiler. Add `-v` to print every checker report. Use `--build DIR` to select another build directory. Set `WAMR_API_EXTRACTOR` to test another extractor build.
+
+Add `--followup` to run the scenarios of the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) in place of the default set. See [Follow-up items](#follow-up-items).
 
 Each line starts with a state from the table below.
 
@@ -77,3 +81,29 @@ Incomplete registrations set each linked import's JSON `provider_complete` flag 
 | P6 | The native commands contain `-Wa,--fatal-warnings`. | `INPUT`, exit 2. | Lint passes. |
 
 The [review](../../PR_REVIEW.md#review-of-the-squashed-branch) explains the cause of each item and proposes a fix. It also lists items without a scenario here.
+
+## Follow-up items
+
+`python3 run.py --followup` runs the scenarios of the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes), which looked at commit `f5486b1c6`. The states are the same as above. At that commit a run prints 21 `REPRODUCED` and 13 `OK` lines with Clang 18 or GCC 13 as the native compiler. The default run and its integration test are unchanged by this set.
+
+The two P7 scenarios use the licensed compiler when `--ccac` is given. Otherwise the runner writes a stand-in driver named `ccac` into the build directory. The stand-in drops the `-H` options and compiles for a 32-bit host, which is enough to exercise the replay of `ccac` commands. The scenarios are skipped when the native compiler cannot build with `-m32`.
+
+| ID | Configuration | Result at `f5486b1c6` | Required result |
+| --- | --- | --- | --- |
+| V19 | `more_control` in [port_more.c](native/port_more.c) casts its buffer to check one field and then passes it to a variadic function that is not a logging call. | Verified. | Unverified. Three controls keep their results: a log call, and the deferred logging macro of [helper.c](native/helper.c) (`-DDEMO_LOG_DEFERRED`) before a private record and a record array. |
+| V20 | `more_pull` fills its typed output with `memcpy` from a record with another layout. | Verified. | A mismatch or unverified. |
+| V21 | `more_swap` uses a private copy with the guest's two field names in the other order. | `LAYOUT_PRIVATE_FIELD` unverified, which a waiver can accept. | A mismatch. |
+| V22 | `more_level` uses a private copy that stores the enum as `int`. | `LAYOUT_TYPE` mismatch. | No mismatch, as with `uint32_t` in the control. |
+| V23 | `more_sequence` translates the shared record of [more_types.h](shared/more_types.h) into a private one and copies the member array with `memcpy` into an array whose elements have another layout. | Verified. | A mismatch or unverified. Verified when the element layouts agree, as in the control. |
+| C20 | [lookup_bsearch.c](native/lookup_bsearch.c) searches a table with `bsearch`. The C library declares it without a body in this build. | `PROVIDER_UNRESOLVED`, exit 2. | Lint passes, as with the linear search in the control. |
+| C21 | [register_project.c](native/register_project.c) with `-DDEMO_LOOKUP_ROWS`: the lookup calls each getter through the module table. | `PROVIDER_UNRESOLVED`, exit 2. | Lint passes, as with direct getter calls in the control. |
+| C22 | `-DDEMO_LOG_BREAK`: the logging macro leaves its own `do { } while (0)` with `break` and is used before the registration loop. A second scenario combines C20, C21 and C22. | `PROVIDER_DYNAMIC`, no providers. | Lint passes with 17 providers. |
+| C23 | `-DDEMO_INIT_CHECK`: `if (!demo_board_init()) return false;` precedes the registrations. | `PROVIDER_DYNAMIC`, no providers. | Lint passes. |
+| C24 | `more_copy` copies bytes through a helper that uses `char` pointers. | `MEMORY_ROLE` unverified. | Verified, as with `memcpy` in the wrapper. |
+| C25 | [register_partial.c](native/register_partial.c) registers "status" plainly and "port" with a count that is known only at run time. [app_status.c](guest/apps/app_status.c) imports one "status" function. | Unverified with `PROVIDER_UNRESOLVED`. | Verified. The unresolved registration names another module. |
+| C26 | `more_load` copies its erased input into a local record. `more_fill` fills its erased output from a local record with another layout. | `MEMORY_ROLE` unverified for both. | Verified for `more_load`. A mismatch for `more_fill`. |
+| C27 | Four more shapes in [register_project.c](native/register_project.c): a lookup that names the row first (`-DDEMO_READER_ROW`) or walks the table with its parameter (`-DDEMO_READER_WALK`), and a loop with a trace line through the statement macro (`-DDEMO_LOOP_TRACE`) or with `continue` for an empty table (`-DDEMO_LOOP_SKIP`). | `TABLE_DYNAMIC` or `PROVIDER_DYNAMIC`, no providers. | Lint passes. |
+| P7 | The `ccac` commands contain `-HL -Hnosdata -Hoff=Stackcheck_alloca -Hnocrt -Hnoarcexlib -Hld_cycles=1`. A second scenario adds C20, C21 and C22. | `INPUT`, exit 2. | Lint passes. |
+| P8 | The native commands contain `-Wp,-MD,deps.d`. | `INPUT`, exit 2. | Lint passes. |
+
+The [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) explains the cause of each item and proposes a fix.

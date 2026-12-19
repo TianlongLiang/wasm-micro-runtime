@@ -2,7 +2,7 @@
 
 The [checker](test-tools/struct-layout-checker/README.md) tests whether a linked wasm32 module and its WAMR host agree on the C interface they share. A guest record pointer becomes an `i32` offset in Wasm. WAMR can translate that offset to a native address, but the wrapper still reads the bytes according to the native compiler’s layout. The checker verifies both the call boundary and the data representation.
 
-[Build pipeline](#build-pipeline) · [Running the checker](#running-the-checker) · [Reading results](#reading-results) · [Scope and limits](#scope-and-limits) · [Potential enhancements](#potential-enhancements) · [Fixes following the review](#fixes-following-the-review) · [Review of the squashed branch](#review-of-the-squashed-branch)
+[Build pipeline](#build-pipeline) · [Running the checker](#running-the-checker) · [Reading results](#reading-results) · [Scope and limits](#scope-and-limits) · [Potential enhancements](#potential-enhancements) · [Review of the fixes](#review-of-the-fixes) · [Fixes following the review](#fixes-following-the-review) · [Review of the squashed branch](#review-of-the-squashed-branch)
 
 ## Build pipeline
 
@@ -210,6 +210,380 @@ These proposals describe possible extensions to the current implementation. Each
 | Invocation time budget | Add an optional deadline shared across compiler processes, extractor calls, probe retries and multiple apps. Keep the per-process limit available. | Run slow commands concurrently and force a probe retry. Preserve completed findings, report unfinished work and ensure a confirmed mismatch still determines the exit status. |
 | Compilation database diagnostics | Extend the existing database and entry diagnostics for malformed fields to identify unsupported launchers, problematic option operands and ambiguous multiple inputs by source and option. | Feed missing directories, non-string arguments, compiler launchers, incomplete option pairs, forced includes and multiple sources. Require a stable JSON input error and exit 2 for unsupported entries. Keep valid operands paired with their options. |
 | Compiler launchers and response files | Support recognized `ccache` and `sccache` launchers and expand trusted response files using the build driver’s quoting and path conventions. Apply the normal option checks to the expanded command. | Compare with direct commands for spaced paths, quoted definitions, nested files, missing inputs, cycles, multiple sources and output flags. Unsupported or ambiguous expansions should give an input error before compiler execution. |
+
+## Review of the fixes
+
+This section reviews commit `f5486b1c6` on `dev/wamr-api-checker`, 18 commits on top of upstream `e14f74585`. It covers the five commits that are summarized under [Fixes following the review](#fixes-following-the-review). They answer the [review of the squashed branch](#review-of-the-squashed-branch), whose items were V7–V18, C12–C19, P5 and P6. New items continue that numbering. V items are wrong verdicts, C items are coverage gaps and P items concern the replay of build commands. Every example uses invented names. The [review sample](samples/wasm-api-check-review/README.md#follow-up-items) reproduces each new item with `python3 run.py --followup`.
+
+The checker is a build-time static analysis tool. It compares the C declarations and the compiler layouts that a guest module and its host use for the same imported functions. Every item below is about the accuracy or the coverage of that comparison on ordinary C code. The review does not analyze runtime behavior, and the sample runs no application code. The [terms](#terms) of the earlier review apply.
+
+[Verdict](#verdict-on-the-fixes) · [Earlier items](#status-of-items-v7-to-p6) · [Project evaluation](#second-evaluation-on-the-embedded-project) · [New items](#items-of-this-round) · [Blocking items](#blocking-items) · [Results to correct](#results-to-correct) · [Further coverage](#further-coverage) · [Before product use](#before-product-use) · [How it was checked](#how-the-fixes-were-checked)
+
+### Verdict on the fixes
+
+The fixes are substantial, and they are correct for the code they were tested on. All 34 scenarios of the sample print `FIXED`, including the two that need the licensed `ccac`. The test suite grew from 940 to 1,241 tests and passes. In nine further registration shapes that this review tried, the checker never picked the wrong wrapper. The findings now name the statement, the helper or the caller that stopped a proof.
+
+The branch is still not ready to gate the product build. On the evaluated project it again verifies nothing, for four reasons that no test of the branch covers.
+
+1. **The replay rejects the project's compiler options (P7).** The fix for P5 accepts one `ccac -H` option. The project's commands contain seven others, such as `-HL` and `-Hnosdata`, which select the target and write no file. The run stops with `INPUT` after five seconds.
+2. **The runtime's own lookup makes every registration incomplete (C20).** WAMR resolves an import with `bsearch` over a registered table. Where the C library declares `bsearch` without an inline body, the checker now treats this call as an unknown user of the table. Optimized glibc builds supply an inline body, so the tests of the branch pass. A Debug build of the WAMR Linux runner already shows the finding.
+3. **Two shapes of the project's setup code are not recognized (C21 and C22).** The lookup function calls each module getter through the module table, and the RTOS logging macro contains `break` statements that leave its own `do { } while (0)`.
+4. **One unresolved registration now makes every import unverified (C25).** This is the cautious reading of an incomplete registration list. It also turns each gap above into the loss of all results, including the layout differences that the checker has measured.
+
+With scratch patches for P7, C20, C21 and C22 the checker gives the useful result of the earlier review again: 160 providers, 245 of 287 imports verified, and the 12 real differences reported. The fixes also changed three results for the worse (C24, V19 and V21) and left two earlier items partly open (V12 as V20, V17 as V22). One more wrong verdict of the same family as V12 occurs in a wrapper style that the evaluated project uses (V23).
+
+Recommended order of work:
+
+1. P7, C20, C21 and C22. They block the evaluated project.
+2. C25 and C23, so that one gap no longer removes every result.
+3. C24 and V19–V23.
+4. C26, C27 and P8.
+
+### Status of items V7 to P6
+
+| Items | Status | Remaining |
+| --- | --- | --- |
+| V7–V11, V15 | Fixed. The tracking of tables is now based on types. | The rule for earlier exits is stricter than needed (C23). |
+| V12 | Fixed when the parameter is the source of the copy. | Not when it is the destination (V20) or when a member is copied (V23). The rule also marks plain byte copies (C24). |
+| V13, V14, V16, V18 | Fixed, including V16 with `ccac`. | |
+| V17 | Fixed for an extra enumerator, an unsigned integer in place of an enum and renamed fields. | Exchanged field names are downgraded too (V21). A signed integer in place of an enum is still a mismatch (V22). |
+| C12 | Fixed for a lookup that indexes its parameter. | Other forms of the lookup (C21 and C27). |
+| C13 | Fixed. The walk has no depth limit. | A `break` inside the macro (C22). |
+| C14 | Fixed, also for the logging macro of the evaluated project. | The rule covers every variadic call, not only logging (V19). |
+| C15, C16, C17, C19 | Fixed. | A copy through a local record is a related gap (C26). |
+| C18 | Fixed for a call before the getter. | A statement macro before the getter (C27). |
+| P5 | Fixed for the listed options. | The rule for `ccac` rejects ordinary target options (P7). |
+| P6 | Fixed for seven assembler switches. | Other forwarded options still stop the run (P8). |
+| Other observations | Addressed: the `provider_complete` flag, the locations in findings, the measurement objects under LTO and LLVM output, the hint for a `bool` result and the documentation. | The effect of `provider_complete` is too wide (C25). |
+
+### Second evaluation on the embedded project
+
+The setup is that of the [earlier evaluation](#evaluation-on-an-embedded-project): an RTOS host built with `ccac`, 54 C units in the native target, 19 guest apps and 287 linked imports. Sources and release commands were unchanged. The scratch patches were applied to a copy of the checker outside the repository.
+
+| Run | Providers | Verified | Mismatch | Unverified | Exit | Time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lint` or `check`, reviewed commit | | | | | 2 | 0:05 |
+| `check`, scratch patch for P7 | 54 | 0 | 0 | 287 | 2 | 1:31 |
+| `lint`, scratch patches for P7, C20, C21 and C22 | 160 | | | | 2 | 1:52 |
+| `check`, the same patches | 160 | 245 | 12 | 30 | 1 | 2:38 |
+| The same with one waiver | 160 | 245 | 12 | 11 and 19 waived | 1 | 2:40 |
+
+The first run ends with `INPUT`, "cannot replay compiler option". The second run reports `PROVIDER_UNRESOLVED` at the `bsearch` call of the runtime and at the getter call of the lookup function, and `PROVIDER_DYNAMIC` for each of the eight rows of the registration loop. Every import is then unverified with "incomplete registrations prevent provider lookup". The third run leaves only the eight `WRAPPER_NARROW` findings.
+
+The fourth run matches the result that the earlier review obtained with its scratch patches, with one exception. `env.memcpy` was verified and is now `MEMORY_ROLE` unverified in the one app that imports it (C24). The finding for the import that is called without its typed facade now names the calling function and its location. Peak memory use is unchanged at 656 MB. Run times vary with the load of the machine. Measured back to back, `lint` takes 110 s with the earlier version and 107 s with this one.
+
+One verified import of the project deserves a note. Its wrapper translates the shared record into a private one, and it copies three member arrays with `memcpy` into arrays of a private element type. The checker compares the shared record only. The two element types agree today, which another import happens to confirm, but nothing compares them for this wrapper (V23).
+
+### Items of this round
+
+| ID | Summary | Effect | Scenario |
+| --- | --- | --- | --- |
+| [P7](#p7-target-options-of-ccac-are-rejected) | Target options of `ccac` are rejected. | Input error. Stops the evaluated project. | `ccac-target`, `ccac-combined` |
+| [C20](#c20-a-binary-search-in-the-runtimes-own-lookup) | Binary search in the runtime's own lookup. | Registrations incomplete. Stops the evaluated project. | `search` |
+| [C21](#c21-a-getter-called-through-the-module-table-outside-the-loop) | Getter called through the module table outside the loop. | Registrations incomplete. Stops the evaluated project. | `lookup-rows` |
+| [C22](#c22-a-break-inside-a-statement-macro) | `break` inside a statement macro before a registration. | No providers. Stops the evaluated project. | `log-break`, `combined` |
+| [C25](#c25-one-unresolved-registration-makes-every-import-unverified) | One unresolved registration makes every import unverified. | No results while any gap remains. | `partial` |
+| [C24](#c24-bytes-copied-through-a-helper) | Bytes copied through a helper. | Unverified. Was verified. | `more` |
+| [V19](#v19-a-variadic-function-that-uses-the-pointee) | Variadic function that uses the pointee. | Verified. Was unverified. | `more` |
+| [V20](#v20-a-typed-parameter-as-the-destination-of-a-copy) | Typed parameter as the destination of a copy. | Verified. | `more` |
+| [V21](#v21-a-private-copy-with-exchanged-field-names) | Private copy with exchanged field names. | Unverified and waivable. Was a mismatch. | `more` |
+| [V22](#v22-a-private-copy-that-stores-an-enum-as-int) | Private copy that stores an enum as `int`. | False mismatch. | `more` |
+| [V23](#v23-a-member-array-copied-into-another-element-layout) | Member array copied into another element layout. | Verified. | `more` |
+| [C23](#c23-a-failed-initialization-check-before-the-registrations) | Failed initialization check before the registrations. | No providers. | `init-check` |
+| [C26](#c26-a-copy-through-a-local-record) | Copy through a local record. | Unverified. | `more` |
+| [C27](#c27-further-shapes) | Further shapes of lookups, loops and initializers. | No providers. | `reader-*`, `loop-*` |
+| [P8](#p8-forwarded-options-outside-the-built-in-lists) | Forwarded options outside the built-in lists. | Input error. | `wp-deps` |
+
+### Blocking items
+
+#### P7: target options of ccac are rejected
+
+```sh
+ccac -HL -Hnosdata -Hoff=Stackcheck_alloca -Hnocrt -Hnoarcexlib -Hno_default_include -Hld_cycles=1 -Hnocopyr -c port.c -o port.o
+```
+
+The earlier review asked for a list of `-H` options that write no files. `ccac_flags` in [commands.py](test-tools/struct-layout-checker/utils/compiler/commands.py) strips `-Humake` and `-Hmake`, keeps `-Hnocopyr` and stops on every other `-H` option. The options above select the byte order, the small-data model, the default include paths and the libraries. None of them writes a file. Several change the preprocessing or the layout, so they must reach the compiler during replay.
+
+**Fix.** Pass `-H` options through by default. Strip the ones that only request dependency output (`-Humake`, `-Hmake`, `-Hdepend=`, `-Hmakeof=`). Stop only on the ones known to write other files (`-Hkeepasm`, `-Hkeeptmp`, `-Hbatch=`). If a list of accepted options is kept, start it with the options above and let the user extend it (P8). Test with a complete command line of a real build. The stand-in driver of the sample shows how to do this without the licensed compiler.
+
+#### C20: a binary search in the runtime's own lookup
+
+```c
+void *demo_resolve(NativeSymbol *natives, uint32_t count, const char *name)
+{
+    NativeSymbol key = { 0 };
+    const NativeSymbol *found;
+
+    key.symbol = name;
+    found = bsearch(&key, natives, count, sizeof(NativeSymbol), demo_symbol_cmp);
+    return found ? found->func_ptr : NULL;
+}
+```
+
+`lookup_symbol` in WAMR's [wasm_native.c](core/iwasm/common/wasm_native.c) has this form. Since the fix for V15, a `NativeSymbol` pointer that reaches a function without a body makes the registrations incomplete (`symbolConsumers` in [native.cpp](test-tools/struct-layout-checker/utils/extractor/native.cpp), "unresolved symbol table consumer" in [bindings.py](test-tools/struct-layout-checker/utils/checks/bindings.py)). The `qsort` call in `register_natives` is exempted by name. The `bsearch` call is not. glibc defines `bsearch` inline when the build optimizes, so the call has a body in the tests of the branch. Without optimization, or with another C library, it has none.
+
+The WAMR sources reproduce this without the sample. The Release configuration passes with 240 providers. The Debug configuration gives `PROVIDER_UNRESOLVED` at `wasm_native.c:191` and exit 2.
+
+```sh
+cmake -S product-mini/platforms/linux -B /tmp/iwasm-debug -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_C_COMPILER=clang-18 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DWAMR_BUILD_SIMD=0
+python3 test-tools/struct-layout-checker/main.py lint --native-db /tmp/iwasm-debug
+```
+
+**Fix.** Treat `bsearch` as a reader of its array argument. Treat its result as another name for that array, so that a write through the result still makes the table dynamic. Add the Debug configuration of the Linux runner to the tests.
+
+#### C21: a getter called through the module table outside the loop
+
+```c
+bool demo_has_native(const char *module, const char *name)
+{
+    NativeSymbol *natives;
+    uint32_t count;
+
+    for (uint32_t i = 0; i < MOD_NUM; i++) {
+        if (strcmp(module, modules[i].name) != 0)
+            continue;
+        count = modules[i].get_natives(&natives);
+        if (demo_native_listed(name, natives, count))
+            return true;
+    }
+    return false;
+}
+```
+
+The loop recognizer accepts `modules[i].get_natives(&natives)` inside the registration loop. In any other function the same call is an indirect call that receives a `NativeSymbol **`, and the checker reports "unresolved symbol table consumer <indirect>". The lookup of the evaluated project has this form. The earlier sample modeled that lookup with direct getter calls, so the fix for C12 was never tried on it.
+
+**Fix.** Resolve a call through a field of a constant global array of rows to the functions in that column, as `readRows` does for the loop. When each of them is a resolved getter, treat the call like a direct getter call. The rule of C12 then applies to the function that reads the table.
+
+#### C22: a break inside a statement macro
+
+```c
+#define DEMO_LOG_ERR(fmt, ...)          \
+    do {                                \
+        if (demo_log_level < 1) {       \
+            break;                      \
+        }                               \
+        demo_log(fmt, __VA_ARGS__);     \
+    } while (0)
+
+if (!wasm_runtime_full_init(&init_args)) {
+    DEMO_LOG_ERR("cannot start the runtime (%d)", 1);
+    return false;
+}
+for (uint32_t i = 0; i < MOD_NUM; i++) {
+    ...
+}
+```
+
+`priorTransfer` in [native.cpp](test-tools/struct-layout-checker/utils/extractor/native.cpp) makes a registration conditional when any `break` or `continue` precedes it in the function. The `break` above leaves only the macro's own `do { } while (0)`. With a plain call in place of the macro the same function passes. The logging macro of the evaluated project expands to four such `break` statements per use.
+
+**Fix.** Find the loop or `switch` that a `break` or `continue` belongs to. When that statement ends before the registration begins, ignore the jump.
+
+#### C25: one unresolved registration makes every import unverified
+
+```c
+count = get_status_natives(&natives);
+if (!wasm_runtime_register_natives("status", natives, count))
+    return false;
+count = get_port_natives(&natives);
+if (count > demo_port_limit())
+    count = demo_port_limit();
+return wasm_runtime_register_natives("port", natives, count);
+```
+
+The count of the "port" registration is unknown, which is correct. A guest that imports only `status.demo_app_status_get` is then unverified as well. `_check_import` in [audit.py](test-tools/struct-layout-checker/utils/audit.py) returns `PROVIDER_UNRESOLVED` for every import when any registration is unresolved, before the wrapper and layout checks run. WAMR compares the module name first when it resolves an import, so a registration under the name "port" cannot provide a "status" import.
+
+The second effect is the loss of measured results. In the second run of the evaluation the checker knows 54 providers and reports nothing about them. While any gap remains in a large code base, the user sees no layout difference at all.
+
+**Fix.** Keep the module name of an unresolved registration when it is a constant. Set `provider_complete` to false only for imports of that module, or for all imports when the module name is unknown. For an import that stays incomplete, still compare it with the provider found in the known tables and report each difference as an unverified finding that names this provider, so that an incomplete run shows what it has measured.
+
+### Results to correct
+
+#### C24: bytes copied through a helper
+
+```c
+static int demo_copy_bytes(void *dst, uint32_t dst_size, const void *src, uint32_t n)
+{
+    char *to = (char *)dst;
+    char *from = (char *)src;
+
+    if (!to || !from || n > dst_size)
+        return -1;
+    memcpy(to, from, n);
+    return 0;
+}
+
+int more_copy(wasm_exec_env_t exec_env, void *dst, const void *src, uint32_t size)
+{
+    if (!demo_buf_ok(exec_env, dst, size))
+        return -1;
+    return demo_copy_bytes(dst, size, src, size);
+}
+```
+
+Since the fix for V12, a `memcpy` whose two arguments have other pointee types marks the source parameter as reinterpreted (`copyCalls` in [memory.cpp](test-tools/struct-layout-checker/utils/extractor/memory.cpp)). Here the parameter is `const void *` and the destination is a `char *`, so the types differ, although only bytes are copied. The import is `MEMORY_ROLE` unverified with "The wrapper or its helper reinterprets a typed native pointer".
+
+WAMR's libc wrapper for `memcpy` copies through such a helper. A guest that imports `env.memcpy`, checked against the Release build of the Linux runner, was verified by the earlier version and gives exit 2 now.
+
+**Fix.** A copy to or from a character pointer or a `void` pointer carries no layout. Mark a reinterpretation only when both pointee types are records or scalars wider than one byte, and they differ.
+
+#### V19: a variadic function that uses the pointee
+
+```c
+int demo_device_control(int request, ...); /* like ioctl, not in the database */
+
+int more_control(wasm_exec_env_t exec_env, void *arg, uint32_t size)
+{
+    const demo_setup_t *setup = arg;
+
+    if (!arg || size != sizeof(*setup) || setup->id > 3)
+        return -1;
+    return demo_device_control(1, arg);
+}
+```
+
+Since the fix for C14, an argument in the variadic part of any direct call counts as a use of the pointer value only (`variadicValue` in [memory.cpp](test-tools/struct-layout-checker/utils/extractor/memory.cpp)). That is right for a logging call. A function like `ioctl` receives the bytes and reads them with a layout of its own. The import is verified against `demo_setup_t`. Before the fix it was unverified.
+
+The rule cannot simply be narrowed to functions with a printf `format` attribute. The logging macro of the evaluated project passes the pointer three times: to a variadic function with a literal format in a branch that is never taken, to an inline variadic function whose body only forwards its `va_list`, and to an empty function with the `format` attribute. `-DDEMO_LOG_DEFERRED` in the sample's [helper.c](samples/wasm-api-check-review/native/helper.c) models this macro. It is a control that must keep its result.
+
+**Fix.** Count a variadic argument as a value use only when the call is recognizably a logging call. One of the following is enough: the callee has a printf `format` attribute, the format argument is a string literal whose conversion for this argument is `%p`, the callee's body is in the selection and only forwards its `va_list`, or the user names the callee with a new option. Every other variadic call is an unknown use, as before the fix.
+
+#### V20: a typed parameter as the destination of a copy
+
+```c
+int more_pull(wasm_exec_env_t exec_env, demo_frame_info_t *out)
+{
+    svc_frame_v1_t frame = { 1, 2, 64 }; /* uint16_t frame, flags; uint32_t bytes */
+
+    memcpy(out, &frame, sizeof(frame));
+    return 0;
+}
+```
+
+The fix for V12 looks at the second argument of `memcpy` only. When the parameter is the first argument, the import is still verified, although the wrapper writes another layout into the guest's record.
+
+**Fix.** Apply the rule in both directions, with the exception of C24.
+
+#### V21: a private copy with exchanged field names
+
+```c
+typedef struct { uint32_t frame; uint32_t bytes; } demo_frame_info_t; /* shared */
+typedef struct { uint32_t bytes; uint32_t frame; } svc_swapped_t;     /* private copy */
+```
+
+Since the fix for V17, a field of a private copy whose name differs at the same offset and size gives `LAYOUT_PRIVATE_FIELD`, an unverified finding that a waiver can accept. That fits a renamed field. Here both names exist on both sides at exchanged offsets, which shows that the fields were reordered. The earlier version reported a mismatch.
+
+**Fix.** Downgrade a name difference only when the native name does not occur among the guest's fields and the guest name does not occur among the native ones. Otherwise report the `LAYOUT_FIELD` mismatch.
+
+#### V22: a private copy that stores an enum as int
+
+```c
+typedef struct { uint32_t id; demo_port_speed_t speed; } demo_port_cfg_t; /* shared */
+typedef struct { uint32_t id; int speed; } svc_port_level_t;              /* private copy */
+```
+
+`compare_type` in [compare.py](test-tools/struct-layout-checker/utils/checks/compare.py) downgrades an enum against an integer only when width and signedness agree. Clang and GCC give an enum without negative enumerators an unsigned type, so `uint32_t` gives `LAYOUT_PRIVATE_TYPE` and `int` gives a `LAYOUT_TYPE` mismatch. `int` is the more common choice for such a field.
+
+**Fix.** For an enum against an integer of the same width in a private copy, ignore the signedness when both types can represent every enumerator value.
+
+#### V23: a member array copied into another element layout
+
+```c
+typedef struct { uint16_t reg; uint16_t value; } demo_op_t;      /* shared */
+typedef struct { uint32_t count; demo_op_t ops[4]; } demo_seq_t; /* shared */
+typedef struct { uint32_t reg; uint32_t value; } svc_op_t;       /* private */
+typedef struct { uint32_t count; svc_op_t ops[4]; } svc_seq_t;   /* private */
+
+int more_sequence(wasm_exec_env_t exec_env, void *seq, uint32_t size)
+{
+    const demo_seq_t *in = seq;
+    svc_seq_t out = { 0 };
+
+    if (!seq || size != sizeof(*in) || in->count > 4)
+        return -1;
+    out.count = in->count;
+    memcpy(out.ops, in->ops, in->count * sizeof(out.ops[0]));
+    return (int)out.ops[0].value;
+}
+```
+
+The wrapper casts to the shared record and translates it into the service's own record. Scalar fields are assigned one by one, which the compiler checks. The array is copied as bytes into elements of another type. The import is verified, because the checker compares `demo_seq_t` on both sides and does not look at the copy. The fixes for V12 and V20 consider only a copy of the parameter itself.
+
+**Fix.** Extend the copy rule to a member of the parameter's pointee. When `memcpy` copies between a member, or an array of members, and an object of another record type, compare the two element records like a private copy. Report a difference as a mismatch. The control of the sample, with equal element layouts, must stay verified.
+
+### Further coverage
+
+#### C23: a failed initialization check before the registrations
+
+```c
+bool demo_register_natives(void)
+{
+    if (!demo_board_init())
+        return false;
+    ...
+}
+```
+
+An earlier exit is accepted when it tests a registration call or shares a proved failure label. Every other check makes the later registrations conditional, here with `PROVIDER_DYNAMIC` and no providers. The same holds for `rc = demo_board_start(); if (rc != 0) return rc;`. V11 needed the strict rule for an exit that reports success. An exit that reports failure follows the assumption that the checker already makes for a failed registration: a setup function that fails leaves no registration state in use.
+
+**Fix.** Accept an earlier exit, whatever call it tests, when it reports failure: `return false`, a negative constant, the nonzero status that the condition has just tested, or a jump to a label that leads to one of these. Keep the current rule for every other exit.
+
+#### C26: a copy through a local record
+
+```c
+int more_load(wasm_exec_env_t exec_env, const void *in, uint32_t size)
+{
+    demo_frame_info_t frame;
+
+    if (size != sizeof(frame) || !demo_buf_ok(exec_env, in, size))
+        return -1;
+    memcpy(&frame, in, sizeof(frame));
+    return (int)frame.bytes;
+}
+```
+
+Copying a guest buffer into a local record is the usual way to read it on a target with alignment constraints. It is also the natural remedy for an alignment mismatch that the checker reports. The checker gives `MEMORY_ROLE` unverified for it, whether the local record has the guest's layout or another one. The opposite direction, `memcpy(out, &frame, sizeof(frame))` into an erased output, gives the same result.
+
+**Fix.** When one argument of `memcpy` is an erased parameter and the other is the address of a record object, use the type of that object as the observed type of the parameter, like a record cast. Compare it with the guest type. The sample expects "verified" for `more_load` and a mismatch for `more_fill`, which copies a record with another layout.
+
+#### C27: further shapes
+
+The first four have scenarios. The others were tried with scratch files.
+
+| Shape | Result | Proposed rule |
+| --- | --- | --- |
+| A lookup names the row first: `const NativeSymbol *row = &list[i];`. | `TABLE_DYNAMIC` | Follow a local pointer to const that is initialized from the parameter and never assigned. |
+| A lookup walks the table with its parameter: `for (; count; count--, list++)`. | `TABLE_DYNAMIC` | Incrementing the parameter changes the local pointer, not the table. |
+| A trace line through a statement macro precedes the getter call in the loop. | `PROVIDER_DYNAMIC` | Apply the rule of C22. A `do { } while (0)` always runs once. |
+| The loop skips an empty table: `if (!count) continue;`. | `PROVIDER_DYNAMIC` | Treat it like the `count &&` guard. |
+| A helper in the same file fills in the `RuntimeInitArgs` before `wasm_runtime_full_init`. | `PROVIDER_DYNAMIC` | The initializer registers nothing when no code in the selection assigns its three registration fields. |
+| The `RuntimeInitArgs` object has static storage. | `PROVIDER_DYNAMIC` | The same rule. |
+| A guard against repeated setup returns early: `if (registered) return true;`. | `PROVIDER_DYNAMIC` | Accept a flag that is set only after the test in the same function. |
+| The only cast goes through an integer type: `(const svc_job_t *)(uintptr_t)job_bytes`. | `MEMORY_ROLE` unverified | Follow the conversion back to a pointer as a cast of the parameter. |
+
+#### P8: forwarded options outside the built-in lists
+
+`-Wp,-MD,deps.d` gives `INPUT` and exit 2, as do `-Wp,-MMD,deps.d`, `-Wa,-I.`, `-Wa,--defsym,DEMO=1`, `-Wa,-mrelax-relocations=no` and `-Wa,--gdwarf-5`. `_assembler_flags` accepts seven switches and `_preprocessor_flags` accepts `-D`, `-U` and `-I`. Builds in the style of Kbuild request dependency files with `-Wp,-MD,file`. As with P7, every option outside a list ends the run without a result, and the user cannot extend a list.
+
+**Fix.** Strip `-Wp,-MD,file` and `-Wp,-MMD,file` like the plain dependency options. Add two options, for example `--replay-drop OPTION` and `--replay-keep OPTION`, that take precedence over the built-in lists, and name them in the `INPUT` message.
+
+### Before product use
+
+1. Fix P7, C20, C21 and C22. Then repeat the evaluation on the product build with the compiler release that the build uses. The evaluation here used an older release of the vendor compiler.
+2. Make the tests of the branch see these cases. Use a complete `ccac` command line with the stand-in driver, the Debug configuration of the Linux runner and the combined scenario of the sample. Add `--followup` to the integration test of the sample.
+3. Fix C25. A large code base will always contain some registration that the checker cannot resolve, and the checker should then report what it knows.
+4. Add the two replay options of P8. A list of accepted compiler options cannot be complete, and every miss is a full stop.
+5. Restore the three changed results (C24, V19 and V21) and close V20, V22 and V23.
+6. The project then has to fix the differences that the checker reports and to waive the reviewed unverified findings. Only after that can exit 2 gate the build. Exit 1 can gate it as soon as the real differences are fixed.
+
+### How the fixes were checked
+
+- Environment: x86-64 Linux, LLVM 18 for the extractor, wasi-sdk with Clang 21, host Clang 18 and GCC 13, and a licensed MetaWare `ccac`.
+- `python3 -m pytest -q tests` gives 1,241 passed and 1 skipped in about four minutes. The skipped test needs an Arm cross compiler.
+- The default run of the sample prints 34 `FIXED` and 10 `OK` lines with Clang 18 and `ccac`. The follow-up run prints 21 `REPRODUCED` and 13 `OK` lines with Clang 18, with GCC and with the licensed `ccac` in place of the stand-in driver.
+- With the scratch patches for P7, C20, C21 and C22, the follow-up run prints `FIXED` for the six scenarios of these items and no `CHANGED` line, and the default run still prints `FIXED` for every item. The patches are not part of this branch.
+- The integration test of the sample still passes with the added files.
+- Cases that gave correct results: a table entry written through `natives + 0`, a struct member, `memcpy`, a helper in another file, a `void *` name and a struct assignment; a count that refers to itself; a registering function that is called under a condition; two entry points that register the same name; a lookup in another file, a lookup that returns a field and a lookup with other parameter order; a loop bound written with `sizeof`; a private enum with exchanged values; a private copy with one more field; a cast to two record types.
 
 ## Fixes following the review
 

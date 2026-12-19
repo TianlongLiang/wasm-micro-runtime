@@ -7,14 +7,56 @@
 #include "demo_native.h"
 #include "svc_types.h"
 
+#ifdef DEMO_LOG_DEFERRED
+#include <stdarg.h>
+
+extern int demo_log_level;
+
+/* A deferred logging macro in the style of an RTOS. Tagged arguments go to
+ * an inline function that forwards them. A printf-style function that does
+ * nothing checks the format. */
+void demo_log_vcreate(int level, const char *fmt, va_list args);
+
+static inline void demo_log_create(int level, const char *fmt, ...)
+{
+    va_list args;
+
+    va_start(args, fmt);
+    demo_log_vcreate(level, fmt, args);
+    va_end(args);
+}
+
+static inline __attribute__((format(printf, 1, 2))) void
+demo_log_check(const char *fmt, ...)
+{
+    (void)fmt;
+}
+
+#define DEMO_LOG_ARG(x) _Generic((x), unsigned int : 2, default : 1), (x)
+#define DEMO_LOG_DEFER(fmt, a, b)                                     \
+    do {                                                              \
+        if (demo_log_level < 1) {                                     \
+            break;                                                    \
+        }                                                             \
+        demo_log_create(1, fmt, DEMO_LOG_ARG(a), DEMO_LOG_ARG(b), 0); \
+        if (0) {                                                      \
+            demo_log_check(fmt, a, b);                                \
+        }                                                             \
+    } while (0)
+#endif
+
 /* Wraps the runtime's check of a buffer argument and reports a failure. */
 bool demo_buf_ok(wasm_exec_env_t exec_env, const void *ptr, uint32_t size)
 {
     if (!ptr
         || !wasm_runtime_validate_native_addr(
             wasm_runtime_get_module_inst(exec_env), (void *)ptr, size)) {
-#ifdef DEMO_CONTROL
+#if defined(DEMO_CONTROL)
         demo_log("invalid buffer of %u bytes", size);
+#elif defined(DEMO_LOG_DEFERRED)
+        /* V19 control: the same message through the deferred macro. */
+        DEMO_LOG_DEFER("invalid buffer %p of %u bytes", ptr,
+                       (unsigned int)size);
 #else
         /* C14: the message prints the pointer. The pointee is not used. */
         demo_log("invalid buffer %p of %u bytes", ptr, size);

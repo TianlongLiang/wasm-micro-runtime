@@ -1,10 +1,11 @@
 """Run the checker on each configuration and compare with the reviewed behavior."""
 
 import json
+import shlex
 import subprocess
 import sys
 
-from .build import ROOT, guest_db, native_db
+from .build import NATIVE_FILES, ROOT, guest_db, native_db
 
 CHECKER = ROOT / "test-tools/struct-layout-checker/main.py"
 NAME = "demo_app_port_get_name"
@@ -17,6 +18,10 @@ def _f(status, code, path=""):
 
 def _field(name):
     return "demo_app_port_" + name
+
+
+def _more(name):
+    return "demo_app_more_" + name
 
 
 # Each configuration compiles the native library with one registration file.
@@ -208,6 +213,158 @@ CCAC_SCENARIOS = [
          fixed=dict(new_files=False, exit=0)),
 ]
 
+# The follow-up review. "files" adds native sources to a configuration. A "ccac"
+# configuration uses the licensed driver, or a stand-in when none is given.
+_CCAC_TARGET = ["-HL", "-Hnosdata", "-Hoff=Stackcheck_alloca", "-Hnocrt", "-Hnoarcexlib",
+                "-Hld_cycles=1"]
+_PROJECT = ["-DDEMO_LOOKUP_ROWS", "-DDEMO_LOG_BREAK"]
+FOLLOWUP_CONFIGS = {
+    "project": dict(reg="register_project.c"),
+    "lookup-rows": dict(reg="register_project.c", flags=["-DDEMO_LOOKUP_ROWS"]),
+    "log-break": dict(reg="register_project.c", flags=["-DDEMO_LOG_BREAK"]),
+    "init-check": dict(reg="register_project.c", flags=["-DDEMO_INIT_CHECK"]),
+    "reader-row": dict(reg="register_project.c", flags=["-DDEMO_READER_ROW"]),
+    "reader-walk": dict(reg="register_project.c", flags=["-DDEMO_READER_WALK"]),
+    "loop-macro-trace": dict(reg="register_project.c", flags=["-DDEMO_LOOP_TRACE"]),
+    "loop-skip": dict(reg="register_project.c", flags=["-DDEMO_LOOP_SKIP"]),
+    "search": dict(files=["lookup_bsearch.c"]),
+    "search-linear": dict(files=["lookup_bsearch.c"], flags=["-DDEMO_CONTROL"]),
+    "combined": dict(reg="register_project.c", files=["lookup_bsearch.c"], flags=_PROJECT),
+    "partial": dict(reg="register_partial.c", app="app_status.c"),
+    "status": dict(app="app_status.c"),
+    "more": dict(reg="register_more.c", files=["port_more.c"], app="app_more.c"),
+    "more-control": dict(reg="register_more.c", files=["port_more.c"], app="app_more.c",
+                         flags=["-DDEMO_CONTROL"]),
+    "deferred-log": dict(app="app_port.c", flags=["-DDEMO_LOG_DEFERRED"]),
+    "wp-deps": dict(flags=["-Wp,-MD,deps.d"]),
+    "ccac-target": dict(flags=_CCAC_TARGET, ccac=True, optional=True),
+    "ccac-combined": dict(reg="register_project.c", files=["lookup_bsearch.c"],
+                          flags=[*_CCAC_TARGET, *_PROJECT], ccac=True, optional=True),
+}
+
+_UNRESOLVED = dict(exit=2, providers=PROVIDERS,
+                   findings=[_f("unverified", "PROVIDER_UNRESOLVED")])
+_CONDITIONAL = dict(exit=2, providers=0,
+                    findings=[_f("unverified", "PROVIDER_DYNAMIC"), *_DYNAMIC])
+_TABLES = dict(exit=2, providers=0,
+               findings=[_f("unverified", "TABLE_DYNAMIC"), _f("unverified", "TABLE_DYNAMIC"),
+                         _f("unverified", "NO_COVERAGE")])
+# The findings of these loops also depend on C21, so only the outcome is compared.
+_LOOP = dict(exit=2, providers=0)
+_INPUT = dict(exit=2, findings=[_f("unverified", "INPUT")])
+FOLLOWUP_SCENARIOS = [
+    dict(id="V19", title="variadic function that uses the pointee", config="more",
+         field=_more("control"), current=_VERIFIED, fixed=dict(status="unverified")),
+    dict(id="V19 control", title="the same wrapper with a log call only",
+         config="more-control", field=_more("control"), current=_VERIFIED),
+    dict(id="V19 control", title="pointer printed through a deferred logging macro",
+         config="deferred-log", field=_field("enqueue"),
+         current=dict(status="mismatch",
+                      findings=[_f("mismatch", "LAYOUT_ALIGNMENT", "param[0].align"), _COPY])),
+    dict(id="V19 control", title="the same macro before a record array",
+         config="deferred-log", field=_field("apply_ops"), current=_VERIFIED),
+    dict(id="V20", title="typed output filled from another layout", config="more",
+         field=_more("pull"), current=_VERIFIED,
+         fixed=dict(status=("mismatch", "unverified"))),
+    dict(id="V20 control", title="the same output filled from its own type",
+         config="more-control", field=_more("pull"), current=_VERIFIED),
+    dict(id="V21", title="private copy with the field names in another order",
+         config="more", field=_more("swap"),
+         current=dict(status="unverified",
+                      findings=[_f("unverified", "LAYOUT_PRIVATE_FIELD", "param[0].bytes"),
+                                _f("unverified", "LAYOUT_PRIVATE_FIELD", "param[0].frame"),
+                                _COPY]),
+         fixed=dict(status="mismatch")),
+    dict(id="V21 control", title="private copy with the same order", config="more-control",
+         field=_more("swap"), current=dict(status="verified", findings=[_COPY])),
+    dict(id="V22", title="private copy that stores the enum as a signed int",
+         config="more", field=_more("level"),
+         current=dict(status="mismatch",
+                      findings=[_f("mismatch", "LAYOUT_TYPE", "param[0].speed"), _COPY]),
+         fixed=_NOT_MISMATCH),
+    dict(id="V22 control", title="the same field as an unsigned integer",
+         config="more-control", field=_more("level"),
+         current=dict(status="unverified",
+                      findings=[_f("unverified", "LAYOUT_PRIVATE_TYPE", "param[0].speed"),
+                                _COPY])),
+    dict(id="V23", title="member array copied into another element layout",
+         config="more", field=_more("sequence"), current=_VERIFIED,
+         fixed=dict(status=("mismatch", "unverified"))),
+    dict(id="V23 control", title="the same copy between equal element layouts",
+         config="more-control", field=_more("sequence"), current=_VERIFIED),
+    dict(id="C20", title="binary search over a registered table", config="search",
+         field=None, current=_UNRESOLVED, fixed=_PASS),
+    dict(id="C20 control", title="the same lookup as a linear search",
+         config="search-linear", field=None, current=_PASS),
+    dict(id="C21", title="getter called through the module table in a lookup",
+         config="lookup-rows", field=None, current=_UNRESOLVED, fixed=_PASS),
+    dict(id="C21 control", title="the same setup with direct getter calls",
+         config="project", field=None, current=_PASS),
+    dict(id="C22", title="statement macro with break before the loop", config="log-break",
+         field=None, current=_CONDITIONAL, fixed=_PASS),
+    dict(id="C22", title="C20, C21 and C22 in one build", config="combined", field=None,
+         current=dict(exit=2, providers=0), fixed=_PASS),
+    dict(id="C23", title="failed initialization check before the registrations",
+         config="init-check", field=None, current=_CONDITIONAL, fixed=_PASS),
+    dict(id="C24", title="bytes copied through a helper", config="more",
+         field=_more("copy"),
+         current=dict(status="unverified",
+                      findings=[_f("unverified", "MEMORY_ROLE", "param[1]")]),
+         fixed=_VERIFIED),
+    dict(id="C24 control", title="the same bytes copied in the wrapper",
+         config="more-control", field=_more("copy"), current=_VERIFIED),
+    dict(id="C25", title="import of a module whose registration is complete",
+         config="partial", field="demo_app_status_get", current=_NO_PROVIDER,
+         fixed=_VERIFIED),
+    dict(id="C25 control", title="the same import when every registration is complete",
+         config="status", field="demo_app_status_get", current=_VERIFIED),
+    dict(id="C26", title="input copied into a local record", config="more",
+         field=_more("load"),
+         current=dict(status="unverified",
+                      findings=[_f("unverified", "MEMORY_ROLE", "param[0]"),
+                                _f("unverified", "MEMORY_ROLE", "param[0]")]),
+         fixed=_VERIFIED),
+    dict(id="C26 control", title="the same input read through a typed pointer",
+         config="more-control", field=_more("load"), current=_VERIFIED),
+    dict(id="C26", title="output filled from a local record with another layout",
+         config="more", field=_more("fill"), current=_NO_ROLE,
+         fixed=dict(status="mismatch")),
+    dict(id="C26 control", title="the same record assigned through a cast",
+         config="more-control", field=_more("fill"), current=dict(status="mismatch")),
+    dict(id="C27", title="lookup that names the row first", config="reader-row",
+         field=None, current=_TABLES, fixed=_PASS),
+    dict(id="C27", title="lookup that walks the table with its parameter",
+         config="reader-walk", field=None, current=_TABLES, fixed=_PASS),
+    dict(id="C27", title="loop with a trace line through a statement macro",
+         config="loop-macro-trace", field=None, current=_LOOP, fixed=_PASS),
+    dict(id="C27", title="loop that skips an empty table with continue",
+         config="loop-skip", field=None, current=_LOOP, fixed=_PASS),
+    dict(id="P7", title="ccac target options", config="ccac-target", field=None,
+         current=_INPUT, fixed=_PASS),
+    dict(id="P7", title="ccac target options with C20, C21 and C22",
+         config="ccac-combined", field=None, current=_INPUT, fixed=_PASS),
+    dict(id="P8", title="dependency file requested through the preprocessor",
+         config="wp-deps", field=None, current=_INPUT, fixed=_PASS),
+]
+
+# Takes the ccac -H options and compiles for a 32-bit host, so that the replay
+# of ccac commands can be exercised without the licensed compiler.
+_STAND_IN = """#!/bin/sh
+for arg do
+    shift
+    case $arg in -H*) ;; *) set -- "$@" "$arg" ;; esac
+done
+exec {compiler} -m32 -fshort-enums -D__CCAC__=1 -D__LITTLE_ENDIAN__=1 "$@"
+"""
+
+
+def _stand_in(build, compiler):
+    driver = build / "stand-in/ccac"
+    driver.parent.mkdir(parents=True, exist_ok=True)
+    driver.write_text(_STAND_IN.format(compiler=shlex.quote(str(compiler))))
+    driver.chmod(0o755)
+    return str(driver)
+
 
 def _checker(arguments):
     result = subprocess.run(
@@ -246,18 +403,23 @@ def _matches(observed, expected):
     return True
 
 
-def run_scenarios(build, guest_compiler, native_compiler, ccac=None):
-    configs, scenarios = dict(CONFIGS), list(SCENARIOS)
-    if ccac:
-        configs.update(CCAC_CONFIGS)
-        scenarios += CCAC_SCENARIOS
+def run_scenarios(build, guest_compiler, native_compiler, ccac=None, followup=False):
+    if followup:
+        configs, scenarios = dict(FOLLOWUP_CONFIGS), list(FOLLOWUP_SCENARIOS)
+        ccac = ccac or _stand_in(build, native_compiler)
+    else:
+        configs, scenarios = dict(CONFIGS), list(SCENARIOS)
+        if ccac:
+            configs.update(CCAC_CONFIGS)
+            scenarios += CCAC_SCENARIOS
     guests, reports, written = {}, {}, {}
     for name, config in configs.items():
         compiler = ccac if config.get("ccac") else native_compiler
         try:
             database = native_db(build / ("native-" + name), compiler,
                                  config.get("reg", "register_direct.c"),
-                                 config.get("flags", []))
+                                 config.get("flags", []),
+                                 [*NATIVE_FILES, *config.get("files", [])])
         except subprocess.CalledProcessError:
             if not config.get("optional"):
                 raise
