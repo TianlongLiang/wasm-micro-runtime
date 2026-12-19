@@ -67,6 +67,7 @@ def discover(compiler, source, flags, cwd):
     # Preprocessing already applied include paths, definitions and language
     # conditions. Clang still needs flags governing ABI and language semantics.
     abi_flags = ('-m', '-std=', '-fshort-', '-fno-short-', '-fpack-struct',
-                 '-fsigned-char', '-funsigned-char', '-fms-extensions', '-fno-ms-extensions')
+                 '-fsigned-char', '-funsigned-char', '-fno-signed-char', '-fno-unsigned-char',
+                 '-fms-extensions', '-fno-ms-extensions')
     replay = [f for f in flags if f.startswith(abi_flags) and f != '-mindirect-branch-register']
     return parse(source, _for_clang(preprocessed), defines, ['--target=' + target, *replay], cwd)

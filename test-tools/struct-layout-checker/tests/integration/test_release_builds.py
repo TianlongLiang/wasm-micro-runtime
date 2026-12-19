@@ -311,3 +311,28 @@ def test_cmake_forwards_additional_checker_arguments(tmp_path):
         else:
             assert "--shared-header" in text and "shared types.h" in text
             assert "--guest-target two" not in text and "second app.wasm" not in text
+
+
+@pytest.mark.parametrize("flags, unsigned", [
+    (["-fno-signed-char"], True),
+    (["-funsigned-char"], True),
+    (["-funsigned-char", "-fno-unsigned-char"], False),
+    (["-fno-signed-char", "-fsigned-char"], False),
+])
+def test_gcc_char_options_apply_in_order_to_wrapper_arguments(tmp_path, flags, unsigned):
+    guest = tmp_path / "guest.c"
+    guest.write_text("extern int demo(char); int run(void) { return demo(-1); }")
+    (tmp_path / "native.c").write_text("""
+typedef struct WASMExecEnv *wasm_exec_env_t;
+typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+    const char *signature; void *attachment; } NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+static int wrap(wasm_exec_env_t env, char value) { return value; }
+static NativeSymbol table[] = {{"demo", wrap, "(i)i", 0}};
+void install(void) { wasm_runtime_register_natives("env", table, 1); }
+""")
+    build_guest(guest, tmp_path, "wasm32", "-fsigned-char")
+    build_native(tmp_path, *flags)
+    result = invoke(tmp_path)
+    assert result["exit_code"] == (2 if unsigned else 0), result
+    assert [f["code"] for f in result["findings"]] == (["WRAPPER_NARROW"] if unsigned else [])
