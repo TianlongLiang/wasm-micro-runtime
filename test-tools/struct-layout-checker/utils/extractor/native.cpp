@@ -432,10 +432,12 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         unsigned a = ctx.getIntWidth(from), b = ctx.getIntWidth(to);
         if (to->isBooleanType())
             return from->isBooleanType();
-        return b >= a
-               && (from->isUnsignedIntegerType()
-                       ? (to->isUnsignedIntegerType() || b > a)
-                       : to->isSignedIntegerType());
+        // Binding requires 0 <= count <= table length. Signed-to-unsigned
+        // conversion at the same width preserves every admissible count.
+        return b > a
+               || (b == a
+                   && (from->isSignedIntegerType()
+                       || to->isUnsignedIntegerType()));
     }
     std::string countGetter(const Expr *expr, unsigned depth = 0)
     {

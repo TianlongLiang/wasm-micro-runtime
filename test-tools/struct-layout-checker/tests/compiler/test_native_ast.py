@@ -350,3 +350,32 @@ void start(RuntimeInitArgs *input) {
     rows, errors = providers([unit])
     assert [r["module"] for r in rows] == (["env", "port"] if expected == "static" else ["env"])
     assert [e["code"] for e in errors] == (["PROVIDER_DYNAMIC"] if expected == "dynamic" else [])
+
+
+@pytest.mark.parametrize("value,valid", [("1", True), ("-1", False), ("2", False)])
+def test_full_init_accepts_only_in_range_signed_getter_counts(tmp_path, value, valid):
+    from utils.checks.bindings import providers
+
+    facts = extract(tmp_path, REGISTRATION + """
+typedef struct {
+    const char *native_module_name;
+    NativeSymbol *native_symbols;
+    unsigned n_native_symbols;
+} RuntimeInitArgs;
+extern int wasm_runtime_full_init(RuntimeInitArgs *);
+static NativeSymbol *get_symbols(int *count) {
+    *count = COUNT;
+    return table;
+}
+void start(void) {
+    RuntimeInitArgs init = {0};
+    int count;
+    init.native_symbols = get_symbols(&count);
+    init.n_native_symbols = count;
+    init.native_module_name = "env";
+    wasm_runtime_full_init(&init);
+}
+""".replace("COUNT", value))
+    rows, errors = providers([facts])
+    assert bool(rows) == valid
+    assert bool(errors) != valid
