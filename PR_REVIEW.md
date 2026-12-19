@@ -105,15 +105,13 @@ The findings and counts below describe the baseline before the fixes. Each **Imp
 
 This section reviews the six commits `e14f7458..e42620b1` against an earlier review of this checker. That review listed sixteen findings and ten enhancements, E1–E10. This review combined a code review of the extractor and the Python checks, the test suite, both existing samples and a run on a production firmware and its Wasm SDK. A [dummy SDK](samples/wasm-api-check-review/README.md) with neutral names reproduces every new item, so the items can be checked without access to that code base.
 
-### Verdict
+### Current results
 
-Keep the design and the branch. Every earlier item is fixed or much improved. The suite passes: 387 passed and 1 skipped with LLVM 18. On the firmware, the checker now uses the unchanged release commands on both sides and checks 19 apps in one run in about two minutes. It measures the real defect from the earlier review as a layout difference.
+The checker implements V1–V6, P1–P4 and C1–C11. The [review sample](samples/wasm-api-check-review/README.md) covers 17 regression scenarios and six controls with a host C compiler. Its optional `--ccac` run adds one regression and one control. The sample prints `FIXED` for each corrected scenario and `OK` for each control. The checker tests also cover items without a sample configuration, including union offsets, reference-feature waivers, getter counts, forwarding chains and CMake flags.
 
-The checker is not ready to gate a build yet. On the unchanged firmware, one common registration-loop shape (C1) leaves the firmware's own providers unresolved. Private record copies, which the checker now follows, give false mismatches when their enumerators use another prefix (V5). There are two soundness holes (V1, V2) and two ways to get a false `MISSING_PROVIDER` (V3, V4).
+The sections below retain the original examples to explain each change. The application counts and timing in the baseline evaluation predate the fixes. Current checks on the public C examples do not establish outcomes or timings for another build.
 
-Fix V1–V5, C1 and C8 before the checker gates a build. Then fix P1–P4 and the coverage items.
-
-### Status of the earlier items
+### Baseline status of the earlier items
 
 | Item | Status | Evidence |
 | --- | --- | --- |
@@ -129,7 +127,7 @@ Fix V1–V5, C1 and C8 before the checker gates a build. Then fix P1–P4 and th
 | E10. Smaller items | Fixed, except as noted | A `_Bool` bitfield with a declared width other than 1 is rejected. The earlier example does not compile with Clang or GCC. Path maps match drive letters case-insensitively, keep `-D` values, map `-idirafter`, `-isysroot` and `-B`, and decode Windows quoting. Bitfield probes pass under `-Wconversion -Wsign-conversion -Werror`. `ccac` discovery accepts a `__CCAC__` without a value and isolates a failed wrapper measurement. `-save-stats` is dropped and `-save-temps` is rejected, but Clang's double-dash spellings pass through ([P3](#p3-clang-double-dash-side-outputs-leak-into-the-build-directory)). Helper validation is documented as representation evidence only. |
 | Findings 1–16 | Fixed | LTO (1), the `ccac` route (2), the WASI socket signatures (3), target selection (4), facades with float arguments or a local result (5, 6), libc and variadic imports (7, 8), table-driven registration (9), release side outputs (11), bitfields and anonymous structs (12), helper evidence (13), the shared heap (14), duplicate raw declarations (15) and generated sources (16) work. Narrow integer parameters (10) stay unverified outside Linux x86-64, as documented. |
 
-### Evaluation on an embedded firmware and Wasm SDK
+### Baseline evaluation on an embedded firmware and Wasm SDK
 
 The guest side has 19 apps in one CMake tree, built with wasi-sdk, `-Oz -flto -fstack-usage` and message-ID logging. In that logging mode, a build step preprocesses each app source, replaces every log format string with a numeric ID and compiles the generated file with `-x c`. The native side is a Zephyr application built with MetaWare `ccac` for ARCv2 HS. Its compilation database was generated on Windows and used unchanged, with `--native-target` and `--native-path-map`. The local `ccac` is an older release than the one named in the database. The checker ran from this branch, not from the firmware's own copy of WAMR.
 
@@ -161,7 +159,7 @@ The 47 unverified imports:
 | 5 | A pointer parameter that the production configuration does not use. | [C4](#c4-unused-pointer-parameters) |
 | 1 | A `void *` parameter converted to a scalar pointer type. | [C3](#c3-conversions-to-scalar-pointer-types) |
 
-### New items
+### Reproductions and implemented changes
 
 | ID | Severity | Summary | Sample |
 | --- | --- | --- | --- |
@@ -464,15 +462,14 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 
 **Implemented.** Both CMake targets append the list in `WAMR_API_ARGS`. Supply individual options and values as separate list elements. For a build hosted on Windows, use a Linux CI step with the matching compilers, build inputs and `--native-path-map`.
 
-#### Documentation and smaller items
+### Compiler and reporting details
 
-- The checker README wraps paragraphs across lines. The other Markdown files use one line per paragraph.
 - Tests that assemble WebAssembly text skip when `wat2wasm` is unavailable. Malformed binary tests still run.
-- The `WAMR_API_EXTRACTOR` override in `llvm.py` is not documented.
-- The `layout` compiler requirements do not mention `__builtin_classify_type`, which every record probe now uses.
+- Set `WAMR_API_EXTRACTOR` to select a matching helper binary. It takes precedence over `PATH` and the local build.
+- Every record probe uses `__builtin_classify_type` to distinguish structs from unions. The [compiler requirements](test-tools/struct-layout-checker/README.md#how-measurements-work) also describe the required field and array operations.
 - Version 1 JSON keeps `imports` and `waived` arrays even when empty. Multiple apps have one `modules` entry per input even on native input errors. Each app counts reachable native records, while the top level counts shared work once. Unresolved native registrations affect every app. `layout` requires one module. Unexpected checker errors yield `INTERNAL_ERROR` and exit 2.
 - Each extractor and compiler process has a 120-second timeout. Override it with `--timeout SECONDS` or set `WAMR_API_TIMEOUT`. The command-line value takes precedence and must be positive and finite.
-- Probe declarations include external declarations for strict Clang builds. Diagnostic changes for enum bitfield initializers are confined to the generated code. Application warnings retain the recorded build policy.
+- Probes declare their data before defining it to support Clang’s `-Wmissing-variable-declarations`. Diagnostic changes for enum bitfield initializers are confined to the generated code. Application warnings retain the recorded build policy.
 - Windows path maps match complete directory components case-insensitively and preserve the original suffix, including when Unicode case folding changes the prefix length.
 
 ### Additional checks
@@ -499,7 +496,7 @@ An unsupported field category such as an atomic integer gives `LAYOUT_UNSUPPORTE
 
 #### Registration count conversions
 
-Registration counts retain the C conversions applied to direct constants, getter results and local variables. A getter’s count can fill a missing constant only when the same getter supplied the table and the count reached the call unchanged. Narrowing and unrelated dynamic counts remain unverified.
+Registration counts retain the C conversions applied to direct constants, getter results and local variables. A getter’s count can fill a missing constant only when the same getter supplied the table and the count reached the call unchanged. A nonnegative signed count may be copied to an unsigned field of equal width if it fits the table. Narrowing and unrelated dynamic counts remain unverified.
 
 #### Review runner and build artifacts
 
@@ -517,20 +514,22 @@ The checker rejects volatile symbol tables, escaped or rewritten output paramete
 
 Embedded address evidence is scoped to the wrapper parameter and the full member path, including named nested unions. Converting `a->first.ptr` cannot establish a conversion for `a->second.ptr`, another argument with the same type or an unrelated local.
 
-### Pipeline integration, updated
+### Pipeline integration
 
-1. **Guest database.** Configure the release guest tree with `CMAKE_EXPORT_COMPILE_COMMANDS=ON`. No side build is needed. Keep the outputs of the extra configure in its own build directory. A guest SDK configure can also regenerate ignored files inside its source tree, so run it in CI and not in a developer's tree.
-2. **Native database.** Use the firmware's own database with `--native-target` and `--native-path-map`. The checker can run from any WAMR checkout. Banner suppression is automatic during `ccac` discovery.
-3. **One invocation.** Pass every app with `--guest-target` and `--wasm`, and use `--format json`.
-4. **Waivers.** Keep a reviewed waiver file for intended embedded addresses.
-5. **Gate.** After V5, fail on exit 1. After C1–C5 and the firmware's own fixes, also fail on exit 2.
-6. **Where to run.** For a firmware built on Windows, run the checker as a separate Linux CI step with the original build inputs available.
+1. Export the release guest and native compilation databases. Preserve generated sources, headers, toolchains and the linked Wasm artifacts for the selected configuration.
+2. Select the native target containing registrations, definitions, helpers and wrappers. Use `--native-path-map` to relocate native inputs or compiler paths on a Linux CI worker.
+3. Pair each app’s `--guest-target` with its `--wasm` and request `--format json`. Native discovery and measurements are shared across the selected apps.
+4. Keep reviewed import exceptions in the waiver file. Confirmed mismatches remain active. Both CMake targets fail on either nonzero checker exit.
+5. Interpret exit 1 as a confirmed mismatch and exit 2 as incomplete evidence. Check the coverage and field paths before removing any application-specific assertions.
 
-After these items, the remaining unverified results on the firmware would be the waived addresses and its narrow wrapper parameters. The hand-written layout asserts can then be removed for every record that `check` or `--shared-header` measures.
+### Reproduce the checks
 
-### How this review was checked
+Build the matching extractor using the [checker instructions](test-tools/struct-layout-checker/README.md#build-the-checker). Run the following commands from the repository root with the toolchain on `PATH`.
 
-- The suite passed with LLVM 18 and `wat2wasm` on `PATH`: 387 passed and 1 skipped. `lint` on WAMR's Linux build found 262 providers and no findings.
-- The [embedded SDK sample](samples/wasm-api-check-findings/README.md) passed all 11 standard scenarios. With a stock `ccac`, two of its three MetaWare scenarios failed (C8). With `-Hnocopyr` added through a wrapper script, all three passed.
-- The [review sample](samples/wasm-api-check-review/README.md) reproduces 18 items and passes 7 controls with Clang 18 as the native compiler, including C8 with `ccac`. With GCC, all items except P3 reproduce.
-- Two separate reviews covered the extractor and the Python checks. Every unsound or false-mismatch item above was reproduced.
+```sh
+python3 -m pytest -q test-tools/struct-layout-checker/tests
+python3 samples/wasm-api-check-findings/run.py --native-cc clang-18
+python3 samples/wasm-api-check-review/run.py --native-cc clang-18
+```
+
+The [embedded SDK sample](samples/wasm-api-check-findings/README.md) checks 11 standard scenarios, including deliberate mismatches. The [review sample](samples/wasm-api-check-review/README.md) distinguishes baseline and corrected outcomes. Its runner exits 1 on `CHANGED`, while the integration test also rejects a return to baseline behavior. Both runners accept `--ccac` for testing a licensed compiler. The test driver exercises the command interface and ILP32 measurements without establishing the behavior of a particular ARC release.
