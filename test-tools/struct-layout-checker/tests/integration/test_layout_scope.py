@@ -73,11 +73,12 @@ def test_failed_guest_probe_cannot_hide_real_native_mismatch(tmp_path):
     assert any("flexible" in f["message"] for f in result["findings"])
 
 
-def test_opt_in_header_covers_payload_outside_imports(tmp_path):
+@pytest.mark.parametrize("flags", [[], ["-P"]])
+def test_opt_in_header_covers_payload_outside_imports(tmp_path, flags):
     build_modules(tmp_path)
     header = tmp_path / "api.h"
     header.write_text(header.read_text() + "typedef struct { int tag; } Packet;\n")
-    build_guest(tmp_path / "guest.c", tmp_path, "wasm32")
+    build_guest(tmp_path / "guest.c", tmp_path, "wasm32", *flags)
     (tmp_path / "native.c").write_text(header.read_text().replace("int tag", "float tag"))
     assert layout(tmp_path)["exit_code"] == 0
     result = layout(tmp_path, "--shared-header", header)

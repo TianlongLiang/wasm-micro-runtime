@@ -41,7 +41,9 @@ def _flags(args, source, cwd, output=None):
             if value is None:
                 raise ValueError(f"missing argument to {arg}")
             flags.extend((arg, value))
-        elif arg in ("-MD", "-MMD", "-MP", "-c", "-S", "-fsyntax-only",
+        # -P affects preprocessor output only. Discovery needs line markers
+        # to locate shared declarations in the original headers.
+        elif arg in ("-MD", "-MMD", "-MP", "-P", "-c", "-S", "-fsyntax-only",
                      "-fstack-usage", "-fcallgraph-info", "-gsplit-dwarf",
                      "--coverage", "-fprofile-arcs", "-ftest-coverage"):
             continue

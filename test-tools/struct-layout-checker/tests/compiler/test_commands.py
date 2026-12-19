@@ -270,6 +270,23 @@ def test_process_statistics_switches_are_never_replayed(tmp_path):
     assert not commands(db)[0].flags
 
 
+@pytest.mark.parametrize("compiler", ["clang", "gcc"])
+def test_analysis_preserves_source_locations_when_build_disables_line_markers(tmp_path, compiler):
+    from utils.compiler.discovery import read_units
+
+    header = tmp_path / "payload.h"
+    header.write_text("struct Payload { unsigned value; };\n")
+    source = tmp_path / "api.c"
+    source.write_text('#include "payload.h"\n')
+    args = [compiler, "-P", "-c", source.name, "-o", "api.o"]
+    subprocess.run(args, cwd=tmp_path, check=True)
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps([{"directory": str(tmp_path), "file": source.name, "arguments": args}]))
+    unit, = read_units(db, "native")
+    record = next(r for r in unit["records"] if r["name"] == "Payload")
+    assert record["location"].startswith(str(header) + ":")
+
+
 @pytest.mark.parametrize("mode", ["native", "guest"])
 def test_clang_discovery_uses_the_recorded_drivers_preprocessor(tmp_path, mode):
     from utils.compiler.discovery import read_units
