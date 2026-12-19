@@ -102,6 +102,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     std::map<const ValueDecl *, const Expr *> aliases;
     std::map<const ValueDecl *, std::string> getterAliases, countGetterAliases;
     std::map<const ValueDecl *, std::map<std::string, const Expr *>> initFields;
+    std::set<const ValueDecl *> zeroInitialized;
     std::string getterTable, getterModule;
     llvm::json::Value getterCount = nullptr;
     bool getterDynamic = false;
@@ -934,6 +935,29 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                && !initFields.count(base) && !unstable.count(base);
     }
 
+    // Follow only direct addresses and unchanged aliases of a complete
+    // initializer object. A runtime pointer parameter has no known storage.
+    const ValueDecl *addressedRecord(const Expr *expr, unsigned depth = 0)
+    {
+        if (!expr || depth > 12)
+            return nullptr;
+        expr = strip(expr);
+        if (auto *address = dyn_cast<UnaryOperator>(expr)) {
+            if (address->getOpcode() != UO_AddrOf)
+                return nullptr;
+            auto *ref = dyn_cast<DeclRefExpr>(strip(address->getSubExpr()));
+            if (ref && ref->getType()->isRecordType())
+                return ref->getDecl();
+        }
+        if (auto *ref = dyn_cast<DeclRefExpr>(expr)) {
+            auto it = aliases.find(ref->getDecl());
+            if (it != aliases.end() && !unstable.count(ref->getDecl())
+                && !ref->getType().isVolatileQualified())
+                return addressedRecord(it->second, depth + 1);
+        }
+        return nullptr;
+    }
+
     void emitCall(const CallExpr *c, const std::string &function,
                   const Expr *module, const Expr *table, const Expr *count,
                   const std::string &mode, bool initUnknown = false)
@@ -1196,16 +1220,34 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             return true;
         auto *lhs = strip(b->getLHS());
         markModified(lhs);
+        if (lhs->getType()->isRecordType()) {
+            auto *base = reference(lhs);
+            if (auto *op = dyn_cast<UnaryOperator>(lhs))
+                if (op->getOpcode() == UO_Deref)
+                    base = addressedRecord(op->getSubExpr());
+            if (base) {
+                initFields.erase(base);
+                zeroInitialized.erase(base);
+                unstable.insert(base);
+            }
+        }
         if (auto *d = dyn_cast_or_null<DeclRefExpr>(lhs)) {
             if (executionGuards(b).first || referencesUnstable(b->getRHS()))
                 unstable.insert(d->getDecl());
             rememberAlias(d->getDecl(), b->getRHS());
         }
         if (auto *m = dyn_cast_or_null<MemberExpr>(lhs)) {
-            if (auto *base = reference(m->getBase())) {
-                initFields[base][m->getMemberDecl()->getNameAsString()] =
-                    b->getRHS();
-                if (executionGuards(b).first || referencesUnstable(b->getRHS()))
+            auto *base = reference(m->getBase());
+            if (m->isArrow())
+                if (auto *object = addressedRecord(m->getBase()))
+                    base = object;
+            if (base) {
+                auto field = m->getMemberDecl()->getNameAsString();
+                initFields[base][field] = b->getRHS();
+                if ((field == "native_symbols" || field == "n_native_symbols"
+                     || field == "native_module_name")
+                    && (b->getOpcode() != BO_Assign || executionGuards(b).first
+                        || referencesUnstable(b->getRHS())))
                     unstable.insert(base);
             }
         }
@@ -1345,10 +1387,13 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                         || !getterName(c->getArg(i)).empty())))
                 continue;
             markModified(c->getArg(i));
+            if (!variable)
+                variable = addressedRecord(c->getArg(i));
             if (getter || !variable)
                 continue;
             bool zeroInit = false;
-            if (name == "memset" && i == 0 && c->getNumArgs() == 3) {
+            if ((name == "memset" || name == "__builtin_memset") && i == 0
+                && c->getNumArgs() == 3 && !executionGuards(c).first) {
                 auto zero = constant(ctx, c->getArg(1)).getAsInteger();
                 auto extent = constant(ctx, c->getArg(2)).getAsInteger();
                 zeroInit = zero && *zero == 0 && extent
@@ -1359,6 +1404,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             }
             if (zeroInit) {
                 initFields.erase(variable);
+                zeroInitialized.insert(variable);
                 unstable.erase(variable);
             }
             else
@@ -1371,14 +1417,19 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             emitCall(c, name, c->getArg(0), c->getArg(1), c->getArg(2),
                      name.find("_raw") != std::string::npos ? "raw" : "normal");
         if (fullInit && c->getNumArgs()) {
-            auto *v = reference(c->getArg(0));
-            if (v && initFields.count(v)) {
+            auto *v = addressedRecord(c->getArg(0));
+            if (!v || unstable.count(v) || v->getType().isVolatileQualified()) {
+                emitCall(c, name, nullptr, nullptr, nullptr, "normal", true);
+            }
+            else {
                 auto &fields = initFields[v];
-                if (fields.count("native_symbols"))
+                if (fields.count("n_native_symbols"))
                     emitCall(c, name, fields["native_module_name"],
                              fields["native_symbols"],
-                             fields["n_native_symbols"], "normal",
-                             unstable.count(v));
+                             fields["n_native_symbols"], "normal");
+                else if (!zeroInitialized.count(v))
+                    emitCall(c, name, nullptr, nullptr, nullptr, "normal",
+                             true);
             }
         }
         return true;

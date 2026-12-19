@@ -295,3 +295,58 @@ def test_real_core_tables(linux_wrappers):
     fn = next(f for f in wasi["functions"] if f["name"] == "wasi_fd_read")
     assert fn["params"][2]["pointee"]["kind"] == "record"
     assert "iovec_app" in fn["params"][2]["pointee"]["canonical"]
+
+
+@pytest.mark.parametrize(
+    "call,expected",
+    [
+        ("wasm_runtime_full_init(input);", "dynamic"),
+        ("wasm_runtime_full_init(&args);", "static"),
+        ("RuntimeInitArgs *alias = &args; wasm_runtime_full_init(alias);", "static"),
+        (
+            "RuntimeInitArgs *alias = &args; alias->n_native_symbols=0; "
+            "wasm_runtime_full_init(&args);",
+            "empty",
+        ),
+        (
+            "RuntimeInitArgs *alias = &args; if (input) alias = input; "
+            "wasm_runtime_full_init(alias);",
+            "dynamic",
+        ),
+        (
+            "RuntimeInitArgs *alias = &args; update(alias); wasm_runtime_full_init(&args);",
+            "dynamic",
+        ),
+        ("args = *input; wasm_runtime_full_init(&args);", "dynamic"),
+        ("RuntimeInitArgs empty = {0}; wasm_runtime_full_init(&empty);", "empty"),
+        (
+            "RuntimeInitArgs empty; __builtin_memset(&empty, 0, sizeof(empty)); "
+            "wasm_runtime_full_init(&empty);",
+            "empty",
+        ),
+    ],
+)
+def test_full_init_preserves_unknown_inputs_and_traces_local_aliases(tmp_path, call, expected):
+    from utils.checks.bindings import providers
+
+    unit = extract(
+        tmp_path,
+        REGISTRATION
+        + """
+typedef struct {
+    const char *native_module_name;
+    NativeSymbol *native_symbols;
+    unsigned n_native_symbols;
+} RuntimeInitArgs;
+extern int wasm_runtime_full_init(RuntimeInitArgs *);
+extern void update(RuntimeInitArgs *);
+void start(RuntimeInitArgs *input) {
+    RuntimeInitArgs args = {"port", table, 1};
+    wasm_runtime_register_natives("env", table, 1);
+    CALL
+}
+""".replace("CALL", call),
+    )
+    rows, errors = providers([unit])
+    assert [r["module"] for r in rows] == (["env", "port"] if expected == "static" else ["env"])
+    assert [e["code"] for e in errors] == (["PROVIDER_DYNAMIC"] if expected == "dynamic" else [])
