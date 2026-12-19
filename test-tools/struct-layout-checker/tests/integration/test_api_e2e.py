@@ -158,3 +158,29 @@ def test_lint_invalid_database_has_empty_provider_list(tmp_path):
     report = invoke(tmp_path, "lint")
     assert report["exit_code"] == 2
     assert report["providers"] == []
+
+
+@pytest.mark.parametrize("mutation", ["signature[1]='I'", "field[0]='x'", "module[0]='x'"])
+def test_runtime_registration_text_cannot_be_verified_from_the_initializer(tmp_path, mutation):
+    from .cli_helpers import build_guest, build_native
+
+    (tmp_path / "native.c").write_text("""
+typedef struct WASMExecEnv *wasm_exec_env_t;
+typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+    const char *signature; void *attachment; } NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+static int impl(wasm_exec_env_t env, int x) { return x; }
+static char signature[]="(i)i", field[]="api", module[]="env";
+static NativeSymbol table[]={{field, impl, signature, 0}};
+void install(void) {
+    CHANGE;
+    wasm_runtime_register_natives(module, table, 1);
+}
+""".replace("CHANGE", mutation))
+    guest = tmp_path / "guest.c"
+    guest.write_text("extern int api(int); int run(void) { return api(1); }")
+    build_native(tmp_path, compiler="clang")
+    build_guest(guest, tmp_path, "wasm32")
+    result = invoke(tmp_path)
+    assert result["exit_code"] == 2
+    assert result["imports"][0]["status"] == "unverified"

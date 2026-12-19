@@ -29,8 +29,6 @@ const clang::Expr *
 strip(const clang::Expr *);
 const clang::ValueDecl *
 reference(const clang::Expr *);
-std::string
-stringValue(const clang::Expr *);
 llvm::json::Value
 constant(clang::ASTContext &, const clang::Expr *);
 }

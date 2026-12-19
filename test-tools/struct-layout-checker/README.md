@@ -131,6 +131,8 @@ Writes through a getter result and escapes to unproved helpers invalidate the un
 
 The checker can follow a full walk over a constant table, including a count assigned to an existing local and guards such as `count && !register(...)`. The index may be declared before the loop, and the condition can use `<` or `!=`. Direct module names, null-initialized table pointers, widened unsigned counts, table/count rows and proved forwarding calls are supported. Failure paths may use logging macros and leave by any return, break or forward cleanup jump. They must preserve registration operands, avoid labels and avoid calling other registration functions directly or through selected helpers. Partial loops, modified operands and unknown getters remain unverified.
 
+Module names, symbol names and signatures are C strings, so their values end at the first zero byte. Unterminated or volatile arrays, writable external storage, observed writes and escapes through unproved readers leave the affected registration or signature unresolved. Use string literals or local constant arrays to make the metadata stable.
+
 Registration counts retain the C conversions applied to direct constants, getter results and local variables. A getter’s count can fill a missing constant only when the same getter supplied the table and the count reached the call unchanged. A nonnegative signed count may be copied to an unsigned field of equal width if it fits the table. Narrowing and unrelated dynamic counts remain unverified.
 
 The checker rejects volatile symbol tables, escaped or rewritten output parameters, ambiguous outputs, jumps and nonfinal returns in getters. These cases do not establish which entries reach registration.

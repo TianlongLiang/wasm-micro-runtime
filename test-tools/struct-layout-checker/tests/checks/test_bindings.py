@@ -2,6 +2,7 @@
 import pytest
 
 from utils.checks.bindings import providers, resolve
+from ..ast_helpers import extract
 
 
 def call(**changes):
@@ -87,7 +88,6 @@ def test_inconsistent_feature_macros():
 
 
 def test_registration_forwarder_resolved_at_calls_across_units(tmp_path):
-    from ..ast_helpers import extract
     common = """
     typedef struct NativeSymbol { const char *symbol; void *func_ptr;
         const char *signature; void *attachment; } NativeSymbol;
@@ -110,7 +110,6 @@ def test_registration_forwarder_resolved_at_calls_across_units(tmp_path):
 
 
 def test_changed_or_unrelated_helpers_are_not_registration_forwarders(tmp_path):
-    from ..ast_helpers import extract
     common = """
     typedef struct NativeSymbol { const char *symbol; void *func_ptr;
         const char *signature; void *attachment; } NativeSymbol;
@@ -149,7 +148,6 @@ void start(void (*change)(NativeSymbol *)) {
 
 
 def test_modified_or_escaped_getter_tables_are_dynamic(tmp_path):
-    from ..ast_helpers import extract
     for action in ('p[0].func_ptr = 0;', 'alias->signature = 0;', 'pointer()->attachment++;',
                    'helper("other", p, count);', 'change(alias);', 'change(api);'):
         rows, errors = providers([extract(tmp_path, GETTER_CALL.replace("ACTION", action))])
@@ -157,7 +155,6 @@ def test_modified_or_escaped_getter_tables_are_dynamic(tmp_path):
 
 
 def test_getter_escape_resolves_in_defining_unit(tmp_path):
-    from ..ast_helpers import extract
     start = GETTER_CALL.index("void start")
     owner = extract(tmp_path, GETTER_CALL[:start])
     other = tmp_path / "other"
@@ -171,7 +168,6 @@ def test_getter_escape_resolves_in_defining_unit(tmp_path):
 
 
 def test_function_pointer_registration_does_not_establish_a_provider(tmp_path):
-    from ..ast_helpers import extract
     text = GETTER_CALL.replace("ACTION", """
         int (*reg)(const char *, NativeSymbol *, unsigned) = wasm_runtime_register_natives;
     """).replace('wasm_runtime_register_natives("sensor"', 'reg("sensor"')
@@ -180,7 +176,6 @@ def test_function_pointer_registration_does_not_establish_a_provider(tmp_path):
 
 
 def test_external_helper_receiving_getter_result_is_unresolved(tmp_path):
-    from ..ast_helpers import extract
     source = GETTER_CALL.replace("ACTION", "").replace(
         'wasm_runtime_register_natives("sensor"', 'sdk_register("sensor"'
     )
@@ -193,7 +188,6 @@ def test_external_helper_receiving_getter_result_is_unresolved(tmp_path):
 
 
 def test_forwarder_chain_qualifiers_and_void_discard(tmp_path):
-    from ..ast_helpers import extract
     common = """
     typedef struct NativeSymbol { const char *symbol; void *func_ptr;
         const char *signature; void *attachment; } NativeSymbol;
@@ -214,7 +208,6 @@ def test_forwarder_chain_qualifiers_and_void_discard(tmp_path):
 
 
 def test_cyclic_forwarders_do_not_prove_registration(tmp_path):
-    from ..ast_helpers import extract
     text = """
     typedef struct NativeSymbol { const char *symbol; void *func_ptr;
         const char *signature; void *attachment; } NativeSymbol;
@@ -230,7 +223,6 @@ def test_cyclic_forwarders_do_not_prove_registration(tmp_path):
 
 
 def test_forwarder_chain_keeps_changed_argument_unverified(tmp_path):
-    from ..ast_helpers import extract
     text = """
     typedef struct NativeSymbol { const char *symbol; void *func_ptr;
         const char *signature; void *attachment; } NativeSymbol;
@@ -248,7 +240,6 @@ def test_forwarder_chain_keeps_changed_argument_unverified(tmp_path):
 
 
 def test_forwarding_chain_requires_the_terminal_definition(tmp_path):
-    from ..ast_helpers import extract
     prefix = GETTER_CALL.split("void start")[0]
     caller = extract(tmp_path, prefix + """
         extern int inner(const char *, NativeSymbol *, unsigned);
@@ -282,7 +273,6 @@ def test_forwarding_chain_requires_the_terminal_definition(tmp_path):
     ],
 )
 def test_registration_count_conversions_keep_their_value(tmp_path, expression, expected):
-    from ..ast_helpers import extract
 
     text = """
     typedef struct NativeSymbol { const char *symbol; void *func_ptr;
@@ -307,7 +297,6 @@ def test_registration_count_conversions_keep_their_value(tmp_path, expression, e
     ],
 )
 def test_getter_count_conversions_keep_their_value(tmp_path, declaration, result, expected):
-    from ..ast_helpers import extract
     from .test_table_registration import SOURCE
 
     text = SOURCE.replace(
@@ -319,7 +308,6 @@ def test_getter_count_conversions_keep_their_value(tmp_path, declaration, result
 
 @pytest.mark.parametrize("argument", ["n-1", "(_Bool)n", "(unsigned char)n", "other"])
 def test_getter_count_fallback_requires_the_same_unchanged_count(tmp_path, argument):
-    from ..ast_helpers import extract
 
     text = """
     typedef struct NativeSymbol { const char *symbol; void *func_ptr;
@@ -337,7 +325,6 @@ def test_getter_count_fallback_requires_the_same_unchanged_count(tmp_path, argum
 
 
 def test_pointer_return_getter_overwrites_initialized_count(tmp_path):
-    from ..ast_helpers import extract
 
     text = """
     typedef struct NativeSymbol { const char *symbol; void *func_ptr;
@@ -355,7 +342,6 @@ def test_pointer_return_getter_overwrites_initialized_count(tmp_path):
 
 
 def test_zero_initialized_full_init_has_implicit_zero_count(tmp_path):
-    from ..ast_helpers import extract
 
     text = GETTER_CALL.split("void start")[0] + """
     typedef struct {
@@ -381,7 +367,6 @@ def test_zero_initialized_full_init_has_implicit_zero_count(tmp_path):
     ],
 )
 def test_getter_output_rewrites_cannot_leave_static_providers(tmp_path, body):
-    from ..ast_helpers import extract
 
     text = """
     typedef struct NativeSymbol { const char *symbol; void *func_ptr;
@@ -399,7 +384,6 @@ def test_getter_output_rewrites_cannot_leave_static_providers(tmp_path, body):
 
 
 def test_volatile_table_cannot_be_proved_static(tmp_path):
-    from ..ast_helpers import extract
 
     text = GETTER_CALL.replace("ACTION", "").replace(
         "static NativeSymbol api", "static volatile NativeSymbol api"
@@ -443,3 +427,150 @@ def test_ambiguous_precedence_never_selects_an_arbitrary_wrapper():
         assert resolve({"module": "env", "field": "_foo"}, rows) is None
         assert resolve({"module": "env", "field": "foo"}, rows)["table"] == "api"
         u["registration_calls"] = u["registration_calls"][::-1]
+
+
+STRING_HEADER = """
+typedef struct WASMExecEnv *wasm_exec_env_t;
+typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+ const char *signature; void *attachment; } NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+static int impl(wasm_exec_env_t env, int x) { return x; }
+"""
+
+
+def string_registration(
+    change="", qualifier="", module='"env"', symbol='"api"', signature='"(i)i"'
+):
+    return (
+        STRING_HEADER
+        + f"""
+static {qualifier}char module_name[]="env", symbol_name[]="api", sig[]="(i)i";
+static NativeSymbol symbols[]={{{{{symbol}, impl, {signature}, 0}}}};
+void reg(void) {{ {change} wasm_runtime_register_natives({module}, symbols, 1); }}
+"""
+    )
+
+
+@pytest.mark.parametrize(
+    "change,kwargs",
+    [
+        ("sig[1]=73;", {"signature": "sig"}),
+        ("symbol_name[0]=120;", {"symbol": "symbol_name"}),
+        ("module_name[0]=120;", {"module": "module_name"}),
+        ("char *p=sig; p[1]=73;", {"signature": "sig"}),
+        ("char *p=0; p=sig; p[1]=73;", {"signature": "sig"}),
+        ("struct Alias { char *p; } a={sig}; a.p[1]=73;", {"signature": "sig"}),
+        ("struct Alias { char *p; } a={0}; a.p=sig; a.p[1]=73;", {"signature": "sig"}),
+        ("extern void update(char *); update(sig);", {"signature": "sig"}),
+        ("extern void update(const char *); update(sig);", {"signature": "sig"}),
+    ],
+)
+def test_mutated_registration_string_is_incomplete(tmp_path, change, kwargs):
+    rows, errors = providers([extract(tmp_path, string_registration(change, **kwargs))])
+    if "signature" in kwargs:
+        assert not errors and len(rows) == 1
+        assert rows[0]["signature"] is None and rows[0]["signature_state"] == "unresolved"
+    else:
+        assert errors and not rows
+
+
+@pytest.mark.parametrize("qualifier", ["", "const "])
+def test_unchanged_arrays_are_known(tmp_path, qualifier):
+    rows, errors = providers(
+        [
+            extract(
+                tmp_path,
+                string_registration(
+                    qualifier=qualifier, module="module_name", symbol="symbol_name", signature="sig"
+                ),
+            )
+        ]
+    )
+    assert not errors
+    assert [(r["module"], r["field"], r["signature"]) for r in rows] == [("env", "api", "(i)i")]
+
+
+def test_const_array_reader_preserves_literal(tmp_path):
+    rows, errors = providers(
+        [
+            extract(
+                tmp_path,
+                string_registration(
+                    "extern void read_string(const char *); read_string(sig);",
+                    qualifier="const ",
+                    signature="sig",
+                ),
+            )
+        ]
+    )
+    assert not errors
+    assert rows[0]["signature"] == "(i)i"
+
+
+def test_reassigned_module_pointer_is_not_folded_to_initializer(tmp_path):
+    text = string_registration("extern void update(const char **); update(&p);", module="p")
+    text = text.replace("void reg(void)", 'static const char *p="env"; void reg(void)')
+    rows, errors = providers([extract(tmp_path, text)])
+    assert errors and not rows
+
+
+def test_module_pointer_overwritten_through_an_alias(tmp_path):
+    text = string_registration('const char **alias=&p; *alias="other";', module="p")
+    text = text.replace("void reg(void)", 'static const char *p="env"; void reg(void)')
+    rows, errors = providers([extract(tmp_path, text)])
+    assert errors and not rows
+
+
+def test_embedded_zero_uses_c_string_semantics(tmp_path):
+    rows, errors = providers(
+        [
+            extract(
+                tmp_path,
+                string_registration(
+                    module=r'"env\0ignored"', symbol=r'"api\0ignored"', signature=r'"(i)i\0ignored"'
+                ),
+            )
+        ]
+    )
+    assert not errors
+    assert [(r["module"], r["field"], r["signature"]) for r in rows] == [("env", "api", "(i)i")]
+
+
+def test_changed_row_name_invalidates_table_before_fallback(tmp_path):
+    text = string_registration("symbol_name[0]=120;", symbol="symbol_name")
+    text = text.replace(
+        'static NativeSymbol symbols[]={{symbol_name, impl, "(i)i", 0}};',
+        'static NativeSymbol symbols[]={{symbol_name, impl, "(i)i", 0}, {"api", impl, "(i)i", 0}};',
+    )
+    text = text.replace("symbols, 1)", "symbols, 2)")
+    rows, errors = providers([extract(tmp_path, text)])
+    assert errors and not rows
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    ['static char sig[4]="(i)i";', 'static volatile char sig[]="(i)i";', 'char sig[]="(i)i";'],
+)
+def test_unterminated_volatile_or_externally_mutable_signature_is_unresolved(tmp_path, declaration):
+    text = (
+        STRING_HEADER
+        + declaration
+        + 'static NativeSymbol symbols[]={{"api", impl, (const char *)sig, 0}}; void reg(void) { wasm_runtime_register_natives("env", symbols, 1); }'
+    )
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not errors
+    assert rows[0]["signature_state"] == "unresolved"
+
+
+def test_forwarded_registration_preserves_unchanged_arrays(tmp_path):
+    text = string_registration(module="module_name", symbol="symbol_name", signature="sig")
+    text = text.replace(
+        "void reg(void)",
+        "static int forward(const char *name, NativeSymbol *table, unsigned count) { return wasm_runtime_register_natives(name, table, count); } void reg(void)",
+    )
+    text = text.replace(
+        "wasm_runtime_register_natives(module_name, symbols, 1)", "forward(module_name, symbols, 1)"
+    )
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not errors
+    assert [(r["module"], r["field"], r["signature"]) for r in rows] == [("env", "api", "(i)i")]

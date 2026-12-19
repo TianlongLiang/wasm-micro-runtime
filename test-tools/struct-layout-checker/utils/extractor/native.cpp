@@ -41,25 +41,127 @@ reference(const Expr *e)
         return d->getDecl();
     return nullptr;
 }
-// Follow constant string aliases without confusing an empty string with NULL.
-static const StringLiteral *
-stringLiteral(const Expr *e, unsigned depth = 0)
+static bool
+nativeType(QualType q);
+
+// Collect storage mutations before reading string initializers. A table can
+// precede the function that changes one of its backing strings.
+class StringMutations : public RecursiveASTVisitor<StringMutations>
 {
-    if (depth > 20)
-        return nullptr;
-    e = strip(e);
-    if (auto *literal = dyn_cast_or_null<StringLiteral>(e))
-        return literal;
-    if (auto *variable = dyn_cast_or_null<VarDecl>(reference(e)))
-        return stringLiteral(variable->getInit(), depth + 1);
-    return nullptr;
-}
-std::string
-stringValue(const Expr *e)
-{
-    auto *literal = stringLiteral(e);
-    return literal ? literal->getString().str() : "";
-}
+    std::map<const Decl *, std::set<const Decl *>> aliases;
+    std::set<const Decl *> storage;
+
+    void references(const Stmt *stmt, std::set<const Decl *> &out)
+    {
+        if (!stmt)
+            return;
+        if (auto *ref = dyn_cast<DeclRefExpr>(stmt))
+            if (isa<VarDecl>(ref->getDecl()))
+                out.insert(ref->getDecl()->getCanonicalDecl());
+        for (auto *child : stmt->children())
+            references(child, out);
+    }
+    void write(const Expr *expr)
+    {
+        expr = strip(expr);
+        if (auto *ref = dyn_cast_or_null<DeclRefExpr>(expr))
+            invalid.insert(ref->getDecl()->getCanonicalDecl());
+        else
+            references(expr, storage);
+    }
+
+  public:
+    std::set<const Decl *> invalid;
+    bool VisitVarDecl(VarDecl *decl)
+    {
+        auto type = decl->getType();
+        if ((type->isPointerType() || type->isArrayType())
+            && decl->getFormalLinkage() == Linkage::External
+            && !type.isConstQualified())
+            invalid.insert(decl->getCanonicalDecl());
+        if (decl->hasInit()
+            && (type->isPointerType() || type->isRecordType()
+                || type->isArrayType()))
+            references(decl->getInit(), aliases[decl->getCanonicalDecl()]);
+        return true;
+    }
+    bool VisitBinaryOperator(BinaryOperator *op)
+    {
+        if (op->isAssignmentOp()) {
+            write(op->getLHS());
+            if (op->getLHS()->getType()->isPointerType()) {
+                std::set<const Decl *> targets;
+                references(op->getLHS(), targets);
+                for (auto *target : targets)
+                    references(op->getRHS(), aliases[target]);
+            }
+        }
+        return true;
+    }
+    bool VisitUnaryOperator(UnaryOperator *op)
+    {
+        if (op->isIncrementDecrementOp()
+            || (op->getOpcode() == UO_AddrOf
+                && op->getSubExpr()->getType()->isPointerType()))
+            write(op->getSubExpr());
+        return true;
+    }
+    bool VisitCallExpr(CallExpr *call)
+    {
+        auto *callee = call->getDirectCallee();
+        auto name = callee ? callee->getNameAsString() : "";
+        if (name == "wasm_runtime_register_natives"
+            || name == "wasm_native_register_natives"
+            || name == "wasm_runtime_register_natives_raw"
+            || name == "wasm_native_register_natives_raw"
+            || name == "wasm_runtime_full_init")
+            return true;
+        // The main visitor proves forwarding helpers and rejects unknown
+        // table consumers. Keep their original string storage for that proof.
+        if (call->getNumArgs() == 3
+            && call->getArg(0)->getType()->isPointerType()
+            && call->getArg(1)->getType()->isPointerType()
+            && nativeType(call->getArg(1)->getType()->getPointeeType())
+            && call->getArg(2)->getType()->isIntegerType())
+            return true;
+        for (auto *arg : call->arguments()) {
+            auto q = arg->getType();
+            if (!q->isPointerType())
+                continue;
+            // The conversion to const char * does not make a mutable array
+            // immutable. An unknown callee may retain or cast that address.
+            auto *address = dyn_cast_or_null<UnaryOperator>(strip(arg));
+            if (address && address->getOpcode() == UO_AddrOf)
+                write(address->getSubExpr());
+            references(arg, storage);
+        }
+        return true;
+    }
+    void finish()
+    {
+        std::vector<const Decl *> pending(storage.begin(), storage.end());
+        std::set<const Decl *> seen;
+        while (!pending.empty()) {
+            auto *decl = pending.back();
+            pending.pop_back();
+            if (!seen.insert(decl).second)
+                continue;
+            // Passing a pointer by value does not rewrite its slot. Follow
+            // every possible initializer/assignment to its backing storage.
+            auto q = cast<ValueDecl>(decl)->getType();
+            if (q->isArrayType()) {
+                if (auto *array = dyn_cast<ArrayType>(
+                        q.getCanonicalType().getTypePtr())) {
+                    if (!q.isConstQualified()
+                        && !array->getElementType().isConstQualified())
+                        invalid.insert(decl);
+                }
+            }
+            for (auto *alias : aliases[decl])
+                pending.push_back(alias);
+        }
+    }
+};
 llvm::json::Value
 constant(ASTContext &ctx, const Expr *e)
 {
@@ -87,6 +189,37 @@ nativeType(QualType q)
 }
 class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
 {
+    StringMutations stringMutations;
+    // Follow constant string aliases without confusing an empty string with
+    // NULL.
+    const StringLiteral *stringLiteral(const Expr *e, unsigned depth = 0)
+    {
+        if (depth > 20)
+            return nullptr;
+        e = strip(e);
+        if (auto *literal = dyn_cast_or_null<StringLiteral>(e))
+            return literal->getCharByteWidth() == 1 ? literal : nullptr;
+        if (auto *variable = dyn_cast_or_null<VarDecl>(reference(e))) {
+            if (stringMutations.invalid.count(variable->getCanonicalDecl())
+                || variable->getType().isVolatileQualified())
+                return nullptr;
+            auto *literal = stringLiteral(variable->getInit(), depth + 1);
+            auto q = variable->getType().getCanonicalType();
+            if (literal)
+                if (auto *array = dyn_cast<ConstantArrayType>(q.getTypePtr()))
+                    if (array->getSize().getLimitedValue()
+                        <= literal->getString().split('\0').first.size())
+                        return nullptr; // The declared array has no terminating
+                                        // zero.
+            return literal;
+        }
+        return nullptr;
+    }
+    std::string stringValue(const Expr *e)
+    {
+        auto *literal = stringLiteral(e);
+        return literal ? literal->getString().split('\0').first.str() : "";
+    }
     ASTContext &ctx;
     llvm::json::Object &out;
     std::map<std::string, const FunctionDecl *> funcs;
@@ -387,6 +520,23 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                     return resolve(var->getInit(), n + 1);
         }
         return e;
+    }
+    bool invalidStringReference(const Stmt *stmt)
+    {
+        if (!stmt)
+            return false;
+        if (auto *ref = dyn_cast<DeclRefExpr>(stmt))
+            if (stringMutations.invalid.count(
+                    ref->getDecl()->getCanonicalDecl()))
+                return true;
+        for (auto *child : stmt->children())
+            if (invalidStringReference(child))
+                return true;
+        return false;
+    }
+    std::string resolvedStringValue(const Expr *expr)
+    {
+        return invalidStringReference(expr) ? "" : stringValue(resolve(expr));
     }
     std::string tableName(const Expr *e)
     {
@@ -987,7 +1137,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         item["unresolved"] = initUnknown || referencesUnstable(module)
                              || referencesUnstable(table)
                              || referencesUnstable(count);
-        std::string mn = stringValue(resolve(module));
+        std::string mn = resolvedStringValue(module);
         if (!mn.empty())
             item["module"] = mn;
         if (!tn.empty())
@@ -1060,7 +1210,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                     else if (output->isPointerType()
                              && output->getPointeeType()->isCharType())
                         safe = ++moduleOutputs == 1
-                               && !stringValue(resolve(value)).empty();
+                               && !resolvedStringValue(value).empty();
                     else
                         safe = false;
                 }
@@ -1075,6 +1225,11 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     }
 
   public:
+    void prepareStrings(TranslationUnitDecl *decl)
+    {
+        stringMutations.TraverseDecl(decl);
+        stringMutations.finish();
+    }
     FactsVisitor(ASTContext &ctx, llvm::json::Object &out)
       : ctx(ctx)
       , out(out)
@@ -1195,7 +1350,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                                      "resolved declaration";
                 const Expr *signature = strip(row->getInit(2));
                 if (auto *literal = stringLiteral(signature)) {
-                    auto text = literal->getString().str();
+                    auto text = literal->getString().split('\0').first.str();
                     item["signature"] = text;
                     item["signature_state"] =
                         text.empty() ? "empty" : "present";
@@ -1259,7 +1414,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                     std::string t = tableName(b->getRHS());
                     if (!t.empty())
                         getterTable = t;
-                    auto m = stringValue(resolve(b->getRHS()));
+                    auto m = resolvedStringValue(b->getRHS());
                     if (!m.empty())
                         getterModule = m;
                     observeGetterCount(b->getRHS());
@@ -1552,6 +1707,8 @@ class Consumer : public ASTConsumer
             return;
         }
         FactsVisitor visitor(ctx, out);
+        if (!ctx.getTargetInfo().getTriple().isWasm())
+            visitor.prepareStrings(ctx.getTranslationUnitDecl());
         visitor.TraverseDecl(ctx.getTranslationUnitDecl());
         if (!ctx.getDiagnostics().hasErrorOccurred()) {
             visitor.finish(defaultRegParm);
