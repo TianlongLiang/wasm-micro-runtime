@@ -294,6 +294,8 @@ To run one part of the suite, pass its directory to pytest, for example `python3
 
 Tests that assemble WebAssembly text skip when `wat2wasm` is unavailable. Malformed binary tests still run.
 
+The [review sample](../../samples/wasm-api-check-review/README.md) checks that replay actually measures native records and detects new side files without removing existing build artifacts.
+
 ## How the extractor works
 
 Python coordinates compiler replay, probes, comparisons and reports. The [Clang and LLVM helper](utils/extractor/) evaluates full-width enum values and registration counts, maps nested C initializers to their fields, and reads import types from the linked module. The [native declaration tests](tests/compiler/test_native_ast.py) and [linked guest tests](tests/integration/test_api_e2e.py) cover constants wider than 64 bits and initializers with omitted braces.

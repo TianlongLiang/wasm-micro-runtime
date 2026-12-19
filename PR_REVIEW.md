@@ -501,6 +501,10 @@ An unsupported field category such as an atomic integer gives `LAYOUT_UNSUPPORTE
 
 Registration counts retain the C conversions applied to direct constants, getter results and local variables. A getter’s count can fill a missing constant only when the same getter supplied the table and the count reached the call unchanged. Narrowing and unrelated dynamic counts remain unverified.
 
+#### Review runner and build artifacts
+
+The [review sample](samples/wasm-api-check-review/README.md) checks that replay actually measures native records and detects new side files without removing existing build artifacts.
+
 ### Pipeline integration, updated
 
 1. **Guest database.** Configure the release guest tree with `CMAKE_EXPORT_COMPILE_COMMANDS=ON`. No side build is needed. Keep the outputs of the extra configure in its own build directory. A guest SDK configure can also regenerate ignored files inside its source tree, so run it in CI and not in a developer's tree.

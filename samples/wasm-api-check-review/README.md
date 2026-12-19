@@ -33,7 +33,7 @@ Each line starts with one of these states:
 | `OK` | A control case behaves as expected. Controls show the pattern that the checker already handles. |
 | `CHANGED` | The result matches neither. Inspect it with `-v` and update the review or the scenario. |
 
-The script returns 1 only if a line says `CHANGED`. With GCC as the native compiler, P3 says `FIXED`, because only Clang's `--save-temps` spelling leaks files.
+The script returns 1 only if a line says `CHANGED`. A build or input error returns 2. A successful run prints 17 `FIXED` and six `OK` lines. With `--ccac`, expect 18 `FIXED` and seven `OK` lines.
 
 ## Items
 
@@ -46,7 +46,7 @@ The script returns 1 only if a line says `CHANGED`. With GCC as the native compi
 | V5 | `port_configure` casts to the service's copy of the record, whose enumerators use another prefix with the same values. | `LAYOUT_ENUM` mismatch. | Matching suffixes and values verify, with the `PRIVATE_RECORD_COPY` warning only. |
 | P1 | The native library is built with `-funsigned-char`, as on Arm and ARC targets. The shared record has a `char` array. | `LAYOUT_SIGNEDNESS` mismatch with no hint at the cause. | A dedicated finding, for example `CHAR_SIGNEDNESS`, that names the remedy. |
 | P2 | The native compiler finds the shared header through `native/../shared`. | `PRIVATE_RECORD_COPY` warning for the same definition. | No warning. |
-| P3 | The native commands use Clang's `--save-temps`. | `wamr_probe_*` files appear in the native build directory. | No files outside temporary directories. |
+| P3 | The native commands use `--save-temps`. | Clang left `wamr_probe_*` files in the native build directory. | Native records are measured without new probe files. Existing artifacts are preserved. |
 | C1 | [register_loop.c](native/register_loop.c) logs through a macro that expands to `do { ... } while (0)`. | `PROVIDER_DYNAMIC`, no providers. | 11 providers, as with the plain call in the control. |
 | C2 | Wrappers convert `void *` to a record pointer implicitly: in a local's initializer or in a call argument. | `MEMORY_ROLE` unverified. | Verified, as with the explicit casts in the control (`-DDEMO_EXPLICIT_CASTS`). |
 | C3 | `port_map_points` converts `void *` to `int16_t *`. | `MEMORY_ROLE` unverified, even with explicit casts. | Verified as an `int16_t` array. |

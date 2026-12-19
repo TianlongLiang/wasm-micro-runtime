@@ -103,7 +103,7 @@ SCENARIOS += [
          fixed=dict(status="unverified", findings=[_f("unverified", "PROVIDER_UNRESOLVED")])),
     dict(id="P3", title="probe files left in the build directory by --save-temps",
          config="save-temps", field="leaks", current=dict(leaked=True),
-         fixed=dict(leaked=False)),
+         fixed=dict(leaked=False, measured=True)),
 ]
 CCAC_SCENARIOS = [
     dict(id="C8", title="ccac without -Hnocopyr", config="ccac-banner", field=None,
@@ -173,16 +173,15 @@ def run_scenarios(build, guest_compiler, native_compiler, ccac=None):
         configs["ccac-banner"] = ("register_direct.c", ccac, [], None)
         configs["ccac-quiet"] = ("register_direct.c", ccac, ["-Hnocopyr"], None)
         scenarios += CCAC_SCENARIOS
-    reports, databases = {}, {}
+    reports, databases, existing_probes = {}, {}, {}
     for config, (registration, compiler, flags, guest) in configs.items():
         key = (registration, compiler, tuple(flags))
         if key not in databases:
             files = ["helper.c"] if registration == "port.c" else NATIVE_FILES
             databases[key] = native_db(build / ("native-" + config), compiler, registration,
                                        flags, files)
-            # Remove probe files that an earlier run of P3 left behind.
-            for stale in databases[key].glob("wamr_probe_*"):
-                stale.unlink()
+        # The user can reuse a build directory containing unrelated artifacts.
+        existing_probes[config] = set(databases[key].glob("wamr_probe_*"))
         if guest is None:
             reports[config] = _checker(["lint", "--native-db", databases[key]])
         else:
@@ -194,8 +193,11 @@ def run_scenarios(build, guest_compiler, native_compiler, ccac=None):
     scenarios.sort(key=lambda s: ("VPC".index(s["id"][0]), int(s["id"].split()[0][1:])))
     for scenario in scenarios:
         if scenario["field"] == "leaks":
-            directory = build / ("native-" + scenario["config"])
-            observed = dict(leaked=any(directory.glob("wamr_probe_*")))
+            config = scenario["config"]
+            directory = build / ("native-" + config)
+            new_files = set(directory.glob("wamr_probe_*")) - existing_probes[config]
+            measured = reports[config]["coverage"].get("native_records_probed", 0)
+            observed = dict(leaked=bool(new_files), measured=measured > 0)
         else:
             observed = _observe(reports[scenario["config"]], scenario["field"])
         if _matches(observed, scenario["current"]):
