@@ -23,11 +23,24 @@ def _flags(args, source, cwd, output=None):
     args = iter(args)
     seen = False
     for arg in args:
-        if re.fullmatch(r"--?save-(?:stats|temps)(?:=.*)?", arg):
+        if (re.fullmatch(r"--?save-(?:stats|temps)(?:=.*)?", arg)
+                or arg.startswith("-fproc-stat-report")):
             continue
-        if arg in ("-o", "-MT", "-MF", "-MQ", "-MJ", "--output", "-serialize-diagnostics"):
+        if arg in ("-o", "-MT", "-MF", "-MQ", "-MJ", "--output", "-serialize-diagnostics",
+                   "-gen-cdb-fragment-path"):
             if next(args, None) is None:
                 raise ValueError(f"missing argument to {arg}")
+        elif seen and arg.startswith("-x"):
+            # The disposable input goes at the end of the replay command.
+            # A later language switch did not apply to the recorded input.
+            if arg == "-x" and next(args, None) is None:
+                raise ValueError("missing argument to -x")
+        elif arg in ("-include", "-imacros", "-include-pch", "-D", "-U"):
+            # An option operand can itself be a C filename.
+            value = next(args, None)
+            if value is None:
+                raise ValueError(f"missing argument to {arg}")
+            flags.extend((arg, value))
         elif arg in ("-MD", "-MMD", "-MP", "-c", "-S", "-fsyntax-only",
                      "-fstack-usage", "-fcallgraph-info", "-gsplit-dwarf",
                      "--coverage", "-fprofile-arcs", "-ftest-coverage"):
@@ -49,7 +62,11 @@ def _flags(args, source, cwd, output=None):
               or arg in ("-M", "-MM", "-E", "--", "-Xpreprocessor", "-Xassembler")):
             raise ValueError(f"cannot replay compiler option {arg}")
         elif not arg.startswith("-") and (cwd / arg).resolve() == source:
+            if seen:
+                raise ValueError(f"multiple inputs in compile command for {source}")
             seen = True
+        elif not arg.startswith("-") and language(Path(arg), ()):
+            raise ValueError(f"multiple inputs in compile command for {source}")
         else:
             flags.append(arg)
     if not seen:
@@ -57,13 +74,17 @@ def _flags(args, source, cwd, output=None):
     return flags
 
 
-def language(source, args):
+def language(source, args, cwd=None):
     """Recognize C and already preprocessed C, respecting explicit -x."""
     explicit = None
     options = iter(args)
     for arg in options:
+        if cwd is not None and not arg.startswith("-") and (cwd / arg).resolve() == source:
+            break
         if arg == "-x":
-            explicit = next(options)
+            explicit = next(options, None)
+            if explicit is None:
+                raise ValueError("missing argument to -x")
         elif arg.startswith("-x"):
             explicit = arg[2:]
     if explicit and explicit != "none":
@@ -107,7 +128,7 @@ def commands(database, selected=None, target=None, path_maps=()):
         compiler, *args = entry.get("arguments") or shlex.split(entry["command"])
         if target and not _matches_target(target, entry, args):
             continue
-        lang = language(source, args)
+        lang = language(source, args, cwd)
         if lang and "++" in lang:
             raise ValueError(f"C++ source not checked: {source}. Select a C build target")
         if lang not in ("c", "cpp-output"):

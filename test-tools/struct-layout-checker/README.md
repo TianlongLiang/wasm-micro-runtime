@@ -157,6 +157,8 @@ A helper call can establish the representation of a buffer even in a dead branch
 
 ### Preprocessed sources and compiler options
 
+Replay removes Clang process-statistics reports and compilation-database fragments, including their output destinations. Source language selection uses the `-x` setting in effect at the recorded input. A later `-x none` cannot change that input during replay. Use one source per entry. Commands listing additional C or C++ sources are rejected.
+
 Probes use `__builtin_offsetof` and target character expressions for every input. They append no system headers, including for `-E -P` output and sources containing `#line` directives. The native discovery step recognizes `.i` inputs even when compiled with `-x c`.
 
 Native preprocessed inputs can lose WAMR feature macros. Only registrations with reference-dependent `r` signatures receive a `FEATURE_CONFIG` finding for lost macros. The finding names the preprocessed inputs and accepts an exact import waiver. Conflicting macro definitions still produce a configuration error. Prefer the original native C commands when available. Both single- and double-dash `save-temps` and `save-stats` options are stripped. Explicit diagnostic output destinations are rejected. Vendor listing options remain untested, so use private build outputs when validating a new toolchain.

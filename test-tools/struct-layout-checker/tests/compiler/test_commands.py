@@ -203,3 +203,68 @@ def test_windows_path_map_preserves_suffix_when_casefold_expands(recorded, optio
     assert result["directory"] == "/work/src"
     assert result["file"] == "/work/src/app.c"
     assert result["arguments"] == ["ccac", "-I/work/src/Inc", "-I" + folder + "2/Inc"]
+
+
+@pytest.mark.parametrize("populated", [False, True])
+@pytest.mark.parametrize("mode", ["statistics", "compilation-database"])
+def test_replay_does_not_write_driver_side_reports(tmp_path, mode, populated):
+    from utils.compiler.discovery import read_units
+    from utils.compiler.layouts import measure_records
+
+    source = tmp_path / "api.c"
+    source.write_text("struct Data { int x; };")
+    directory = tmp_path / "reports"
+    directory.mkdir()
+    report = directory / "stats.csv"
+    if populated:
+        report.write_text("original build report")
+    flags = (["-fproc-stat-report=" + str(report)] if mode == "statistics" else
+             ["-gen-cdb-fragment-path", str(directory)])
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps([{"directory": str(tmp_path), "file": "api.c",
+                              "arguments": ["clang", *flags, "-c", "api.c", "-o", "api.o"]}]))
+    def outputs():
+        return {p.name: p.read_bytes() for p in directory.iterdir()}
+    before = outputs()
+    unit, = read_units(db, "native")
+    key = next(r["id"] for r in unit["records"] if r["name"] == "Data")
+    assert measure_records(unit, {key}, unit["_command"])[key]["size"] == 4
+    assert outputs() == before
+
+
+@pytest.mark.parametrize("switch", [["-x", "c"], ["-xc"]])
+def test_language_is_the_one_in_effect_at_the_source(tmp_path, switch):
+    from utils.compiler.discovery import read_units
+    from utils.compiler.layouts import measure_records
+
+    source = tmp_path / "generated.input"
+    source.write_text("struct Data { unsigned x; };")
+    args = ["clang", *switch, source.name, "-x", "none", "-c", "-o", "data.o"]
+    subprocess.run(args, cwd=tmp_path, check=True)
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps([{"directory": str(tmp_path), "file": source.name, "arguments": args}]))
+    unit, = read_units(db, "native")
+    key = next(r["id"] for r in unit["records"] if r["name"] == "Data")
+    assert measure_records(unit, {key}, unit["_command"])[key]["size"] == 4
+
+
+def test_replay_rejects_multiple_inputs_without_mistaking_forced_includes(tmp_path):
+    db = tmp_path / "compile_commands.json"
+    for name in ("forced.c", "first.c", "other.c"):
+        (tmp_path / name).write_text("int x;")
+    entry = {"directory": str(tmp_path), "file": "first.c",
+             "arguments": ["clang", "-include", "forced.c", "-c", "first.c"]}
+    db.write_text(json.dumps([entry]))
+    assert commands(db)[0].flags == ["-include", "forced.c"]
+    entry["arguments"].extend(["-x", "c", "other.c"])
+    db.write_text(json.dumps([entry]))
+    with pytest.raises(ValueError, match="multiple inputs"):
+        commands(db)
+
+
+def test_process_statistics_switches_are_never_replayed(tmp_path):
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps([{"directory": str(tmp_path), "file": "api.c",
+                              "arguments": ["clang", "-fproc-stat-report",
+                                            "-fproc-stat-reportstats.csv", "-c", "api.c"]}]))
+    assert not commands(db)[0].flags
