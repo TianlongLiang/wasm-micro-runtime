@@ -372,4 +372,69 @@ def test_unknown_override_defers_even_a_known_provider(tmp_path, mutation):
     assert report["exit_code"] == 2
     assert all(not i["provider_complete"] for i in report["imports"])
     assert all(i["status"] == "unverified" for i in report["imports"])
-    assert {f["code"] for f in report["findings"]} == {"PROVIDER_DYNAMIC", "PROVIDER_UNRESOLVED"}
+    assert {"PROVIDER_DYNAMIC", "PROVIDER_UNRESOLVED"} <= {f["code"] for f in report["findings"]}
+    assert all(f["status"] != "mismatch" for f in report["findings"])
+
+
+@pytest.mark.parametrize("module", ['"port"', '"env"', "unknown_name()"])
+@pytest.mark.parametrize("mutation", [None, "wrapper", "short"])
+def test_unresolved_registration_scopes_candidate_comparisons(tmp_path, module, mutation):
+    build_sample(tmp_path, mutation)
+    source = tmp_path / "native.c"
+    text = source.read_text().replace(
+        "void register_app", "extern const char *unknown_name(void);\nvoid register_app"
+    )
+    text = text.replace(
+        "sizeof(native_symbols) / sizeof(native_symbols[0]));",
+        "sizeof(native_symbols) / sizeof(native_symbols[0]));\n"
+        "unsigned n=3; n-=1; wasm_runtime_register_natives(" + module + ", native_symbols, n);",
+    )
+    source.write_text(text)
+    report = invoke(tmp_path)
+    complete = module == '"port"'
+    assert all(i["provider_complete"] == complete for i in report["imports"])
+    assert report["exit_code"] == (1 if complete and mutation else 2)
+    candidates = [f for f in report["findings"] if f.get("candidate_provider")]
+    if not complete and mutation:
+        assert candidates
+        if mutation == "short":
+            assert any(f["code"] == "LAYOUT" for f in candidates)
+            assert report["coverage"]["records_checked"] == 0
+        assert all(f["status"] == "unverified" for f in candidates)
+        assert any(f["candidate_status"] == "mismatch" for f in candidates)
+        assert all(f["candidate_provider"]["table"] == "native_symbols" for f in candidates)
+    if complete:
+        assert not candidates
+        assert not any(
+            f["code"] == "PROVIDER_UNRESOLVED" for f in report["findings"] if f.get("field")
+        )
+    gap = next(f for f in report["findings"] if f["code"] == "PROVIDER_DYNAMIC")
+    assert gap["registration_module"] == (
+        "port" if complete else "env" if module == '"env"' else None
+    )
+
+
+def test_opaque_getter_keeps_unknown_side_effects_global(tmp_path):
+    build_sample(tmp_path)
+    source = tmp_path / "native.c"
+    text = source.read_text().replace(
+        "void register_app", "extern unsigned opaque_get(NativeSymbol **);\nvoid register_app"
+    )
+    text = text.replace(
+        "sizeof(native_symbols) / sizeof(native_symbols[0]));",
+        "sizeof(native_symbols) / sizeof(native_symbols[0]));\n"
+        "NativeSymbol *p; unsigned n=opaque_get(&p); "
+        'wasm_runtime_register_natives("port",p,n);',
+    )
+    source.write_text(text)
+    report = invoke(tmp_path)
+    assert report["exit_code"] == 2
+    assert all(not i["provider_complete"] for i in report["imports"])
+    assert all(i["status"] == "unverified" for i in report["imports"])
+    assert any(f.get("registration_module") == "port" for f in report["findings"])
+    assert any(
+        f["code"] == "PROVIDER_UNRESOLVED"
+        and "field" not in f
+        and f.get("registration_module") is None
+        for f in report["findings"]
+    )

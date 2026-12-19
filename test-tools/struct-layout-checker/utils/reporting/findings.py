@@ -24,7 +24,9 @@ def summarize(findings, coverage, **details):
     grouped, records = [], {}
     for item in findings:
         key = item.get("guest_location"), item.get("native_location")
-        if item["code"] == "CHAR_SIGNEDNESS" and all(key):
+        # Candidate findings stay separate so exact import waivers cannot
+        # hide another provider's uncertain evidence or a confirmed mismatch.
+        if item["code"] == "CHAR_SIGNEDNESS" and item["status"] == "mismatch" and all(key):
             if key in records:
                 if item.get("field"):
                     name = f"{item['module']}.{item['field']}"

@@ -73,6 +73,7 @@ def _registrations(units, functions, tables, getters, findings):
                                 "PROVIDER_UNRESOLVED",
                                 f"unresolved helper {call['function']}",
                                 location=call["location"],
+                                registration_module=call.get("module"),
                             )
                         )
                     continue
@@ -341,7 +342,15 @@ def providers(units):
     sorted_extent = defaultdict(int)
 
     def incomplete(call, code, message):
-        findings.append(finding("unverified", code, message, location=call["location"]))
+        findings.append(
+            finding(
+                "unverified",
+                code,
+                message,
+                location=call["location"],
+                registration_module=call.get("module"),
+            )
+        )
 
     for unit, call in calls:
         source, name, module, count = unit, call["table"], call["module"], call["count"]
@@ -352,6 +361,7 @@ def providers(units):
                 continue
             name = getter["table"]
             module = module or getter["module"]
+            call = dict(call, module=module)
             if count is None and call.get("count_getter") == call["getter"]:
                 count = getter["count"]
         source, table = _lookup(tables, source, name)

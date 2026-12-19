@@ -143,3 +143,65 @@ def test_unexpected_checker_exception_is_incomplete(monkeypatch, error):
     assert result["exit_code"] == 2
     assert result["findings"][0]["code"] == "INTERNAL_ERROR"
     assert "demo failure" in result["findings"][0]["message"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_candidate_char_findings_cannot_hide_confirmed_mismatches(tmp_path, reverse):
+    base = dict(path="param[0].name", guest_location="shared.h:1:1", native_location="shared.h:1:1")
+    candidate = dict(
+        module="port", field="read", table="symbols", wrapper="read_value", location="native.c:7:1"
+    )
+    findings = [
+        finding(
+            "unverified",
+            "CHAR_SIGNEDNESS",
+            "candidate read",
+            module="port",
+            field="read",
+            candidate_provider=candidate,
+            candidate_status="mismatch",
+            **base
+        ),
+        finding(
+            "unverified",
+            "CHAR_SIGNEDNESS",
+            "candidate write",
+            module="port",
+            field="write",
+            candidate_provider=dict(candidate, field="write"),
+            candidate_status="mismatch",
+            **base
+        ),
+        finding("mismatch", "CHAR_SIGNEDNESS", "confirmed", module="status", field="get", **base),
+    ]
+    report = summarize(
+        findings[::-1] if reverse else findings,
+        {},
+        imports=[
+            dict(module="port", field=name, status="unverified") for name in ("read", "write")
+        ],
+    )
+    assert report["exit_code"] == 1
+    assert len(report["findings"]) == 3
+    waiver = tmp_path / "waivers.json"
+    waiver.write_text(
+        json.dumps(
+            [
+                dict(
+                    import_="port.read",
+                    code="CHAR_SIGNEDNESS",
+                    path="param[0].name",
+                    reason="reviewed",
+                )
+            ]
+        ).replace("import_", "import")
+    )
+    apply_waivers(report, waiver)
+    assert report["exit_code"] == 1
+    assert len(report["waived"]) == 1
+    assert report["waived"][0]["candidate_provider"] == candidate
+    assert {(f["module"], f["field"], f["status"]) for f in report["findings"]} == {
+        ("port", "write", "unverified"),
+        ("status", "get", "mismatch"),
+    }
+    assert [i["status"] for i in report["imports"]] == ["waived", "unverified"]

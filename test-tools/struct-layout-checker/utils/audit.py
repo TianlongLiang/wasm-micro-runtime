@@ -45,15 +45,18 @@ def _check_import(imp, row, declaration, registrations_complete, scalar_enums=Fa
     # Only guest lowering is independent of the selected provider.
     imp["provider_complete"] = registrations_complete
     if not registrations_complete:
-        return issues + [
+        issues.append(
             finding(
                 "unverified",
                 "PROVIDER_UNRESOLVED",
                 "incomplete registrations prevent provider lookup",
             )
-        ]
+        )
     if not row:
+        if not registrations_complete:
+            return issues
         return issues + [finding("mismatch", "MISSING_PROVIDER", "no matching registration")]
+    independent = len(issues)
     signature = registration_signature(row)
     issues.extend(check_wrapper(row, dict(imp, guest=fn), signature))
     imp["signature"] = row["signature"]
@@ -67,6 +70,25 @@ def _check_import(imp, row, declaration, registrations_complete, scalar_enums=Fa
         if notes:
             imp["notes"] = [dict(path=item["path"], message=item["message"]) for item in notes]
         issues.extend(item for item in memory if item["code"] != "UNUSED_POINTER")
+    if not registrations_complete:
+        provider = {
+            "module": row.get("module", imp["module"]),
+            "field": row.get("field", imp["field"]),
+            "table": row.get("table"),
+            "wrapper": (row.get("function") or {}).get("name"),
+            "location": row.get("location"),
+        }
+        imp["candidate_provider"] = provider
+        imp["records"] = []  # Candidate comparisons cannot establish coverage.
+        for issue in issues[independent:]:
+            issue["candidate_provider"] = provider
+            issue["candidate_status"] = issue["status"]
+            issue["status"] = "unverified"
+            issue["message"] = (
+                f"Known provider {provider['module']}.{provider['field']} "
+                f"in {provider['table']} ({provider['wrapper']}) may be overridden. "
+                + issue["message"]
+            )
     return issues
 
 
@@ -96,14 +118,17 @@ def _check_module(prepared, native_findings, provider_count, measured, scalar_en
     imports, linked, declarations, coverage, _ = prepared
     findings = list(native_findings)
     coverage["providers"] = provider_count
-    registrations_complete = coverage["providers"] > 0 and all(
-        f["code"] == "FEATURE_CONFIG" for f in findings
-    )
+    gaps = [f for f in native_findings if f["code"] != "FEATURE_CONFIG"]
     if not imports:
         findings.append(finding("unverified", "NO_COVERAGE", "no function imports"))
     for imp, row, declaration in zip(imports, linked, declarations):
         if row and row["unit"]:
             row = dict(row, unit=measured.unit(row["unit"]))
+        registrations_complete = provider_count > 0 and all(
+            f.get("registration_module") is not None
+            and f["registration_module"] != imp["module"]
+            for f in gaps
+        )
         issues = _check_import(imp, row, declaration, registrations_complete, scalar_enums)
         imp["status"] = status(issues)
         findings.extend(
