@@ -411,7 +411,7 @@ static inline int demo_app_port_set_gain(const uint32_t *gain)
 
 `records.cpp` accepts an extra `sizeof` argument only for a record pointee, so this facade is not recognized, and the checker falls back to the raw import.
 
-**Fix.** Accept any complete object type as the pointee.
+**Implemented.** Typed guest facades may supply a trailing 32-bit `sizeof` for their last pointer’s complete, fixed-size object type. Variable-length, incomplete and mismatched types cannot establish a constant byte count.
 
 #### C7. Generated sources without line markers
 

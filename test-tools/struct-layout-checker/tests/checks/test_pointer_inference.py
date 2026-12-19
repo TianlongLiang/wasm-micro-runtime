@@ -556,3 +556,34 @@ def test_unused_pointer_note_survives_json_and_text_report(monkeypatch, capsys):
     assert "does not access" in imp["notes"][0]["message"]
     render({"imports":[imp],"findings":[],"exit_code":0,"coverage":{}}, "text")
     assert "does not access" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pointee", ["unsigned", "float", "unsigned [4]"])
+def test_sizeof_length_facade_accepts_complete_scalar_and_array_objects(tmp_path, pointee):
+    declaration = ("typedef " + pointee + " Value;" if "[" not in pointee else
+                   "typedef unsigned Value[4];")
+    facts = extract(tmp_path, declaration + """
+__attribute__((import_module("port"), import_name("read")))
+extern int raw(int ptr, int size);
+static inline int read_value(const Value *p) {
+    return raw((int)p, (int)sizeof(*p));
+}
+int run(void) { Value value = {0}; return read_value(&value); }
+""", mode="guest", flags=("--target=wasm32",))
+    fn = next(f for f in facts["functions"] if f["name"] == "read_value")
+    assert fn.get("forwarding_import", {}).get("field") == "read"
+    assert len(fn["params"]) == 2
+
+
+@pytest.mark.parametrize("pointee", ["void", "struct Incomplete"])
+def test_sizeof_length_facade_rejects_incomplete_object_types(tmp_path, pointee):
+    facts = extract(tmp_path, """
+struct Incomplete;
+__attribute__((import_module("port"), import_name("read")))
+extern int raw(int ptr, int size);
+static inline int read_value(POINTEE *p) {
+    return raw((int)p, sizeof(unsigned));
+}
+""".replace("POINTEE", pointee), mode="guest", flags=("--target=wasm32",))
+    fn = next(f for f in facts["functions"] if f["name"] == "read_value")
+    assert "forwarding_import" not in fn

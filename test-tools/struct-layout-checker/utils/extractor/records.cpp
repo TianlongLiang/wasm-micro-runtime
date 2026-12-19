@@ -240,7 +240,7 @@ functionFact(ASTContext &ctx, const FunctionDecl *f)
                 forwards &= arg && arg->getDecl() == f->getParamDecl(i);
             }
             // A facade may supply a constant byte length for its final
-            // record pointer. Keep this implicit argument in the ABI model.
+            // object pointer. Keep this implicit argument in the ABI model.
             if (call->getNumArgs() != f->getNumParams()) {
                 unsigned n = f->getNumParams();
                 auto *size = n && call->getNumArgs() == n + 1
@@ -250,7 +250,9 @@ functionFact(ASTContext &ctx, const FunctionDecl *f)
                 auto q = n ? f->getParamDecl(n - 1)->getType() : QualType();
                 bool length =
                     size && size->getKind() == UETT_SizeOf && !q.isNull()
-                    && q->isPointerType() && q->getPointeeType()->isRecordType()
+                    && q->isPointerType() && q->getPointeeType()->isObjectType()
+                    && !q->getPointeeType()->isIncompleteType()
+                    && !q->getPointeeType()->isVariablyModifiedType()
                     && ctx.hasSameUnqualifiedType(size->getTypeOfArgument(),
                                                   q->getPointeeType())
                     && call->getArg(n)->getType()->isIntegerType()
