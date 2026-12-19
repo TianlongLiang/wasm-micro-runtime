@@ -180,6 +180,15 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
         if code in ("*", "$") and (nk != "pointer" or gk != "pointer"):
             add("mismatch", "MEMORY_ROLE", path, "Converted pointer signature disagrees with declaration role")
             continue
+        if code == "$" and not all(_byte_pointer(t, False) for t in (nt, gt)):
+            add("mismatch", "MEMORY_ROLE", path, "String conversion requires byte-compatible pointers")
+            continue
+        casts = [e for e in evidence if e.get("kind") in ("record_cast", "unresolved_cast")
+                 and e.get("param") == index]
+        if any(e["kind"] == "unresolved_cast" for e in casts):
+            add("unverified", "MEMORY_ROLE", path,
+                "Native typed access has conflicting or incomplete evidence")
+            continue
         kind = mapping.get("kind")
         if mapping:
             _check_length(mapping, index, codes, native_params, guest_params, add)
@@ -199,17 +208,13 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
             else:
                 add("unverified", "MEMORY_EVIDENCE", path, "Typed offset pointee unavailable")
             continue
-        if kind == "buffer" or code == "$":
-            if not all(_byte_pointer(t, allow_void=kind == "buffer") for t in (nt, gt)):
-                add("mismatch", "MEMORY_ROLE", path, "Buffer or string requires byte-compatible pointers")
+        if kind == "buffer" or (code == "$" and not casts):
             continue
         if nk != "pointer" or gk != "pointer":
             add("unverified", "MEMORY_ROLE", path,
                 "Integer pointer facade has no observed typed address conversion")
             continue
         np, gp = nt.get("pointee", {}), gt.get("pointee", {})
-        casts = [e for e in evidence if e.get("kind") == "record_cast"
-                 and e.get("param") == index]
         if (_byte_pointer(nt, allow_void=True)
                 and gp.get("kind") in SCALAR_KINDS | {"record"}
                 and (casts or not all(_byte_pointer(t, False) for t in (nt, gt)))):

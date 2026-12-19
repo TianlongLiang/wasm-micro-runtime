@@ -184,3 +184,43 @@ void install(void) {
     result = invoke(tmp_path)
     assert result["exit_code"] == 2
     assert result["imports"][0]["status"] == "unverified"
+
+
+@pytest.mark.parametrize("signature", ["($)i", "(*)i", "(*~)i"])
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ("return p[0];", 0),
+        ("return *(unsigned *)p;", 1),
+        ("return ((struct Packet *)p)->value;", 1),
+        ("return *(unsigned *)p + *(short *)p;", 2),
+    ],
+)
+def test_byte_signatures_cannot_hide_wider_native_access(tmp_path, signature, body, expected):
+    from .cli_helpers import build_guest, build_native
+
+    extra = ", unsigned n" if "~" in signature else ""
+    length = ", sizeof(text)" if extra else ""
+    guest = tmp_path / "guest.c"
+    guest.write_text(f"""
+extern int api(char *p{extra});
+int run(void) {{ char text[8] = {{0}}; return api(text{length}); }}
+""")
+    (tmp_path / "native.c").write_text(f"""
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {{ const char *symbol; void *func_ptr;
+    const char *signature; void *attachment; }} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+struct Packet {{ unsigned value; }};
+static int wrapper(wasm_exec_env_t env, char *p{extra}) {{ {body} }}
+static NativeSymbol table[] = {{{{"api", wrapper, "{signature}", 0}}}};
+void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
+""")
+    build_native(tmp_path, compiler="clang")
+    build_guest(guest, tmp_path, "wasm32")
+    report = invoke(tmp_path)
+    assert report["exit_code"] == expected, report
+    if expected:
+        state = "unverified" if expected == 2 else "mismatch"
+        assert report["imports"][0]["status"] == state
+        assert any(f["path"].startswith("param[0]") for f in report["findings"])

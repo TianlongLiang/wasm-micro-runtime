@@ -682,8 +682,12 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                         || local->getType().isVolatileQualified()))
                     valid = false;
             }
-            if (!valid)
+            if (!valid) {
+                // Do not let a byte-buffer or string signature hide a
+                // conflicting or discarded typed conversion.
+                add(p, llvm::json::Object{ { "kind", "unresolved_cast" } });
                 continue;
+            }
             llvm::json::Array helpers;
             for (auto *call : rawRecordCalls[p]) {
                 llvm::json::Array positions;

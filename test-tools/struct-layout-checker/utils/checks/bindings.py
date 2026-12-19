@@ -139,6 +139,7 @@ def _helper_memory(functions, unit, function):
                     valid = False
                     break
             if not valid:
+                evidence.append({"kind": "unresolved_cast", "param": item["param"]})
                 continue
         evidence.append(item)
     for call in function.get("memory_evidence", []):

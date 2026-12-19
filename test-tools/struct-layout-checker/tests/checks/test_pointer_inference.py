@@ -58,8 +58,8 @@ int read_handle(wasm_exec_env_t env, void *p) {
     assert len(fn(facts, 'bytes')['memory_evidence']) == 1
     assert fn(facts, 'array')['memory_evidence'][0]['count_param'] == 1
     assert fn(facts, 'offset')['memory_evidence'][0]['native_type']['kind'] == 'record'
-    assert fn(facts, 'read_handle')['memory_evidence'] == []
-    assert fn(facts, 'aliased_handle')['memory_evidence'] == []
+    for name in ('read_handle', 'aliased_handle'):
+        assert fn(facts, name)['memory_evidence'] == [{"param": 0, "kind": "unresolved_cast"}]
 
 
 def test_offset_fields_require_address_translation(tmp_path):

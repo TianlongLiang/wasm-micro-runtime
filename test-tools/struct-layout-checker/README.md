@@ -113,6 +113,8 @@ When a native pointer parameter has no references in the compiled wrapper, the c
 
 Each inferred pointer conversion must reach a typed use. A null comparison or `sizeof` alone is insufficient. Passing the pointer through variadic arguments, erasing a pointer after arithmetic, or losing the type through a local alias leaves the import unverified.
 
+The `$` signature checks a string argument before the wrapper runs, so it requires guest and native byte pointers even for an unused parameter. For `$`, `*` and `*~`, retained casts to wider scalars or records still require a compatible pointee. Conflicting typed uses remain unverified.
+
 A retained conversion to a scalar pointer supplies the native pointee type. The checker compares category, size, alignment, signedness and applicable enum values, using actual compiler measurements for `ccac`. An ambiguous byte cast alone supplies no wider type. A byte length cannot override a wider typed access.
 
 For raw integer offsets, the checker follows full-width conversions to `wasm_runtime_addr_app_to_native` and unchanged local aliases. The converted pointer must reach a typed use. A discarded cast, narrowing, conflicting pointees or an extra untyped conversion of the same offset leaves it unverified.

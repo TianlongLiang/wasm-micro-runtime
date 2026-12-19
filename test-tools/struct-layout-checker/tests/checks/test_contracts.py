@@ -99,3 +99,12 @@ def test_byte_length_does_not_override_a_wider_scalar_access():
     ]
     issues, _ = memory(reg, guest, records, records)
     assert any(f["code"] == "LAYOUT" for f in issues)
+
+
+def test_string_conversion_requires_guest_bytes_even_if_wrapper_ignores_them():
+    reg, guest, records = fixture()
+    reg["signature"] = "($i)i"
+    reg["function"]["params"][1] = pointer(dict(scalar(), size=1, align=1))
+    reg["function"]["memory_evidence"] = [{"kind": "unused_pointer", "param": 0}]
+    findings, _ = memory(reg, guest, records, records)
+    assert [(f["code"], f["status"]) for f in findings] == [("MEMORY_ROLE", "mismatch")]
