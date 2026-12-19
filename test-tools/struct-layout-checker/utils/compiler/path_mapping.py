@@ -68,6 +68,18 @@ def _windows_arguments(command):
     return result
 
 
+def command_arguments(entry):
+    """Decode recorded arguments before changing option or path spellings."""
+    if entry.get("arguments"):
+        return entry["arguments"]
+    command = entry["command"]
+    return (
+        _windows_arguments(command)
+        if re.match(r"^[A-Za-z]:[\\/]", entry["directory"])
+        else shlex.split(command)
+    )
+
+
 def map_paths(entry, mappings):
     """Relocate paths while preserving compiler definitions and their escapes."""
 
@@ -97,7 +109,45 @@ def map_paths(entry, mappings):
         "-o",
     )
 
+    def forwarded(arg):
+        # Forwarded -D/-U operands are definitions, even when they contain
+        # drive separators or backslashes. Only actual paths are relocated.
+        parts = arg[4:].split(",")
+        mapped, definition, path_operand = [], False, False
+        for part in parts:
+            if definition:
+                mapped.append(part)
+                definition = False
+            elif path_operand:
+                mapped.append(translate(part))
+                path_operand = False
+            elif part in ("-D", "-U"):
+                mapped.append(part)
+                definition = True
+            elif part.startswith(("-D", "-U")):
+                mapped.append(part)
+            elif part in (
+                "-I",
+                "-isystem",
+                "-iquote",
+                "-idirafter",
+                "-include",
+                "-imacros",
+                "-MD",
+                "-MMD",
+                "-MF",
+            ):
+                mapped.append(part)
+                path_operand = True
+            elif part.startswith("-I") and len(part) > 2:
+                mapped.append("-I" + translate(part[2:]))
+            else:
+                mapped.append(part)
+        return arg[:4] + ",".join(mapped)
+
     def argument(arg):
+        if arg.startswith("-Wp,"):
+            return forwarded(arg)
         if not arg.startswith("-"):
             return translate(arg)
         for prefix in path_options:
@@ -108,14 +158,7 @@ def map_paths(entry, mappings):
             return key + "=" + translate(value)
         return arg
 
-    args = entry.get("arguments")
-    if not args:
-        command = entry["command"]
-        args = (
-            _windows_arguments(command)
-            if re.match(r"^[A-Za-z]:[\\/]", entry["directory"])
-            else shlex.split(command)
-        )
+    args = command_arguments(entry)
     mapped, definition = [], False
     for arg in args:
         mapped.append(arg if definition else argument(arg))

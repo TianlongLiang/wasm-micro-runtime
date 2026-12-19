@@ -4,6 +4,7 @@ import re
 from copy import deepcopy
 
 from .commands import ccac_flags
+from .gcc import prepare_for_clang
 from .preprocessed import parse, preprocess
 from .probe import ConstantBatch, measure
 
@@ -18,7 +19,7 @@ void _nop(void);
 def discover(command):
     # Both -dM and -E must produce compiler input without the driver banner.
     # Also cover drivers identified by their version rather than their name.
-    command.flags = ccac_flags(command.flags)
+    command.flags = ccac_flags(command.flags, getattr(command, "replay_keep", ()))
     flags = command.flags
     if "-Hnocopyr" not in flags:
         flags = ["-Hnocopyr", *flags]
@@ -38,7 +39,12 @@ def discover(command):
         raise ValueError("ccac discovery requires a little-endian ILP32 ARC configuration")
     # Use a compatible parser for the preprocessed C only. Never assemble ARC
     # code or determine the native calling convention using this target.
-    flags = ["--target=arm-none-eabi", "-fshort-enums"]
+    # Host ILP32 drivers can emit x86-specific types (including __float128)
+    # in standard headers. Match their reported ABI for parsing only.
+    target = "i386-linux-gnu" if "__i386__" in macros else "arm-none-eabi"
+    if "__i386__" in macros and "__GNUC__" in macros and "__clang__" not in macros:
+        text = prepare_for_clang(defines, text)
+    flags = ["--target=" + target, "-fshort-enums"]
     flags.extend(
         f
         for f in command.flags

@@ -2,11 +2,40 @@
 
 import json
 import re
-import shlex
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
-from .path_mapping import map_paths, parse_mappings
+from .path_mapping import command_arguments, map_paths, parse_mappings
+
+_REPLAY = ContextVar("wamr_api_replay", default=(frozenset(), frozenset()))
+
+
+@contextmanager
+def replay_scope(keep=(), drop=()):
+    keep, drop = frozenset(keep), frozenset(drop)
+    if keep & drop:
+        raise ValueError("an option cannot occur in both --replay-keep and --replay-drop")
+    if any(not value.startswith("-") or value == "-" for value in keep | drop):
+        raise ValueError("--replay-keep and --replay-drop require complete compiler options")
+    token = _REPLAY.set((keep, drop))
+    try:
+        yield
+    finally:
+        _REPLAY.reset(token)
+
+
+def _override(option):
+    keep, drop = _REPLAY.get()
+    return "keep" if option in keep else "drop" if option in drop else None
+
+
+def _unsupported(option):
+    return ValueError(
+        f"cannot replay compiler option {option}. Review this option and use "
+        f"--replay-drop={option} to omit it or --replay-keep={option} to preserve it"
+    )
 
 
 @dataclass
@@ -16,6 +45,7 @@ class Command:
     flags: list
     cwd: Path
     input_name: str = ""
+    replay_keep: tuple = ()
 
     def __post_init__(self):
         # source is the canonical identity for selection and deduplication.
@@ -87,14 +117,23 @@ _UNSUPPORTED_PREFIXES = (
 )
 
 
-def ccac_flags(flags):
-    """Drop dependency generation and reject unreviewed vendor side effects."""
+def ccac_flags(flags, keep=()):
+    """Preserve vendor target options while containing known side outputs."""
     result = []
     for flag in flags:
-        if flag in ("-Humake", "-Hmake"):
+        override = "keep" if flag in keep else _override(flag)
+        if override == "drop":
             continue
-        if flag.startswith("-H") and flag != "-Hnocopyr":
-            raise ValueError(f"cannot replay compiler option {flag}")
+        if override == "keep":
+            result.append(flag)
+            continue
+        if flag in ("-Humake", "-Hmake") or flag.startswith(("-Hdepend=", "-Hmakeof=")):
+            continue
+        if any(
+            flag == name or flag.startswith(name + "=")
+            for name in ("-Hkeepasm", "-Hkeeptmp", "-Hbatch")
+        ):
+            raise _unsupported(flag)
         if flag == "-flto" or flag.startswith("-flto="):
             raise ValueError("ccac LTO preprocessing is unsupported for compiler discovery")
         result.append(flag)
@@ -106,16 +145,20 @@ def _preprocessor_flags(arg):
     tokens = iter(arg[4:].split(","))
     result = []
     for token in tokens:
-        if token in ("-D", "-U", "-I"):
+        if token in ("-MD", "-MMD", "-MF", "-MT", "-MQ"):
+            _operand(tokens, token)
+        elif token in ("-MP", "-MG"):
+            continue
+        elif token in ("-D", "-U", "-I"):
             value = _operand(tokens, token)
             # Splitting a forwarded switch exposes a new driver argument.
             if not value or value.startswith("@"):
-                raise ValueError(f"cannot replay compiler option {arg}")
+                raise _unsupported(arg)
             result.extend((token, value))
         elif token.startswith(("-D", "-U", "-I")) and len(token) > 2:
             result.append(token)
         else:
-            raise ValueError(f"cannot replay compiler option {arg}")
+            raise _unsupported(arg)
     return result
 
 
@@ -130,9 +173,20 @@ def _assembler_flags(arg):
         "--execstack",
         "--compress-debug-sections",
         "--nocompress-debug-sections",
+        "-mrelax-relocations=yes",
+        "-mrelax-relocations=no",
     }
-    if any(token not in allowed for token in arg[4:].split(",")):
-        raise ValueError(f"cannot replay compiler option {arg}")
+    tokens = iter(arg[4:].split(","))
+    for token in tokens:
+        if token in allowed or re.fullmatch(r"--gdwarf-[2-5]", token):
+            continue
+        if token.startswith("-I") and len(token) > 2:
+            continue
+        if token == "--defsym":
+            definition = _operand(tokens, token)
+            if re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*=(?:-?[0-9]+|0x[0-9a-fA-F]+)", definition):
+                continue
+        raise _unsupported(arg)
 
 
 def _operand(args, option):
@@ -142,13 +196,40 @@ def _operand(args, option):
     return value
 
 
-def _flags(args, source, cwd, output=None):
+def _flags(args, source, cwd, output=None, overrides=None):
     """Preserve the command's input spelling and semantics without overwriting build outputs."""
     flags = []
     explicit_output = any(a in ("-o", "--output") or a.startswith("--output=") for a in args)
     args = iter(args)
     seen = None
     for arg in args:
+        override = (overrides or {}).get(arg) or _override(arg)
+        if override:
+            # Known paired switches consume their operand as one option.
+            paired = arg in (
+                *_OUTPUT_PATHS,
+                "-include",
+                "-imacros",
+                "-include-pch",
+                "-D",
+                "-U",
+                "-I",
+                "-isystem",
+                "-iquote",
+                "-idirafter",
+                "-isysroot",
+                "--sysroot",
+                "-B",
+                "-x",
+                "-Xassembler",
+                "-Xpreprocessor",
+            )
+            value = _operand(args, arg) if paired else None
+            if override == "keep":
+                flags.append(arg)
+                if value is not None:
+                    flags.append(value)
+            continue
         if arg in _OUTPUT_PATHS:
             _operand(args, arg)
         elif arg in _OUTPUT_FLAGS or arg.startswith(_OUTPUT_PREFIXES):
@@ -171,7 +252,7 @@ def _flags(args, source, cwd, output=None):
             if arg[2:] != output and not arg.endswith((".o", ".obj")):
                 raise ValueError(f"ambiguous output option {arg}, use -o FILE")
         elif arg in _UNSUPPORTED_FLAGS or arg.startswith(_UNSUPPORTED_PREFIXES):
-            raise ValueError(f"cannot replay compiler option {arg}")
+            raise _unsupported(arg)
         elif not arg.startswith("-") and (cwd / arg).resolve() == source:
             if seen:
                 raise ValueError(f"multiple inputs in compile command for {source}")
@@ -254,13 +335,22 @@ def commands(database, selected=None, target=None, path_maps=()):
     result = {}
     mappings = parse_mappings(path_maps)
     for entry in _entries(path):
+        original_arguments = command_arguments(entry)
         if mappings:
             entry = map_paths(entry, mappings)
         cwd = Path(entry["directory"])
         source = (cwd / entry["file"]).resolve()
         if selected and source != Path(selected).resolve():
             continue
-        compiler, *args = entry.get("arguments") or shlex.split(entry["command"])
+        arguments = command_arguments(entry)
+        overrides = {}
+        for original, mapped in zip(original_arguments, arguments, strict=True):
+            decision = _override(original)
+            if mapped in overrides and overrides[mapped] != decision:
+                raise ValueError("path mapping makes replay overrides ambiguous")
+            overrides[mapped] = decision
+        kept = tuple(option for option, decision in overrides.items() if decision == "keep")
+        compiler, *args = arguments
         if target and not _matches_target(target, entry, args):
             continue
         lang = language(source, args, cwd)
@@ -270,10 +360,10 @@ def commands(database, selected=None, target=None, path_maps=()):
             continue
         if not cwd.is_absolute() or source in result:
             raise ValueError(f"{source} requires an absolute directory and one command")
-        flags, input_name = _flags(args, source, cwd, entry.get("output"))
+        flags, input_name = _flags(args, source, cwd, entry.get("output"), overrides)
         if Path(compiler).name.lower() in ("ccac", "ccac.exe"):
-            flags = ccac_flags(flags)
-        result[source] = Command(compiler, source, flags, cwd, input_name)
+            flags = ccac_flags(flags, kept)
+        result[source] = Command(compiler, source, flags, cwd, input_name, kept)
     if not result:
         raise ValueError(f"no C command for {selected or target or path}")
     return list(result.values())

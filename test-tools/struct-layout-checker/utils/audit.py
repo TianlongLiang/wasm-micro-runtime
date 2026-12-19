@@ -11,6 +11,7 @@ from .checks.guest import declaration_message, find_candidates, resolve_declarat
 from .checks.layout_only import check_layout
 from .checks.signatures import check_lowering, check_wrapper, registration_signature
 from .compiler.batches import Measurements, header_records
+from .compiler.commands import replay_scope
 from .compiler.ccac import measure_wrappers
 from .compiler.discovery import read_imports, read_units
 from .compiler.process import timeout, timeout_scope
@@ -125,8 +126,7 @@ def _check_module(prepared, native_findings, provider_count, measured, scalar_en
         if row and row["unit"]:
             row = dict(row, unit=measured.unit(row["unit"]))
         registrations_complete = provider_count > 0 and all(
-            f.get("registration_module") is not None
-            and f["registration_module"] != imp["module"]
+            f.get("registration_module") is not None and f["registration_module"] != imp["module"]
             for f in gaps
         )
         issues = _check_import(imp, row, declaration, registrations_complete, scalar_enums)
@@ -235,7 +235,8 @@ def run(args):
     with timeout_scope(getattr(args, "timeout", None)):
         try:
             timeout()
-            result = _audit(args)
+            with replay_scope(getattr(args, "replay_keep", ()), getattr(args, "replay_drop", ())):
+                result = _audit(args)
         except INPUT_ERRORS as exc:
             result = input_error(exc)
         except Exception as exc:

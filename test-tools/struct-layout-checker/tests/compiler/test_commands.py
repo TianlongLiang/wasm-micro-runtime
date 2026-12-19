@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from utils.compiler.commands import commands
+from utils.compiler.commands import commands, replay_scope
 from utils.compiler.discovery import read_units
 from utils.compiler.layouts import measure_records
 from utils.compiler.path_mapping import source_position
@@ -37,7 +37,9 @@ def test_long_dependency_aliases_leave_build_outputs_untouched(tmp_path, compile
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
-@pytest.mark.parametrize("flag", ["-Humake", "-Hmake", "-Hnocopyr"])
+@pytest.mark.parametrize(
+    "flag", ["-Humake", "-Hmake", "-Hdepend=deps.d", "-Hmakeof=deps.d", "-Hnocopyr"]
+)
 def test_ccac_known_output_options_are_removed(tmp_path, flag):
     db = _database(tmp_path, ["ccac", flag, "-arcv2hs", "-c", "api.c"])
     assert commands(db)[0].flags == ([flag, "-arcv2hs"] if flag == "-Hnocopyr" else ["-arcv2hs"])
@@ -47,14 +49,11 @@ def test_ccac_known_output_options_are_removed(tmp_path, flag):
     "flag",
     [
         "-Hkeepasm=output.s",
-        "-Hmakeof=deps.d",
-        "-Hdepend=deps.d",
         "-Hkeeptmp",
         "-Hbatch=commands",
-        "-Hunknown",
     ],
 )
-def test_unknown_ccac_h_options_fail_before_launching_the_compiler(tmp_path, flag):
+def test_ccac_side_outputs_fail_before_launching_the_compiler(tmp_path, flag):
     db = _database(tmp_path, ["ccac", flag, "-c", "api.c"])
     with pytest.raises(ValueError, match="cannot replay"):
         commands(db)
@@ -103,7 +102,6 @@ def test_diagnostic_and_instrumentation_options_do_not_write_files(tmp_path, opt
         "-Wa,-al=listing.txt",
         "-Wa,--MD,deps.d",
         "-Wa,@options",
-        "-Wp,-MD,deps.d",
         "-Wp,@options",
         "-Wp,-I,@options",
         "-Wp,-D,@options",
@@ -430,3 +428,219 @@ extern Value demo(struct Header *p);
         assert unit["feature_macros"]["WASM_ENABLE_REF_TYPES"] == 1
     else:
         assert (demo["module"], demo["field"]) == ("svc", "demo")
+
+
+def test_complete_vendor_command_preserves_target_options_and_existing_files(tmp_path):
+    driver = tmp_path / "ccac"
+    driver.write_text("""#!/usr/bin/env python3
+import json, pathlib, subprocess, sys
+args = sys.argv[1:]
+target = ["-HL", "-Hnosdata", "-Hoff=Stackcheck_alloca", "-Hnocrt",
+          "-Hnoarcexlib", "-Hno_default_include", "-Hld_cycles=1", "-Hnocopyr",
+          "-Htarget_variant=demo"]
+if not all(flag in args for flag in target):
+    sys.exit(9)
+if any(flag.startswith(("-Humake", "-Hmake", "-Hdepend=", "-Hmakeof=")) for flag in args):
+    pathlib.Path("unexpected.d").write_text("replay output")
+    sys.exit(10)
+sys.exit(subprocess.call(["gcc", *[arg for arg in args if arg not in target]]))
+""")
+    driver.chmod(0o755)
+    source = tmp_path / "api.c"
+    source.write_text("struct Data { unsigned value; };")
+    flags = [
+        "-HL",
+        "-Hnosdata",
+        "-Hoff=Stackcheck_alloca",
+        "-Hnocrt",
+        "-Hnoarcexlib",
+        "-Hno_default_include",
+        "-Hld_cycles=1",
+        "-Hnocopyr",
+        "-Htarget_variant=demo",
+        "-std=c17",
+        "-Werror",
+        "-DDEMO_ABI=1",
+        "-O2",
+        "-Humake",
+        "-Hmake",
+        "-Hdepend=deps.d",
+        "-Hmakeof=existing.d",
+    ]
+    deps = tmp_path / "existing.d"
+    deps.write_text("preserve existing dependencies")
+    db = _database(tmp_path, [str(driver), *flags, "-c", "api.c", "-o", "api.o"])
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    (command,) = commands(db)
+    assert command.flags == flags[:-4]
+    assert measure(
+        command.compiler, command.input_name, command.flags, command.cwd, ["sizeof(struct Data)"]
+    )[1] == [4]
+    assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+
+@pytest.mark.parametrize("flag", ["-Hkeepasm", "-Hkeepasm=out.s", "-Hkeeptmp=1", "-Hbatch"])
+def test_vendor_output_option_near_variants_are_rejected(tmp_path, flag):
+    db = _database(tmp_path, ["ccac", "-HL", flag, "-c", "api.c"])
+    with pytest.raises(ValueError, match="cannot replay"):
+        commands(db)
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "-Wp,-MD,deps.d",
+        "-Wp,-MMD,deps.d",
+        "-Wp,-MD,deps.d,-DCOUNT=8",
+        "-Wp,-MMD,deps.d,-MT,obj,-MP,-DCOUNT=8",
+    ],
+)
+def test_forwarded_dependency_output_is_removed_without_losing_macros(tmp_path, flag):
+    (tmp_path / "api.c").write_text("struct Data { char data[COUNT]; };")
+    deps = tmp_path / "deps.d"
+    deps.write_text("existing dependencies")
+    db = _database(tmp_path, ["gcc", "-DCOUNT=4", flag, "-c", "api.c"])
+    (command,) = commands(db)
+    assert command.flags == ["-DCOUNT=4"] + (["-DCOUNT=8"] if "COUNT=8" in flag else [])
+    assert measure(
+        command.compiler, command.input_name, command.flags, command.cwd, ["sizeof(struct Data)"]
+    )[1] == ([8] if "COUNT=8" in flag else [4])
+    assert deps.read_text() == "existing dependencies"
+    assert {p.name for p in tmp_path.iterdir()} == {"api.c", "deps.d", "compile_commands.json"}
+
+
+@pytest.mark.parametrize("flag", ["-Wp,-MD", "-Wp,-MMD", "-Wp,-MT"])
+def test_forwarded_dependency_destination_is_required(tmp_path, flag):
+    db = _database(tmp_path, ["gcc", flag, "-c", "api.c"])
+    with pytest.raises(ValueError, match="missing argument"):
+        commands(db)
+
+
+def test_replay_overrides_precede_builtins_and_are_scoped(tmp_path):
+    db = _database(tmp_path, ["ccac", "-Hkeepasm=out.s", "-Wa,--custom", "-HL", "-c", "api.c"])
+    with pytest.raises(ValueError, match="--replay-drop=.*--replay-keep="):
+        commands(db)
+    with replay_scope(keep=["-Hkeepasm=out.s"], drop=["-Wa,--custom", "-HL"]):
+        assert commands(db)[0].flags == ["-Hkeepasm=out.s"]
+    with pytest.raises(ValueError, match="--replay-"):
+        commands(db)
+
+
+def test_replay_keep_preserves_assembler_option_for_real_probe(tmp_path):
+    (tmp_path / "api.c").write_text("struct Data { unsigned value; };")
+    db = _database(tmp_path, ["gcc", "-Wa,--gdwarf-5", "-c", "api.c"])
+    with replay_scope(keep=["-Wa,--gdwarf-5"]):
+        (command,) = commands(db)
+        assert command.flags == ["-Wa,--gdwarf-5"]
+        assert measure(
+            command.compiler,
+            command.input_name,
+            command.flags,
+            command.cwd,
+            ["sizeof(struct Data)"],
+        )[1] == [4]
+
+
+@pytest.mark.parametrize("keep,drop", [(["-Wa,--x"], ["-Wa,--x"]), (["api.c"], []), ([], [""])])
+def test_replay_override_errors_are_explicit(keep, drop):
+    with pytest.raises(ValueError, match="replay-"):
+        with replay_scope(keep, drop):
+            pass
+
+
+def test_dropping_a_paired_option_removes_its_operand(tmp_path):
+    db = _database(tmp_path, ["gcc", "-include", "missing.h", "-D", "VALUE=1", "-c", "api.c"])
+    with replay_scope(drop=["-include"]):
+        assert commands(db)[0].flags == ["-D", "VALUE=1"]
+
+
+@pytest.mark.parametrize("compiler", ["clang", "gcc"])
+@pytest.mark.parametrize("option", ["-Wp,-IC:/demo/include", "-Wp,-I,C:/demo/include"])
+def test_forwarded_includes_and_definitions_keep_path_mapping_semantics(tmp_path, compiler, option):
+    (tmp_path / "include").mkdir()
+    (tmp_path / "include/config.h").write_text("#define COUNT 7\n")
+    (tmp_path / "api.c").write_text('#include "config.h"\nstruct Data { char bytes[COUNT]; };\n')
+    definition = r'-Wp,-DROOT="C:\\demo"'
+    db = _database(
+        tmp_path, [compiler, "-Werror", definition, option, "-c", "C:/demo/api.c"], "C:/demo/api.c"
+    )
+    entries = json.loads(db.read_text())
+    entries[0]["directory"] = "C:/demo"
+    db.write_text(json.dumps(entries))
+    mappings = ["C:/demo=" + str(tmp_path)]
+    (command,) = commands(db, path_maps=mappings)
+    assert command.flags[1] == definition[4:]
+    assert not any("C:/demo/include" in flag for flag in command.flags)
+    (unit,) = read_units(db, "native", path_maps=mappings)
+    assert any(record["name"] == "Data" for record in unit["records"])
+    assert measure(
+        command.compiler,
+        command.input_name,
+        command.flags,
+        command.cwd,
+        ["sizeof(struct Data)", "sizeof(ROOT)"],
+    )[1] == [7, 8]
+
+
+@pytest.mark.parametrize("decision", ["keep", "drop"])
+@pytest.mark.parametrize(
+    "driver,option",
+    [
+        ("gcc", "-foptimization-record-file=C:/demo/result.yaml"),
+        ("ccac", "-Hkeepasm=C:/demo/result.s"),
+    ],
+)
+def test_replay_overrides_match_the_original_spelling_before_mapping(
+    tmp_path, decision, driver, option
+):
+    from utils.compiler.commands import ccac_flags
+
+    db = _database(tmp_path, [driver, option, "-c", "C:/demo/api.c"], "C:/demo/api.c")
+    entry = json.loads(db.read_text())[0]
+    entry["directory"] = "C:/demo"
+    db.write_text(json.dumps([entry]))
+    mappings = ["C:/demo=" + str(tmp_path)]
+    with pytest.raises(ValueError, match="cannot replay"):
+        commands(db, path_maps=mappings)
+    with replay_scope(**{decision: [option]}):
+        (command,) = commands(db, path_maps=mappings)
+        expected = [option.replace("C:/demo", str(tmp_path))] if decision == "keep" else []
+        assert command.flags == expected
+        if driver == "ccac":
+            # Version-based vendor discovery filters the flags a second time.
+            assert ccac_flags(command.flags, command.replay_keep) == expected
+
+
+@pytest.mark.parametrize(
+    "option", ["-isystem", "-iquote", "-idirafter", "-B", "-isysroot", "--sysroot"]
+)
+def test_dropping_a_path_option_consumes_its_directory(tmp_path, option):
+    db = _database(tmp_path, ["clang", option, "discarded/include", "-DKEEP=1", "-c", "api.c"])
+    with replay_scope(drop=[option]):
+        assert commands(db)[0].flags == ["-DKEEP=1"]
+
+
+def test_path_mapping_cannot_broaden_an_exact_override(tmp_path):
+    original = "-Hkeepasm=C:/demo/result.s"
+    local = "-Hkeepasm=" + str(tmp_path / "result.s")
+    db = _database(tmp_path, ["ccac", original, local, "-c", "C:/demo/api.c"], "C:/demo/api.c")
+    entry = json.loads(db.read_text())[0]
+    entry["directory"] = "C:/demo"
+    db.write_text(json.dumps([entry]))
+    with replay_scope(keep=[original]):
+        with pytest.raises(ValueError, match="overrides ambiguous"):
+            commands(db, path_maps=["C:/demo=" + str(tmp_path)])
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["-Wa,-I.", "-Wa,--defsym,DEMO=1", "-Wa,-mrelax-relocations=no", "-Wa,--gdwarf-5"],
+)
+def test_additional_assembler_options_have_no_layout_effect(tmp_path, option):
+    db = _database(tmp_path, ["gcc", option, "-c", "api.c"])
+    assert commands(db)[0].flags == []
+    with replay_scope(keep=[option]):
+        assert commands(db)[0].flags == [option]
+    unsafe = _database(tmp_path, ["gcc", option + ",-al=listing", "-c", "api.c"])
+    with pytest.raises(ValueError, match="cannot replay"):
+        commands(unsafe)

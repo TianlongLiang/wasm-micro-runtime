@@ -47,6 +47,15 @@ def main(argv=None):
             metavar="FROM=TO",
             help="translate a native build path or compiler for local replay (repeatable)",
         )
+        for action in ("keep", "drop"):
+            cmd.add_argument(
+                "--replay-" + action,
+                action="append",
+                default=[],
+                metavar="OPTION",
+                help=action + " an exact compiler option before built-in replay filtering "
+                "(repeatable, use --replay-" + action + "=-OPTION)",
+            )
         cmd.add_argument("--format", choices=["text", "json"], default="text")
         cmd.add_argument(
             "--waivers", metavar="FILE", help="reviewed exceptions for exact import findings"

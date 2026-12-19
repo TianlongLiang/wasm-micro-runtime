@@ -41,17 +41,7 @@ def _for_clang(source):
     return pattern.sub(normalize, source)
 
 
-def discover(compiler, source, flags, cwd):
-    """Use GCC for preprocessing and Clang only to discover semantic candidates.
-
-    Layout facts returned here remain candidates for the actual compiler's
-    independent probes. Unsupported GCC syntax or target flags must fail.
-    """
-    flags = list(flags)
-    target = run([compiler, *flags, "-dumpmachine"], cwd).strip()
-    if not re.fullmatch(r"[a-zA-Z0-9_.+-]+", target):
-        raise ValueError("GCC did not report a usable target triple")
-    defines, preprocessed = preprocess(compiler, source, flags, cwd)
+def prepare_for_clang(defines, preprocessed):
     # GCC's glibc declarations use the C floating type spelling that Clang
     # exposes as __float128 on x86. Preserve the original preprocessor branches.
     macro_values = dict(re.findall(r"^#define (\w+) (.*)$", defines, re.M))
@@ -72,6 +62,21 @@ def discover(compiler, source, flags, cwd):
     if macro_values.get("__SIZEOF_FLOAT128__") == "16":
         aliases.append("typedef __float128 _Float128;")
     preprocessed = "\n".join(aliases) + "\n" + preprocessed
+    return _for_clang(preprocessed)
+
+
+def discover(compiler, source, flags, cwd):
+    """Use GCC for preprocessing and Clang only to discover semantic candidates.
+
+    Layout facts returned here remain candidates for the actual compiler's
+    independent probes. Unsupported GCC syntax or target flags must fail.
+    """
+    flags = list(flags)
+    target = run([compiler, *flags, "-dumpmachine"], cwd).strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_.+-]+", target):
+        raise ValueError("GCC did not report a usable target triple")
+    defines, preprocessed = preprocess(compiler, source, flags, cwd)
+    preprocessed = prepare_for_clang(defines, preprocessed)
     # Preprocessing already applied include paths, definitions and language
     # conditions. Clang still needs flags governing ABI and language semantics.
     abi_flags = (
@@ -88,4 +93,4 @@ def discover(compiler, source, flags, cwd):
         "-fno-ms-extensions",
     )
     replay = [f for f in flags if f.startswith(abi_flags) and f != "-mindirect-branch-register"]
-    return parse(source, _for_clang(preprocessed), defines, ["--target=" + target, *replay], cwd)
+    return parse(source, preprocessed, defines, ["--target=" + target, *replay], cwd)
