@@ -122,14 +122,14 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
             _scalar_record(guest_type, guest_unit.get("endian")),
             _scalar_record(native_type, native_unit.get("endian")), path))
 
-    def compare_records(guest_record, native_record, path):
+    def compare_records(guest_record, native_record, path, index):
         if guest_record is None or native_record is None:
             add("unverified", "MEMORY_EVIDENCE", path,
                 "Record declaration unavailable or ambiguous")
             return
         # Accept a guest pointer as an offset only where this wrapper translates it.
         offsets = {e["offset_field"] for e in evidence
-                   if "offset_field" in e and e["record"] == native_record["id"]}
+                   if e.get("offset_param") == index and e["record"] == native_record["id"]}
         findings.extend(compare_record(guest_record, native_record, path,
                                        native_records=native_records, guest_records=guest_records,
                                        offset_fields=offsets, checked=checked))
@@ -187,7 +187,7 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
             gp, observed = gt.get("pointee", {}), mapping.get("native_type", {})
             if gp.get("kind") == "record" and observed.get("kind") == "record":
                 compare_records(guest_records.get(gp.get("record")),
-                                native_records.get(observed.get("record")), path)
+                                native_records.get(observed.get("record")), path, index)
             elif gp.get("kind") in SCALAR_KINDS and observed.get("kind") in SCALAR_KINDS:
                 compare_scalars(gp, observed, path)
             else:
@@ -230,7 +230,7 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
                         "Erased native pointer uses a separate record definition",
                         native_location=native_record.get("location"),
                         guest_location=guest_record.get("location"))
-                compare_records(guest_record, native_record, path)
+                compare_records(guest_record, native_record, path, index)
             else:
                 add("unverified", "MEMORY_EVIDENCE", path, "Inferred record definition unavailable")
             continue
@@ -249,7 +249,7 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
                 add("unverified", "MEMORY_EVIDENCE", path,
                     "Validation element type differs from the wrapper pointee")
                 continue
-            compare_records(guest_records.get(gp.get("record")), native_record, path)
+            compare_records(guest_records.get(gp.get("record")), native_record, path, index)
         elif np.get("kind") in SCALAR_KINDS and gp.get("kind") in SCALAR_KINDS:
             compare_scalars(gp, np, path)
         else:

@@ -513,6 +513,10 @@ The checker rejects volatile symbol tables, escaped or rewritten output paramete
 
 `wasm_runtime_full_init` can supply a registration from a local `RuntimeInitArgs` or an unchanged alias. A known zero count means no registration. An unknown, reassigned or escaped initializer keeps provider discovery incomplete, even if the selection contains other static providers.
 
+#### Parameter-specific embedded offsets
+
+Embedded address evidence is scoped to the wrapper parameter and the full member path, including named nested unions. Converting `a->first.ptr` cannot establish a conversion for `a->second.ptr`, another argument with the same type or an unrelated local.
+
 ### Pipeline integration, updated
 
 1. **Guest database.** Configure the release guest tree with `CMAKE_EXPORT_COMPILE_COMMANDS=ON`. No side build is needed. Keep the outputs of the extra configure in its own build directory. A guest SDK configure can also regenerate ignored files inside its source tree, so run it in CI and not in a developer's tree.

@@ -435,11 +435,31 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             || name == "wasm_runtime_validate_app_addr") {
             auto *expr = resolve(lastArg(
                 call, name == "wasm_runtime_validate_app_addr" ? 2 : 1));
-            if (auto *member = dyn_cast_or_null<MemberExpr>(expr)) {
-                if (auto *field = dyn_cast<FieldDecl>(member->getMemberDecl()))
-                    observations.push_back(llvm::json::Object{
-                        { "record", recordId(ctx, field->getParent()) },
-                        { "offset_field", field->getNameAsString() } });
+            // Keep the complete path back to the wrapper parameter. Two
+            // parameters can share a type without sharing conversion evidence.
+            std::string path;
+            const RecordDecl *record = nullptr;
+            while (auto *member = dyn_cast_or_null<MemberExpr>(expr)) {
+                auto *field = dyn_cast<FieldDecl>(member->getMemberDecl());
+                if (!field)
+                    break;
+                if (!field->getName().empty())
+                    path = field->getNameAsString()
+                           + (path.empty() ? "" : "." + path);
+                record = field->getParent();
+                expr = resolve(member->getBase());
+            }
+            if (auto *op = dyn_cast_or_null<UnaryOperator>(expr))
+                if (op->getOpcode() == UO_Deref)
+                    expr = resolve(op->getSubExpr());
+            auto *param = directParameter(expr);
+            if (record && param && param->getFunctionScopeIndex() > 0
+                && !assignments.count(param)) {
+                observations.push_back(llvm::json::Object{
+                    { "record", recordId(ctx, record) },
+                    { "offset_param",
+                      (int64_t)param->getFunctionScopeIndex() - 1 },
+                    { "offset_field", path } });
             }
         }
         if (name != "wasm_runtime_validate_native_addr"

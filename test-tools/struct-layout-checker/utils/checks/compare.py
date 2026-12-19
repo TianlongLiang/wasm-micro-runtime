@@ -19,6 +19,7 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
     union_layout = False
     union_schema = False
     char_reported = set()
+    offset_paths = {path + "." + field if path else field for field in offset_fields}
 
     def issue(status, code, path, expected=None, actual=None, message=None):
         findings.append(finding(status, code, message or
@@ -115,7 +116,7 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
             issue("unverified", "LAYOUT_POINTER", path,
                   message="Embedded address has no observed application-offset conversion")
 
-    def rec(g, n, path, offsets=()):
+    def rec(g, n, path):
         nonlocal union_layout, union_schema
         previous_locations = dict(current_locations)
         current_locations.update(guest_location=g.get("location"),
@@ -182,7 +183,8 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
             if not name or not nf["name"]:
                 issue("unverified", "LAYOUT_EVIDENCE", child_path,
                       message="Anonymous field")
-            offset = nf["name"] in offsets and gf["type"]["kind"] == "pointer"
+            native_path = path + "." + nf["name"] if path else nf["name"]
+            offset = native_path in offset_paths and gf["type"]["kind"] == "pointer"
             if not offset:
                 equal("LAYOUT_FIELD", child_path, name, nf["name"])
             if "bit_width" in gf or "bit_width" in nf:
@@ -204,7 +206,7 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
         current_locations.clear()
         current_locations.update(previous_locations)
 
-    rec(guest, native, path, offset_fields)
+    rec(guest, native, path)
     if checked is not None and not any(f["status"] == "unverified" for f in findings):
         checked.append({"path": path, "guest": guest.get("name"), "native": native.get("name"),
                         "guest_size": guest.get("size"), "native_size": native.get("size")})

@@ -110,7 +110,9 @@ def test_field_order_and_width_alone_do_not_infer_offsets():
     gr['host:1']['fields'][0] = {'name': 'buf', 'offset': 0,
                                'type': {'kind': 'pointer', 'size': 4}}
     assert memory(reg, guest, native, gr)[0]
-    reg['function']['memory_evidence'] = [{'record': 'host:1', 'offset_field': 'buf_offset'}]
+    reg['function']['memory_evidence'] = [
+        {'record': 'host:1', 'offset_param': 0, 'offset_field': 'buf_offset'}
+    ]
     assert memory(reg, guest, native, gr)[0] == []
 
 
@@ -622,3 +624,48 @@ def test_typed_consumption_retains_aliases_and_record_arithmetic(tmp_path, body)
     facts = extract(tmp_path, ERASED_TYPES + "int wrapper(void *env,void *data,unsigned size) {" + body + "}")
     wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
     assert any(e.get("kind") == "record_cast" for e in wrapper["memory_evidence"])
+
+
+def test_offset_evidence_is_scoped_to_parameter_and_nested_member(tmp_path):
+    facts = extract(tmp_path, BODY + """
+union Payload { unsigned ptr; unsigned value; };
+struct Message { union Payload first, second; };
+int wrapper(wasm_exec_env_t env, struct Message *a, struct Message *b) {
+    struct Message local = {0};
+    wasm_runtime_addr_app_to_native(env, local.second.ptr);
+    unsigned offset = a->first.ptr;
+    return !!wasm_runtime_addr_app_to_native(env, offset) + b->first.value;
+}
+""")
+    native = {r["id"]: r for r in facts["records"]}
+    root = next(r for r in native.values() if r["name"] == "Message")
+    nested = next(r for r in native.values() if r["name"] == "Payload")
+    guest = copy.deepcopy(native)
+    guest[nested["id"]]["fields"][0]["type"] = {"kind": "pointer", "size": 4}
+    wrapper = fn(facts, "wrapper")
+    reg = {"function": wrapper, "signature": "(**)i"}
+    declaration = {"params": copy.deepcopy(wrapper["params"][1:])}
+    errors, _ = memory(reg, declaration, native, guest)
+    assert {e["path"] for e in errors} == {
+        "param[0].second.ptr", "param[1].first.ptr", "param[1].second.ptr"
+    }
+    assert any(e.get("offset_param") == 0 and e.get("record") == root["id"]
+               and e.get("offset_field") == "first.ptr" for e in wrapper["memory_evidence"])
+
+
+def test_offset_conversion_cannot_cover_an_unrelated_parameter(tmp_path):
+    facts = extract(tmp_path, BODY + """
+struct Message { unsigned ptr; };
+int wrapper(wasm_exec_env_t env, struct Message *a, struct Message *b) {
+    return !!wasm_runtime_addr_app_to_native(env, a->ptr) + !!b->ptr;
+}
+""")
+    native = {r["id"]: r for r in facts["records"]}
+    guest = copy.deepcopy(native)
+    root = next(r for r in guest.values() if r["name"] == "Message")
+    root["fields"][0]["type"] = {"kind": "pointer", "size": 4}
+    wrapper = fn(facts, "wrapper")
+    reg = {"function": wrapper, "signature": "(**)i"}
+    declaration = {"params": copy.deepcopy(wrapper["params"][1:])}
+    errors, _ = memory(reg, declaration, native, guest)
+    assert [e["path"] for e in errors] == ["param[1].ptr"]
