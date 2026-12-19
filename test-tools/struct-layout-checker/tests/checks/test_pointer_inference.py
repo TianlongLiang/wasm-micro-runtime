@@ -423,3 +423,22 @@ void install(void) {wasm_runtime_register_natives("env",symbols,1);}
     rows, issues = providers([extract(tmp_path, source.replace("READ", read))])
     assert not issues
     assert not any(e.get("kind") == "record_cast" for e in rows[0]["function"]["memory_evidence"])
+
+
+@pytest.mark.parametrize("suffix,private", [("3:9", False), ("3:8", True), ("4:9", True)])
+def test_private_copy_compares_resolved_source_positions(tmp_path, suffix, private):
+    reg, guest, records = fixture()
+    reg["function"]["params"][1]["pointee"] = {"kind": "void"}
+    reg["function"]["memory_evidence"] = [
+        {"kind": "record_cast", "param": 0, "native_type": {"kind": "record", "record": "host:1"}}
+    ]
+    header = tmp_path / "shared.h"
+    header.touch()
+    alias = tmp_path / "include"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    records["host:1"]["location"] = f"{header}:3:9"
+    native = copy.deepcopy(records)
+    native["host:1"]["location"] = f"{alias}/../{tmp_path.name}/shared.h:{suffix}"
+    issues, checked = memory(reg, guest, native, records)
+    assert checked
+    assert any(f["code"] == "PRIVATE_RECORD_COPY" for f in issues) is private

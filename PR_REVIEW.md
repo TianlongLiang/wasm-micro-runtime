@@ -292,7 +292,7 @@ Plain `char` is signed on wasm32 and x86, and unsigned by default on Arm, AArch6
 
 `check_memory` in `contracts.py` decides that a record is a separate copy when the location strings differ. The same header reached as `app/../../sdk/include/types.h` on the native side and as `sdk/cmake/../include/types.h` on the guest side gives `PRIVATE_RECORD_COPY`. CMake often produces such paths. On the firmware, one wrapper rewritten with an explicit cast got this warning for the shared definition. The sample adds `-I native/../shared` before the usual include path.
 
-**Fix.** Compare the resolved real paths, after path mapping, together with the line and column.
+**Implemented.** `PRIVATE_RECORD_COPY` compares resolved header paths in the mapped build directories and retains the source line and column. Symlinks and `..` components alone do not indicate a private copy.
 
 #### P3. Clang double-dash side outputs leak into the build directory
 
