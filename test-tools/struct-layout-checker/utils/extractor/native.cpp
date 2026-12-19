@@ -1472,7 +1472,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             return true;
         auto *module = function->getAttr<WebAssemblyImportModuleAttr>();
         auto *field = function->getAttr<WebAssemblyImportNameAttr>();
-        if (!module && !field)
+        if ((!module && !field) || unevaluated(ctx, ref))
             return true;
         const Expr *value = ref;
         bool direct = false;
@@ -1505,6 +1505,8 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     }
     bool VisitCallExpr(CallExpr *c)
     {
+        if (unevaluated(ctx, c))
+            return true;
         auto *f = c->getDirectCallee();
         std::string name = f ? f->getNameAsString() : "<indirect>";
         if (caller)

@@ -143,6 +143,10 @@ Missing native feature settings and unsupported GC references leave the native r
 
 ### Registration evidence
 
+Registrations in local initializers inherit the surrounding branch or loop. A count guard must test the value passed to WAMR through conversions that preserve the count. Negation and narrowing cannot establish a positive count.
+
+Calls inside fixed-size `sizeof` operands, unselected `_Generic` or `__builtin_choose_expr` branches, and unevaluated builtin arguments cannot establish a registration, an address translation or a bypass of a guest facade. Variable-length array bounds can still evaluate calls. General branch reachability is outside this check.
+
 Writes through a getter result and escapes to unproved helpers invalidate the underlying `NativeSymbol` table, even when the getter is defined in another file. Calls through registration function pointers stay unresolved.
 
 The checker can follow a full walk over a constant table, including a count assigned to an existing local and guards such as `count && !register(...)`. The index may be declared before the loop, and the condition can use `<` or `!=`. Direct module names, null-initialized table pointers, widened unsigned counts, table/count rows and proved forwarding calls are supported. Failure paths may use logging macros and leave by any return, break or forward cleanup jump. They must preserve registration operands, avoid labels and avoid calling other registration functions directly or through selected helpers. Partial loops, modified operands and unknown getters remain unverified.

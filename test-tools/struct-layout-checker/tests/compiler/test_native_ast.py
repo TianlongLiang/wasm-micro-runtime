@@ -477,3 +477,24 @@ void reg(void) {{
     rows, issues = providers([facts])
     assert not issues and [r["field"] for r in rows] == ["api"]
     assert facts["registration_calls"][0]["count_guard"] == bool(guard)
+
+
+@pytest.mark.parametrize("expression,active", [
+    ("sizeof(CALL)", False),
+    ("__builtin_constant_p(CALL)", False),
+    ("_Generic(CALL, int: 1, default: 0)", False),
+    ("_Generic(1, int: 0, default: CALL)", False),
+    ("_Generic(1, int: CALL, default: 0)", True),
+    ("__builtin_choose_expr(1, 0, CALL)", False),
+    ("__builtin_choose_expr(0, 0, CALL)", True),
+    ("sizeof(*(int (*)[CALL + 1])data)", True),
+])
+def test_only_evaluated_registrations_supply_a_provider(tmp_path, expression, active):
+    from utils.checks.bindings import providers
+
+    call = 'wasm_runtime_register_natives("env", table, 1)'
+    facts = extract(tmp_path, REGISTRATION + "void reg(void) { int data[2]; (void)("
+                    + expression.replace("CALL", call) + "); }")
+    rows, findings = providers([facts])
+    assert not findings
+    assert [r["field"] for r in rows] == (["api"] if active else [])

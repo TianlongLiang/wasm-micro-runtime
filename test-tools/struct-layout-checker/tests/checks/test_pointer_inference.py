@@ -1023,3 +1023,19 @@ void install(void) { wasm_runtime_register_natives("env", table, 1); }
     assert not issues
     observed = rows[0]["function"]["memory_evidence"]
     assert ({"kind": "typed_reinterpretation", "param": 0} in observed) == (element != "unsigned")
+
+
+@pytest.mark.parametrize("expression,converted", [
+    ("sizeof(CALL)", False),
+    ("_Generic(1, int: 0, default: CALL)", False),
+    ("__builtin_choose_expr(1, 0, CALL)", False),
+    ("_Generic(1, int: CALL, default: 0)", True),
+])
+def test_unevaluated_address_translation_supplies_no_evidence(tmp_path, expression, converted):
+    call = "wasm_runtime_addr_app_to_native(env, p->ptr)"
+    facts = extract(tmp_path, BODY + """
+struct IO { unsigned ptr; };
+void wrap(wasm_exec_env_t env, struct IO *p) { (void)(EXPR); }
+""".replace("EXPR", expression.replace("CALL", call)))
+    evidence = fn(facts, "wrap")["memory_evidence"]
+    assert any(e.get("offset_use") == "conversion" for e in evidence) == converted

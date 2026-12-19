@@ -609,7 +609,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     bool VisitCallExpr(CallExpr *call)
     {
         auto *callee = call->getDirectCallee();
-        if (!callee)
+        if (!callee || unevaluated(ctx, call))
             return true;
         auto name = callee->getNameAsString();
         if (name == "wasm_runtime_addr_app_to_native"

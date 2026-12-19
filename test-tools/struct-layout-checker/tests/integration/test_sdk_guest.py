@@ -354,3 +354,22 @@ void send(int *p) {{ raw((unsigned)p); }}
     candidates = find_candidates({"module": "env", "field": "send"}, units)
     assert len(candidates) == 2
     assert resolve_declaration(candidates) == (None, None)
+
+
+@pytest.mark.parametrize("use", [
+    "(void)sizeof(raw(0));",
+    "(void)_Generic(1, int: 0, default: raw(0));",
+    "(void)__builtin_choose_expr(1, 0, raw(0));",
+])
+def test_unevaluated_guest_call_does_not_bypass_a_typed_facade(tmp_path, use):
+    from utils.checks.guest import find_candidates
+
+    source = """
+typedef struct { unsigned value; } Payload;
+__attribute__((import_name("read"))) extern int raw(unsigned);
+static int typed(Payload *p) { return raw((unsigned)p); }
+int run(void) { Payload p = {1}; USE return typed(&p); }
+"""
+    facts = extract(tmp_path, source.replace("USE", use), mode="guest", flags=("--target=wasm32",))
+    candidates = find_candidates({"module": "env", "field": "read"}, [facts])
+    assert [fn["name"] for fn, _ in candidates] == ["typed"]
