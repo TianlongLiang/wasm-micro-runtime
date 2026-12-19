@@ -341,3 +341,16 @@ def test_probe_keeps_strict_clang_warnings_scoped_to_app(tmp_path, warning):
         source.write_text(text + "\nint missing_declaration;\n")
     with pytest.raises(ValueError, match="compiler probe failed"):
         measure_records(unit, {key}, command)
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+@pytest.mark.parametrize("flags", [[], ["-fpack-struct=1"]])
+def test_overaligned_bitfield_record_measures_without_frame_padding(tmp_path, compiler, flags):
+    unit = extract(tmp_path, "struct __attribute__((aligned(128))) Data { unsigned bits:3; };")
+    rec = next(r for r in unit["records"] if r["name"] == "Data")
+    command = Command(shutil.which(compiler), tmp_path / "fixture.c", flags, tmp_path)
+    result = measure_records(unit, {rec["id"]}, command)[rec["id"]]
+    assert result["size"] == result["align"] == 128
+    assert result["fields"][0]["bit_width"] == 3
+    assert len(bytes.fromhex(result["fields"][0]["bit_mask"])) == 128
+    assert compare_record(result, result) == []

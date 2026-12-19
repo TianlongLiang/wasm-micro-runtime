@@ -125,8 +125,8 @@ def measure_records(unit, ids, command):
     for (dest, key, _), value in zip(expressions, values):
         dest[key] = value
     if bitfields:
-        inputs = [(typ, f".{field['name']} = -1")
-                  for _, typ, field, _ in bitfields]
+        inputs = [(typ, f".{field['name']} = -1", rec["align"])
+                  for rec, typ, field, _ in bitfields]
         blobs = measure_objects(command.compiler, command.source, command.flags, command.cwd, inputs)
         for (rec, _, field, sign), blob in zip(bitfields, blobs):
             if len(blob) != rec["size"] or not any(blob):
@@ -136,12 +136,12 @@ def measure_records(unit, ids, command):
             field["type"]["signed"] = bool(sign["signed"])
             field["offset"] = next(i for i, byte in enumerate(blob) if byte)
         inputs = [(typ, f".{field['name']} = " +
-                   ("-1" if field["bit_width"] == 1 and sign["signed"] else "1"))
-                  for _, typ, field, sign in bitfields]
+                   ("-1" if field["bit_width"] == 1 and sign["signed"] else "1"), rec["align"])
+                  for rec, typ, field, sign in bitfields]
         inputs.extend((typ, f".{field['name']} = " +
                        ("-2" if sign["signed"] and field["bit_width"] > 1 else
-                        "-1" if sign["signed"] else "1"))
-                      for _, typ, field, sign in bitfields)
+                        "-1" if sign["signed"] else "1"), rec["align"])
+                      for rec, typ, field, sign in bitfields)
         blobs = measure_objects(command.compiler, command.source, command.flags, command.cwd, inputs)
         for index, ((rec, _, field, sign), blob) in enumerate(zip(bitfields, blobs)):
             mask = bytes.fromhex(field["bit_mask"])

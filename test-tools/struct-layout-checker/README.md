@@ -250,6 +250,8 @@ bytes and 64-bit `unsigned long long`. The generated C uses `offsetof`,
 to measure occupied bits and bit order. Anonymous structs use the promoted
 member names. Flexible arrays and promoted anonymous unions remain unverified.
 
+Bitfield measurements place the record’s required padding before the leading marker. The payload therefore covers exactly the object bytes even when alignment exceeds 64 bytes.
+
 The checker rejects nonstandard Boolean bitfield widths. Conversion diagnostics are relaxed only inside generated bitfield initializers, preserving `-Werror` on application code.
 
 `CHAR_SIGNEDNESS` reports plain `char` differences once per record definition pair in each app. Both scalars and arrays remain mismatches because values above 127 differ. For unsigned native `char`, use `-funsigned-char` in the guest, or share `unsigned char` or `uint8_t` fields. JSON lists additional imports under `also_affects`.

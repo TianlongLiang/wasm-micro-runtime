@@ -98,14 +98,18 @@ def measure_objects(compiler, source, flags, cwd, objects):
         return ",".join(str(v) for v in data)
 
     declarations, frames = [], []
-    for typ, initializer in objects:
+    for typ, initializer, alignment in objects:
         name = "wamr_object_" + secrets.token_hex(12)
         start, end = secrets.token_bytes(64), secrets.token_bytes(64)
-        declarations.append(f"struct {name}_frame {{ unsigned char start[64]; {typ} value; "
+        # Put any frame padding before the marker, outside the measured bytes.
+        padding = -len(start) % alignment
+        prefix = f"unsigned char pad[{padding}]; " if padding else ""
+        declarations.append(f"struct {name}_frame {{ {prefix}unsigned char start[64]; {typ} value; "
                             f"unsigned char end[64]; }};\n"
                             f"extern const struct {name}_frame {name};\n"
                             f"const struct {name}_frame {name} = "
-                            f"{{ {{{frame(start)}}}, {{{initializer}}}, {{{frame(end)}}} }};")
+                            f"{{ .start = {{{frame(start)}}}, .value = {{{initializer}}}, "
+                            f".end = {{{frame(end)}}} }};")
         frames.append((start, end))
     # Negative all-bit patterns intentionally convert into unsigned bitfields.
     # Scope diagnostics to generated declarations. Application warnings retain
