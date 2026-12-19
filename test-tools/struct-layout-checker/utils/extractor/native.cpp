@@ -1436,11 +1436,21 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         }
         return true;
     }
-    void finish()
+    void finish(unsigned defaultRegParm)
     {
         llvm::json::Array fs, rs;
         for (auto [name, f] : funcs) {
             auto fact = functionFact(ctx, f);
+            // On i386 regparm changes the argument locations without
+            // changing Clang's CC_C classification. The attribute overrides
+            // the translation-unit default, including explicit regparm(0).
+            if (ctx.getTargetInfo().getTriple().getArch()
+                == llvm::Triple::x86) {
+                auto *type = f->getType()->getAs<FunctionType>();
+                if (type->getHasRegParm() ? type->getRegParmType()
+                                          : defaultRegParm)
+                    fact["calling_convention"] = "unsupported";
+            }
             llvm::json::Array callees;
             for (const auto &callee : functionCalls[name])
                 callees.push_back(callee);
@@ -1489,6 +1499,7 @@ class Consumer : public ASTConsumer
 {
     llvm::json::Object &out;
     Preprocessor &preprocessor;
+    unsigned defaultRegParm;
 
     std::optional<bool> macroBoolean(IdentifierInfo *identifier,
                                      unsigned depth = 0)
@@ -1525,9 +1536,10 @@ class Consumer : public ASTConsumer
     }
 
   public:
-    explicit Consumer(llvm::json::Object &o, Preprocessor &pp)
+    explicit Consumer(llvm::json::Object &o, CompilerInstance &compiler)
       : out(o)
-      , preprocessor(pp)
+      , preprocessor(compiler.getPreprocessor())
+      , defaultRegParm(compiler.getCodeGenOpts().NumRegisterParameters)
     {
     }
     void HandleTranslationUnit(ASTContext &ctx) override
@@ -1542,7 +1554,7 @@ class Consumer : public ASTConsumer
         FactsVisitor visitor(ctx, out);
         visitor.TraverseDecl(ctx.getTranslationUnitDecl());
         if (!ctx.getDiagnostics().hasErrorOccurred()) {
-            visitor.finish();
+            visitor.finish(defaultRegParm);
             llvm::json::Object features;
             for (auto name :
                  { "WASM_ENABLE_REF_TYPES", "WASM_ENABLE_GC",
@@ -1573,7 +1585,7 @@ class Action : public ASTFrontendAction
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &compiler,
                                                    llvm::StringRef) override
     {
-        return std::make_unique<Consumer>(out, compiler.getPreprocessor());
+        return std::make_unique<Consumer>(out, compiler);
     }
 };
 class Factory : public tooling::FrontendActionFactory

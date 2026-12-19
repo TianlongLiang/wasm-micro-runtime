@@ -145,6 +145,8 @@ WAMR sorts the registered prefix of each symbol array in place. When different r
 
 A selection with zero providers gives `NO_COVERAGE` and leaves imports unverified (exit 2). `MISSING_PROVIDER` requires a complete registration set containing at least one provider.
 
+On 32-bit x86, a nonzero `regparm` attribute or `-mregparm` default changes the argument locations expected by the wrapper. This gives `WRAPPER_ABI` and leaves the native call unverified. An explicit `regparm(0)` restores stack arguments for that wrapper.
+
 Keep native scalar parameters for `i` slots 32 bits wide for portable wrappers. Narrow arguments remain unverified outside the supported Linux x86-64 calling convention. Even there, a guest and wrapper with different narrow signedness or Boolean interpretation need review because the checker cannot prove their runtime value range.
 
 A helper call can establish the representation of a buffer even in a dead branch or when its result is ignored. The checker does not prove that validation runs or succeeds before use.

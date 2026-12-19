@@ -379,3 +379,27 @@ void start(void) {
     rows, errors = providers([facts])
     assert bool(rows) == valid
     assert bool(errors) != valid
+
+
+@pytest.mark.parametrize("attribute,option,expected", [
+    ("", "-mregparm=0", "c"),
+    ("__attribute__((regparm(3)))", "-mregparm=0", "unsupported"),
+    ("", "-mregparm=3", "unsupported"),
+    ("__attribute__((regparm(0)))", "-mregparm=3", "c"),
+])
+def test_x86_register_parameter_abi_is_not_the_default_c_trampoline(
+    tmp_path, attribute, option, expected
+):
+    from utils.checks.bindings import providers
+    from utils.checks.signatures import check_wrapper
+
+    source = REGISTRATION.replace("static int wrapper", f"static int {attribute} wrapper") + """
+    void start(void) { wasm_runtime_register_natives("env", table, 1); }
+    """
+    facts = extract(tmp_path, source, flags=("-m32", option))
+    rows, errors = providers([facts])
+    assert not errors and len(rows) == 1
+    assert rows[0]["function"]["calling_convention"] == expected
+    assert [f["code"] for f in check_wrapper(rows[0])] == (
+        ["WRAPPER_ABI"] if expected == "unsupported" else []
+    )
