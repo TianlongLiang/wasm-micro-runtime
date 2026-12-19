@@ -48,8 +48,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
         if (!q->isPointerType())
             return false;
         auto p = q->getPointeeType();
-        return p->isVoidType()
-               || (p->isIntegerType() && ctx.getTypeSize(p) == 8);
+        return p->isVoidType() || (p->isCharType() && ctx.getTypeSize(p) == 8);
     }
 
     bool samePointer(QualType a, QualType b)
@@ -158,7 +157,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     const Expr *offsetSource(const Expr *expr, unsigned depth = 0)
     {
         if (!expr || depth > 24 || !expr->getType()->isIntegerType()
-            || ctx.getTypeSize(expr->getType()) < 32)
+            || ctx.getIntWidth(expr->getType()) < 32)
             return nullptr;
         expr = expr->IgnoreParens();
         if (auto *cast = dyn_cast<CastExpr>(expr))
@@ -171,7 +170,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             || ref->getType().isVolatileQualified())
             return nullptr;
         if (auto *p = dyn_cast<ParmVarDecl>(ref->getDecl()))
-            return ctx.getTypeSize(p->getType()) == 32 && !assignments.count(p)
+            return ctx.getIntWidth(p->getType()) == 32 && !assignments.count(p)
                        ? ref
                        : nullptr;
         auto *local = dyn_cast<VarDecl>(ref->getDecl());
@@ -326,7 +325,8 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
         if (auto *cast = dyn_cast<CastExpr>(e)) {
             auto from = cast->getSubExpr()->getType();
             auto to = cast->getType();
-            if (from->isVoidType() || to->isVoidType()
+            if (from->isVoidType() || to->isVoidType() || from->isBitIntType()
+                || to->isBitIntType()
                 || !(from->isIntegerType() || from->isPointerType())
                 || from->isPointerType() != to->isPointerType()
                 || ctx.getTypeSize(from) > ctx.getTypeSize(to))
@@ -426,17 +426,12 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
 
     bool offsetResult(const Expr *expr, unsigned depth = 0)
     {
-        if (depth > 20)
-            return false;
-        if (!expr)
+        if (!expr || depth > 20 || !expr->getType()->isIntegerType()
+            || ctx.getIntWidth(expr->getType()) < 32)
             return false;
         expr = expr->IgnoreParens();
-        if (auto *cast = dyn_cast<CastExpr>(expr)) {
-            auto q = cast->getType();
-            if (q->isIntegerType() && ctx.getTypeSize(q) < 32)
-                return false;
+        if (auto *cast = dyn_cast<CastExpr>(expr))
             return offsetResult(cast->getSubExpr(), depth + 1);
-        }
         if (auto *ref = dyn_cast<DeclRefExpr>(expr)) {
             auto values = assignments.find(ref->getDecl());
             if (values != assignments.end()) {

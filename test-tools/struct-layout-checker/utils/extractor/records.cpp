@@ -68,7 +68,8 @@ typeFact(ASTContext &ctx, QualType q, unsigned depth)
         }
         out["values"] = std::move(values);
     }
-    else if (q->isIntegerType()) {
+    // Storage size alone does not establish the ABI of a bit-precise integer.
+    else if (q->isIntegerType() && !q->isBitIntType()) {
         out["kind"] = "int";
         out["signed"] = q->isSignedIntegerType();
     }
@@ -197,7 +198,8 @@ functionFact(ASTContext &ctx, const FunctionDecl *f)
                 e = cast->getSubExpr();
                 continue;
             }
-            if (from->isVoidType() || to->isVoidType()
+            if (from->isVoidType() || to->isVoidType() || from->isBitIntType()
+                || to->isBitIntType()
                 || !(from->isIntegerType() || from->isPointerType())
                 || !(to->isIntegerType() || to->isPointerType())
                 || (ctx.getTypeSize(from) != ctx.getTypeSize(to)

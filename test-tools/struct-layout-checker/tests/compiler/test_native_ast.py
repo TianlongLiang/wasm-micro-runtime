@@ -403,3 +403,28 @@ def test_x86_register_parameter_abi_is_not_the_default_c_trampoline(
     assert [f["code"] for f in check_wrapper(rows[0])] == (
         ["WRAPPER_ABI"] if expected == "unsupported" else []
     )
+
+
+def test_bit_precise_integer_storage_is_not_an_ordinary_abi_slot(tmp_path):
+    from utils.checks.signatures import check_wrapper
+
+    facts = extract(tmp_path, """
+typedef void *wasm_exec_env_t;
+typedef unsigned _BitInt(17) Small;
+Small wrap(wasm_exec_env_t env, Small n) { return n; }
+""")
+    function = next(f for f in facts["functions"] if f["name"] == "wrap")
+    assert function["params"][1]["size"] == 4
+    issues = check_wrapper({"signature": "(i)i", "function": function})
+    assert [(f["path"], f["status"]) for f in issues] == [
+        ("param[0]", "unverified"), ("result", "unverified")
+    ]
+
+
+def test_truncated_guest_address_cannot_establish_a_facade(tmp_path):
+    facts = extract(tmp_path, """
+__attribute__((import_module("env"), import_name("api"))) extern int raw(unsigned);
+int wrap(int *p) { return raw((unsigned _BitInt(17))(unsigned)p); }
+""", mode="guest", flags=("--target=wasm32-unknown-unknown",))
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrap")
+    assert "forwarding_import" not in wrapper

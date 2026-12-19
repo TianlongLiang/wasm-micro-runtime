@@ -238,6 +238,8 @@ A macro defined after a declaration can replace the name of an enumerator or fie
 
 An unsupported field category such as an atomic integer gives `LAYOUT_UNSUPPORTED` instead of a type mismatch. Any independent size or offset difference still fails the comparison.
 
+Bit-precise C integers such as `_BitInt(17)` can occupy four bytes while preserving only 17 bits. The checker leaves their calling convention unverified. An address passed through a narrowing integer or a floating-point conversion cannot establish a full-width Wasm offset, including on a wrapper’s return path.
+
 Enum comparisons first match exact names. For separately named definitions, each side drops its longest common prefix ending in `_`. Equal suffix sets, values, widths and signedness verify. Different values still fail. Equal values with unpaired suffixes stay unverified.
 
 Embedded address evidence is scoped to the wrapper parameter and the full member path, including named nested unions. Converting `a->first.ptr` cannot establish a conversion for `a->second.ptr`, another argument with the same type or an unrelated local.

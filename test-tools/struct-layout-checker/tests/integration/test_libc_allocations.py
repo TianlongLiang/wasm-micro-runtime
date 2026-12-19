@@ -1,5 +1,7 @@
 """Resolve libc-builtin allocation imports using their actual wrapper bodies."""
 
+import pytest
+
 from .cli_helpers import build_guest, invoke
 from ..ast_helpers import extract
 
@@ -19,6 +21,18 @@ __attribute__((export_name("run"))) void run(void) {
     report = invoke(tmp_path, native_db=linux_build, guest_db=tmp_path / "guest_commands.json")
     assert report["exit_code"] == 0, report["findings"]
     assert {i["field"] for i in report["imports"]} == {"malloc", "calloc", "free"}
+
+
+@pytest.mark.parametrize("intermediate", ["float", "unsigned _BitInt(17)", "unsigned short"])
+def test_returned_address_must_preserve_all_offset_bits(tmp_path, intermediate):
+    facts = extract(tmp_path, f"""
+extern unsigned wasm_runtime_addr_native_to_app(void *, void *);
+unsigned wrap(void *env, void *p) {{
+    return (unsigned)({intermediate})wasm_runtime_addr_native_to_app(env, p);
+}}
+""")
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrap")
+    assert {"kind": "result_offset"} not in wrapper["memory_evidence"]
 
 
 def test_module_allocation_zero_or_offset_assignment_is_recognized(tmp_path):
