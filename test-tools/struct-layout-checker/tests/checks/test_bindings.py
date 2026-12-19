@@ -406,3 +406,40 @@ def test_volatile_table_cannot_be_proved_static(tmp_path):
     )
     rows, errors = providers([extract(tmp_path, text)])
     assert not rows and any(e["code"] == "TABLE_DYNAMIC" for e in errors)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_wamr_sort_can_change_a_shared_table_prefix(reverse):
+    calls = [call(module="other", count=2), call(count=1)]
+    u = unit(*(reversed(calls) if reverse else calls))
+    u["tables"] = [table("api", "z", "a")]
+    rows, issues = providers([u])
+    assert [f["code"] for f in issues] == ["TABLE_DYNAMIC"]
+    assert not resolve({"module": "env", "field": "z"}, rows)
+    assert not resolve({"module": "env", "field": "a"}, rows)
+    assert resolve({"module": "other", "field": "z"}, rows)
+    # An already stable prefix is safe, even when it is shorter.
+    u["tables"] = [table("api", "a", "z")]
+    rows, issues = providers([u])
+    assert not issues
+    assert resolve({"module": "env", "field": "a"}, rows)
+
+
+def test_shared_getter_and_direct_registration_refer_to_the_same_storage():
+    u = unit(call(module="other", count=2), call(table=None, getter="get", count=1))
+    u["tables"] = [table("api", "z", "a")]
+    u["getters"] = [{"function": "get", "table": "api", "count": 2, "unresolved": False}]
+    rows, issues = providers([u])
+    assert [f["code"] for f in issues] == ["TABLE_DYNAMIC"]
+    assert [r["module"] for r in rows] == ["other", "other"]
+
+
+def test_ambiguous_precedence_never_selects_an_arbitrary_wrapper():
+    u = unit(call(), call(caller="other", table="second"))
+    u["tables"].append(table("second", "_foo"))
+    for _ in range(2):
+        rows, issues = providers([u])
+        assert [f["code"] for f in issues] == ["PROVIDER_ORDER"]
+        assert resolve({"module": "env", "field": "_foo"}, rows) is None
+        assert resolve({"module": "env", "field": "foo"}, rows)["table"] == "api"
+        u["registration_calls"] = u["registration_calls"][::-1]

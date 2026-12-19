@@ -137,6 +137,8 @@ An external registration helper receiving a table or getter result produces `PRO
 
 `wasm_runtime_full_init` can supply a registration from a local `RuntimeInitArgs` or an unchanged alias. A known zero count means no registration. An unknown, reassigned or escaped initializer keeps provider discovery incomplete, even if the selection contains other static providers.
 
+WAMR sorts the registered prefix of each symbol array in place. When different registrations share storage, the checker leaves a shorter view unverified if sorting a larger prefix can change its membership. A stable prefix remains checkable. Conflicting exact or underscore-alias matches in different callers have no assumed precedence.
+
 A selection with zero providers gives `NO_COVERAGE` and leaves imports unverified (exit 2). `MISSING_PROVIDER` requires a complete registration set containing at least one provider.
 
 Keep native scalar parameters for `i` slots 32 bits wide for portable wrappers. Narrow arguments remain unverified outside the supported Linux x86-64 calling convention.

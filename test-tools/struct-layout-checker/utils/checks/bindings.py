@@ -173,49 +173,68 @@ def providers(units):
     functions = _index(units, "functions", "name")
     modified = {name for u in units for name in u["dynamic_tables"]}
     calls, escaped = _registrations(units, functions, tables, getters, findings)
-    for order, (unit, call) in enumerate(calls):
-        def incomplete(code, message):
-            findings.append(finding("unverified", code, message, location=call["location"]))
+    registrations = []
+    sorted_extent = defaultdict(int)
 
-        if call["unresolved"] or (call["conditional"] and not call["count_guard"]):
-            incomplete("PROVIDER_DYNAMIC", "cannot determine registration at compile time")
-            continue
+    def incomplete(call, code, message):
+        findings.append(finding("unverified", code, message, location=call["location"]))
+
+    for unit, call in calls:
         source, name, module, count = unit, call["table"], call["module"], call["count"]
         if call["getter"]:
             source, getter = _lookup(getters, unit, call["getter"])
             if not getter or getter["unresolved"]:
-                incomplete("GETTER_UNRESOLVED", f"cannot resolve getter {call['getter']}")
+                incomplete(call, "GETTER_UNRESOLVED", f"cannot resolve getter {call['getter']}")
                 continue
             name = getter["table"]
             module = module or getter["module"]
             if count is None and call.get("count_getter") == call["getter"]:
                 count = getter["count"]
         source, table = _lookup(tables, source, name)
+        # WAMR retains the original array and sorts each registered prefix
+        # in place. Even a later registration can change an earlier view.
+        if table:
+            limit = len(table["rows"]) if count is None or call["unresolved"] else count
+            sorted_extent[id(table)] = max(sorted_extent[id(table)], limit)
+        if call["unresolved"] or (call["conditional"] and not call["count_guard"]):
+            incomplete(call, "PROVIDER_DYNAMIC", "cannot determine registration at compile time")
+            continue
         if not table or not module or count is None or not 0 <= count <= len(table["rows"]):
-            incomplete("PROVIDER_UNRESOLVED", f"cannot determine module, table or count for {name}")
+            incomplete(call, "PROVIDER_UNRESOLVED", f"cannot determine module, table or count for {name}")
             continue
         if table.get("dynamic") or id(table) in escaped or (not table["internal"] and name in modified):
-            incomplete("TABLE_DYNAMIC", f"table {name} is modified at runtime")
+            incomplete(call, "TABLE_DYNAMIC", f"table {name} is modified at runtime")
             continue
+        if count:
+            registrations.append((unit, call, source, table, module, count))
+
+    for order, (unit, call, source, table, module, count) in enumerate(registrations):
+        name = table["name"]
         active = table["rows"][:count]
-        if len({r["name"] for r in active}) != count:
-            incomplete("DUPLICATE_PROVIDER", f"duplicate symbol in {name}")
+        names = {r["name"] for r in active}
+        if not all(names):
+            incomplete(call, "PROVIDER_ROW", f"unknown name in {name}")
+            continue
+        if len(names) != count:
+            incomplete(call, "DUPLICATE_PROVIDER", f"duplicate symbol in {name}")
+            continue
+        tail = table["rows"][count:sorted_extent[id(table)]]
+        largest = max(names)
+        if any(not r["name"] or r["name"] <= largest for r in tail):
+            incomplete(call, "TABLE_DYNAMIC", f"sorting a larger registration can change the prefix of {name}")
             continue
         for symbol in active:
             field = symbol["name"]
-            if not field:
-                incomplete("PROVIDER_ROW", f"unknown name in {name}")
-                continue
             # Source order only determines precedence within one caller.
             caller = unit["source"], call["caller"]
             for lookup in (field, "_" + field):
                 if owners.setdefault((module, lookup), caller) != caller:
-                    incomplete("PROVIDER_ORDER", f"ambiguous order for {module}.{lookup}")
+                    incomplete(call, "PROVIDER_ORDER", f"ambiguous order for {module}.{lookup}")
                     break
             owner, fn = _lookup(functions, source, symbol["function"])
             if fn:
                 fn = _helper_memory(functions, owner, fn)
-            rows.append(dict(symbol, module=module, field=field, table=name, order=order,
+            rows.append(dict(symbol, module=module, field=field, table=name, order=order, caller=caller,
                              mode=call["mode"], features=features, function=fn,
                              unit=owner, target=source["target"]))
     return rows, findings
@@ -224,6 +243,8 @@ def providers(units):
 def resolve(imp, rows):
     """WAMR tries the exact name then one underscore alias in each table, newest first."""
     field = imp["field"]
-    matches = (r for r in rows if r["module"] == imp["module"]
-               and (field == r["field"] or field == "_" + r["field"]))
+    matches = [r for r in rows if r["module"] == imp["module"]
+               and (field == r["field"] or field == "_" + r["field"])]
+    if len({r.get("caller") for r in matches}) > 1:
+        return None
     return max(matches, key=lambda r: (r["order"], field == r["field"]), default=None)
