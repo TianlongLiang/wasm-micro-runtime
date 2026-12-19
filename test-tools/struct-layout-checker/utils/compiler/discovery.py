@@ -1,6 +1,7 @@
 """Discover declarations separately from compiler measurements."""
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 
 from . import ccac, clang, gcc
@@ -39,7 +40,9 @@ def read_units(database, mode, target=None, path_maps=()):
     """Discover C declarations under a single target's build configuration."""
     with ThreadPoolExecutor(max_workers=4) as pool:
         selected = commands(database, target=target, path_maps=path_maps)
-        units = list(pool.map(lambda cmd: _read_unit(cmd, mode), selected))
+        # Each concurrent compiler replay inherits this invocation's timeout.
+        jobs = [pool.submit(copy_context().run, _read_unit, cmd, mode) for cmd in selected]
+        units = [job.result() for job in jobs]
     if len({u["target"] for u in units}) != 1:
         raise ValueError(f"{database} must contain C sources for a single target")
     return units

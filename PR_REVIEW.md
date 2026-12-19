@@ -471,7 +471,7 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 - The `WAMR_API_EXTRACTOR` override in `llvm.py` is not documented.
 - The `layout` compiler requirements do not mention `__builtin_classify_type`, which every record probe now uses.
 - Version 1 JSON keeps `imports` and `waived` arrays even when empty. Multiple apps have one `modules` entry per input even on native input errors. Each app counts reachable native records, while the top level counts shared work once. Unresolved native registrations affect every app. `layout` requires one module. Unexpected checker errors yield `INTERNAL_ERROR` and exit 2.
-- Probe compiles and extractor runs time out after 120 s. A large preprocessed unit on a slow file system can reach this limit.
+- Each extractor and compiler process has a 120-second timeout. Override it with `--timeout SECONDS` or set `WAMR_API_TIMEOUT`. The command-line value takes precedence and must be positive and finite.
 - With `-Werror`, Clang's `-Wassign-enum` breaks probes of enum bitfields, and `-Wmissing-variable-declarations` breaks every probe.
 - Case folding in path maps can change the length of a prefix, for example with `ß`.
 

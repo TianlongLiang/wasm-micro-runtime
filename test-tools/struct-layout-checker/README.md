@@ -119,6 +119,8 @@ The JSON `modules` array contains one report per app in argument order. The top 
 
 Version 1 JSON keeps `imports` and `waived` arrays even when empty. Multiple apps have one `modules` entry per input even on native input errors. Each app counts reachable native records, while the top level counts shared work once. Unresolved native registrations affect every app. `layout` requires one module. Unexpected checker errors yield `INTERNAL_ERROR` and exit 2.
 
+Each extractor and compiler process has a 120-second timeout. Override it with `--timeout SECONDS` or set `WAMR_API_TIMEOUT`. The command-line value takes precedence and must be positive and finite.
+
 ### Release flags and SDK conventions
 
 Use the release configuration, including the logging mode. The checker drops

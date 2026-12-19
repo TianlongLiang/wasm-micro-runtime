@@ -11,6 +11,7 @@ from .checks.signatures import check_lowering, check_wrapper
 from .compiler.batches import header_records, measure_units, native_probe_count
 from .compiler.ccac import measure_wrappers
 from .compiler.discovery import read_imports, read_units
+from .compiler.llvm import timeout, timeout_scope
 from .report import STATUSES, finding, status, summarize
 from .waivers import apply_waivers
 
@@ -149,8 +150,14 @@ def _audit(args):
 
 
 def run(args):
-    """Run one CLI invocation and return its report, including input failures."""
+    """Run one CLI invocation with a scoped process time limit."""
+    with timeout_scope(getattr(args, "timeout", None)):
+        return _run(args)
+
+
+def _run(args):
     try:
+        timeout()
         result = _audit(args)
     except INPUT_ERRORS as exc:
         result = input_error(exc)

@@ -156,3 +156,51 @@ def test_local_headers_precede_user_quote_search_path(tmp_path):
     source.write_text('#include "probe.c"\nstruct Data { char values[FIELD_COUNT]; };\n')
     assert measure("gcc", source, ["-iquote", str(includes)], tmp_path,
                    ["sizeof(struct Data)"])[1] == [8]
+
+
+def test_configured_timeout_covers_probes_and_tool_processes(tmp_path, monkeypatch):
+    import subprocess
+    from utils.compiler.llvm import run
+    compiler = tmp_path / "slow"
+    compiler.write_text("#!/bin/sh\nsleep 1\n")
+    compiler.chmod(0o755)
+    source = tmp_path / "api.c"
+    source.write_text("int declaration;")
+    monkeypatch.setenv("WAMR_API_TIMEOUT", "0.02")
+    with pytest.raises(subprocess.TimeoutExpired):
+        run([str(compiler)])
+    with pytest.raises(ValueError, match="timed out"):
+        measure(compiler, source, [], tmp_path, ["sizeof(int)"])
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "demo"])
+def test_invalid_timeout_rejected_before_running_compiler(tmp_path, monkeypatch, value):
+    from utils.compiler.llvm import run
+    monkeypatch.setenv("WAMR_API_TIMEOUT", value)
+    with pytest.raises(ValueError, match="positive finite"):
+        run([str(tmp_path / "missing")])
+
+
+def test_cli_timeout_override_is_scoped(monkeypatch):
+    from argparse import Namespace
+    from utils import audit
+    from utils.compiler.llvm import timeout
+    monkeypatch.setenv("WAMR_API_TIMEOUT", "42")
+    seen = []
+    def fake(args):
+        seen.append(timeout())
+        return {"findings": [], "exit_code": 0}
+    monkeypatch.setattr(audit, "_audit", fake)
+    audit.run(Namespace(command="lint", waivers=None, timeout=8.5))
+    assert seen == [8.5]
+    assert timeout() == 42
+
+
+def test_timeout_override_applies_to_discovery_workers(monkeypatch):
+    from utils.compiler import discovery
+    from utils.compiler.llvm import timeout, timeout_scope
+    monkeypatch.setenv("WAMR_API_TIMEOUT", "42")
+    monkeypatch.setattr(discovery, "commands", lambda *args, **kwargs: range(4))
+    monkeypatch.setattr(discovery, "_read_unit", lambda *args: {"target": "x", "limit": timeout()})
+    with timeout_scope(3):
+        assert [u["limit"] for u in discovery.read_units("unused", "native")] == [3] * 4

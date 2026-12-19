@@ -4,6 +4,7 @@ import argparse
 import sys
 
 from utils.audit import run
+from utils.compiler.llvm import positive_timeout
 from utils.report import render
 
 
@@ -24,6 +25,9 @@ def main(argv=None):
                          help="translate a native build path or compiler for local replay (repeatable)")
         cmd.add_argument("--format", choices=["text", "json"], default="text")
         cmd.add_argument("--waivers", metavar="FILE", help="reviewed exceptions for exact import findings")
+        cmd.add_argument("--timeout", type=positive_timeout, metavar="SECONDS",
+                         help="time limit per compiler or extractor process "
+                              "(default WAMR_API_TIMEOUT or 120)")
     for cmd in (check, layout):
         cmd.add_argument("--wasm", required=True, action="append", help="linked wasm32 module (repeatable for check)")
         cmd.add_argument("--guest-target", action="append", help="CMake target paired with --wasm in order")

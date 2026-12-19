@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from .commands import language
+from .llvm import timeout
 
 
 def measure(compiler, source, flags, cwd, expressions):
@@ -79,7 +80,7 @@ def _compile(compiler, source, flags, cwd, text, name):
                 flags[first_quote:first_quote] = ["-iquote", str(source.parent)]
             probe.write_bytes(prefix + contents + b"\n" + (prelude + text).encode())
             result = subprocess.run([str(compiler), *flags, "-c", str(probe), "-o", str(obj)],
-                                    cwd=cwd, capture_output=True, text=True, timeout=120)
+                                    cwd=cwd, capture_output=True, text=True, timeout=timeout())
             if result.returncode or re.search(r"\berror:", result.stderr):
                 raise ValueError(f"compiler probe failed: {result.stderr.strip()}")
             data = obj.read_bytes()

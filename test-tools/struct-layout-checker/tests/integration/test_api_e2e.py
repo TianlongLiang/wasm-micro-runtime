@@ -115,3 +115,19 @@ def test_empty_native_selection_cannot_establish_missing_providers(tmp_path):
     assert report["coverage"]["providers"] == 0
     assert {f["code"] for f in report["findings"]} == {"NO_COVERAGE", "PROVIDER_UNRESOLVED"}
     assert all(imp["status"] == "unverified" for imp in report["imports"])
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "demo"])
+def test_cli_rejects_invalid_process_timeout(tmp_path, value):
+    proc = subprocess.run([sys.executable, TOOL_DIR / "main.py", "lint",
+                           "--timeout", value], cwd=tmp_path, capture_output=True, text=True)
+    assert proc.returncode == 2
+    assert "--timeout" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_invalid_timeout_environment_is_reported_as_input(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAMR_API_TIMEOUT", "nan")
+    result = invoke(tmp_path, "lint")
+    assert result["exit_code"] == 2
+    assert "positive finite" in result["findings"][0]["message"]
