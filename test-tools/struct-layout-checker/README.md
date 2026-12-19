@@ -266,6 +266,8 @@ A union member can represent a guest pointer as an unsigned 32-bit native offset
 
 For anonymous unions the compiler measures each promoted member through its enclosing record, including offsets, sizes and alignment for addressable members. The direct alternatives of a union start together. Fields inside a struct alternative keep their individual offsets. The checker pairs anonymous groups by their member names at each nesting level, so reordering alternatives is allowed. A membership mismatch includes the two group paths and field locations in JSON when both declarations are available. Missing group evidence or inconsistent starting offsets leave the record unverified.
 
+A promoted pointer can have a different native offset name when the wrapper translates it and all other names agree. For example, `addr` can correspond to `addr_offset`. This rule cannot infer a pairing for multiple renamed members. Type, size, alignment and translation checks still apply.
+
 Union payloads are checked for layout only. The probes use `__builtin_classify_type` to distinguish unions from structs. Members are matched by name and compared recursively, so reordering a union alone is harmless. `check` compares both member lists. `layout` can check only the guest-declared names. See `union_layout_only` and `union_member_coverage` on the record in JSON output. The checker does not prove which member is active.
 
 Use direct compiler commands with explicit arguments. The checker strips standard output and dependency paths and rejects response files and several options with side effects. Unsupported fields, compiler errors and missing or ambiguous object data yield an incomplete check.

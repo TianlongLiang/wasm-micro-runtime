@@ -7,16 +7,39 @@ from ..compiler.layouts import union_groups
 from ..report import finding
 
 
-def _memberships(fields):
+def _memberships(fields, aliases=None):
     """Use member names to identify anonymous unions across translation units."""
+    aliases = aliases or {}
+
+    def names(fields):
+        return sorted(aliases.get(f["name"], f["name"]) for f in fields)
+
     paths = {}
     for group in union_groups(fields).values():
-        members = sorted(f["name"] for arm in group.values() for f in arm)
+        members = names(f for arm in group.values() for f in arm)
         for arm in group.values():
-            alternative = sorted(f["name"] for f in arm)
-            for name in alternative:
-                paths.setdefault(name, []).append({"union": members, "alternative": alternative})
+            alternative = names(arm)
+            for field in arm:
+                paths.setdefault(field["name"], []).append(
+                    {"union": members, "alternative": alternative})
     return paths
+
+
+def _promoted_offset_aliases(guest, native, path, offsets):
+    """Pair a single renamed offset only when all other names agree."""
+    if not offsets:
+        return {}
+    gnames = {f["name"]: f for f in guest}
+    nnames = {f["name"]: f for f in native}
+    removed, added = gnames.keys() - nnames.keys(), nnames.keys() - gnames.keys()
+    if len(removed) == len(added) == 1:
+        pointer, offset = removed.pop(), added.pop()
+        key = path + "." + offset if path else offset
+        if (key in offsets and gnames[pointer]["type"]["kind"] == "pointer"
+                and gnames[pointer].get("anonymous_union_group")
+                and nnames[offset].get("anonymous_union_group")):
+            return {offset: pointer}
+    return {}
 
 
 def type_shape(value, unit):
@@ -105,10 +128,11 @@ def compare_scalar_enums(guest, native):
     return paths, findings
 
 
-def _member_order(fields):
+def _member_order(fields, aliases=None):
     """Keep struct order while allowing reordered members within a promoted union."""
+    aliases = aliases or {}
     for group, members in groupby(fields, key=lambda f: f.get("anonymous_union_group")):
-        yield from sorted(members, key=lambda f: f["name"]) if group else members
+        yield from sorted(members, key=lambda f: aliases.get(f["name"], f["name"])) if group else members
 
 
 def compare_record(guest, native, path="", *, guest_records=None, native_records=None,
@@ -238,6 +262,7 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
             return
         if len(gfields) != len(nfields):
             issue("mismatch", "LAYOUT_FIELD", path, len(gfields), len(nfields))
+        aliases = {}
         if is_union:
             if any(not f["name"] for f in [*gfields, *nfields]):
                 issue("unverified", "LAYOUT_EVIDENCE", path,
@@ -258,8 +283,10 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
                 issue("mismatch", "LAYOUT_FIELD", path + "." + name if path else name,
                       "missing", "present")
         else:
-            pairs = zip(_member_order(gfields), _member_order(nfields))
-        guest_membership, native_membership = _memberships(gfields), _memberships(nfields)
+            aliases = _promoted_offset_aliases(gfields, nfields, path, offset_paths)
+            pairs = zip(_member_order(gfields), _member_order(nfields, aliases))
+        guest_membership = _memberships(gfields)
+        native_membership = _memberships(nfields, aliases)
         for gf, nf in pairs:
             name = gf["name"]
             child_path = path + "." + name if path else name
