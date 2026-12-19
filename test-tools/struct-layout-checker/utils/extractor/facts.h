@@ -28,13 +28,19 @@ struct RegistrationLoop {
     std::vector<Row> rows;
     llvm::json::Array failureHelpers;
 };
+const clang::Stmt *
+transferTarget(clang::ASTContext &, const clang::Stmt *);
 std::optional<RegistrationLoop>
 registrationLoop(clang::ASTContext &, const clang::CallExpr *,
                  std::string *rejection = nullptr);
 bool
 forwardingBody(clang::ASTContext &, const clang::CompoundStmt *,
                const clang::CallExpr *, llvm::json::Array &);
+std::set<std::string>
+getterColumn(clang::ASTContext &, const clang::CallExpr *, const clang::Expr *);
 bool isNativeSymbol(clang::QualType);
+bool
+isByteClear(const clang::CallExpr *);
 
 std::string
 location(clang::ASTContext &, clang::SourceLocation);

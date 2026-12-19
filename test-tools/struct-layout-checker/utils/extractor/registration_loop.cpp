@@ -9,6 +9,22 @@
 
 using namespace clang;
 namespace wamr {
+// A continue inside a switch still targets the surrounding loop.
+const Stmt *
+transferTarget(ASTContext &ctx, const Stmt *jump)
+{
+    bool isBreak = isa<BreakStmt>(jump);
+    const Stmt *current = jump;
+    for (;;) {
+        auto parents = ctx.getParents(*current);
+        if (parents.size() != 1 || !(current = parents[0].get<Stmt>()))
+            return nullptr;
+        if (isa<ForStmt, WhileStmt, DoStmt>(current)
+            || (isBreak && isa<SwitchStmt>(current)))
+            return current;
+    }
+}
+
 namespace {
 
 // Explicit casts may truncate a count or index. Only ignore implicit casts.
@@ -156,6 +172,32 @@ struct Operands {
         return false;
     }
 
+    bool skipsEmpty(ASTContext &ctx, const Stmt *stmt) const
+    {
+        auto *branch = dyn_cast<IfStmt>(stmt);
+        if (!branch || branch->getElse() || !count.local
+            || !ctx.getSourceManager().isBeforeInTranslationUnit(
+                count.value->getEndLoc(), branch->getBeginLoc()))
+            return false;
+        auto *skip = branch->getThen();
+        if (auto *block = dyn_cast<CompoundStmt>(skip)) {
+            if (block->size() != 1)
+                return false;
+            skip = block->body_front();
+        }
+        if (!isa<ContinueStmt>(skip))
+            return false;
+        auto *cond = branch->getCond()->IgnoreParens();
+        if (auto *negation = dyn_cast<UnaryOperator>(cond))
+            return negation->getOpcode() == UO_LNot
+                   && direct(negation->getSubExpr()) == count.local;
+        auto *op = dyn_cast<BinaryOperator>(cond);
+        return op && op->getOpcode() == BO_EQ
+               && direct(op->getLHS()) == count.local
+               && op->getRHS()->isIntegerConstantExpr(ctx)
+               && constant(ctx, op->getRHS()).getAsInteger() == 0;
+    }
+
     bool positiveCount(ASTContext &ctx, const Expr *condition) const
     {
         if (!count.local)
@@ -203,7 +245,7 @@ struct FailurePath {
 
     const Stmt *rejected = nullptr;
 
-    bool harmless(const Stmt *root)
+    bool harmless(const Stmt *root, bool beforeCall = false)
     {
         std::vector<const Stmt *> pending{ root };
         while (!pending.empty()) {
@@ -212,8 +254,21 @@ struct FailurePath {
             if (!stmt)
                 continue;
             rejected = stmt;
-            if (isa<LabelStmt, GotoStmt, IndirectGotoStmt, ContinueStmt>(stmt))
+            if (isa<LabelStmt, GotoStmt, IndirectGotoStmt>(stmt))
                 return false;
+            if (isa<ContinueStmt, BreakStmt>(stmt)) {
+                auto *target = transferTarget(ctx, stmt);
+                if (!target || target == match.loop)
+                    return false;
+            }
+            if (beforeCall) {
+                if (isa<ReturnStmt, ForStmt, WhileStmt>(stmt))
+                    return false;
+                if (auto *loop = dyn_cast<DoStmt>(stmt))
+                    if (!loop->getCond()->isIntegerConstantExpr(ctx)
+                        || constant(ctx, loop->getCond()).getAsInteger() != 0)
+                        return false;
+            }
             if (auto *op = dyn_cast<BinaryOperator>(stmt))
                 if (op->isAssignmentOp() && protectedTarget(op->getLHS()))
                     return false;
@@ -345,6 +400,27 @@ column(const Expr *expr, const VarDecl *index, const VarDecl *&array,
     return dyn_cast<FieldDecl>(member->getMemberDecl());
 }
 
+// Require a complete immutable array, including every designated row.
+// A partially initialized column can contain an unknown or null getter.
+const InitListExpr *
+constantRows(ASTContext &ctx, const VarDecl *array, const FieldDecl *field)
+{
+    if (!array || !field || !array->hasGlobalStorage())
+        return nullptr;
+    auto *type = ctx.getAsConstantArrayType(array->getType());
+    auto *record = type ? type->getElementType()->getAs<RecordType>() : nullptr;
+    auto *values =
+        dyn_cast_or_null<InitListExpr>(strip(array->getAnyInitializer()));
+    if (!record || !values || !type->getElementType().isConstQualified()
+        || type->getElementType().isVolatileQualified()
+        || field->getParent() != record->getDecl()->getDefinition())
+        return nullptr;
+    if (values->isSyntacticForm() && values->getSemanticForm())
+        values = values->getSemanticForm();
+    return type->getSize().getLimitedValue() == values->getNumInits() ? values
+                                                                      : nullptr;
+}
+
 bool
 readRows(ASTContext &ctx, RegistrationLoop &match, const Operands &inputs,
          const VarDecl *index, QualType countType)
@@ -383,21 +459,13 @@ readRows(ASTContext &ctx, RegistrationLoop &match, const Operands &inputs,
             return false;
     }
 
-    auto *type = ctx.getAsConstantArrayType(array->getType());
-    auto *record = type ? type->getElementType()->getAs<RecordType>() : nullptr;
-    auto *values = dyn_cast_or_null<InitListExpr>(strip(array->getInit()));
+    auto *values = constantRows(ctx, array, source);
     auto bound = constant(ctx, match.limit).getAsInteger();
-    if (!bound || *bound < 1 || *bound > 4096 || !record || !values
-        || !type->getElementType().isConstQualified()
-        || type->getSize().getLimitedValue() != (uint64_t)*bound)
+    if (!values || !bound || *bound < 1 || *bound > 4096
+        || values->getNumInits() != (uint64_t)*bound
+        || name->getParent() != source->getParent()
+        || (table && table->getParent() != source->getParent()))
         return false;
-    if (values->isSyntacticForm() && values->getSemanticForm())
-        values = values->getSemanticForm();
-    if (values->getNumInits() != (uint64_t)*bound)
-        return false;
-    for (auto *field : { name, source, table })
-        if (field && field->getParent() != record->getDecl()->getDefinition())
-            return false;
     for (auto *value : values->inits()) {
         auto *row = dyn_cast_or_null<InitListExpr>(strip(value));
         if (!row || row->getNumInits() <= name->getFieldIndex()
@@ -416,6 +484,64 @@ readRows(ASTContext &ctx, RegistrationLoop &match, const Operands &inputs,
     return true;
 }
 } // namespace
+
+// A lookup may choose any row. Return all possible callees, without
+// treating the lookup as a registration or assuming an iteration order.
+std::set<std::string>
+getterColumn(ASTContext &ctx, const CallExpr *call, const Expr *base)
+{
+    auto *member =
+        dyn_cast<MemberExpr>(call->getCallee()->IgnoreParenImpCasts());
+    if (!member)
+        return {};
+    unsigned tables = 0, counts = 0;
+    for (auto *arg : call->arguments()) {
+        auto *address = dyn_cast<UnaryOperator>(arg->IgnoreParenImpCasts());
+        if (!address || address->getOpcode() != UO_AddrOf)
+            return {};
+        auto *out = dyn_cast_or_null<VarDecl>(direct(address->getSubExpr()));
+        if (!out || !out->hasLocalStorage()
+            || out->getType().isVolatileQualified())
+            return {};
+        if (out->getType()->isIntegerType())
+            ++counts;
+        else if (out->getType()->isPointerType()
+                 && isNativeSymbol(out->getType()->getPointeeType()))
+            ++tables;
+        else
+            return {};
+    }
+    if (tables != 1 || counts > 1)
+        return {};
+    if (member->isArrow()) {
+        auto *address = dyn_cast<UnaryOperator>(base->IgnoreParenImpCasts());
+        if (!address || address->getOpcode() != UO_AddrOf)
+            return {};
+        base = address->getSubExpr();
+    }
+    auto *sub = dyn_cast<ArraySubscriptExpr>(base->IgnoreParenImpCasts());
+    if (!sub)
+        return {};
+    auto *field = dyn_cast<FieldDecl>(member->getMemberDecl());
+    auto *array = dyn_cast_or_null<VarDecl>(direct(sub->getBase()));
+    auto *rows = constantRows(ctx, array, field);
+    if (!rows || field->getType().isVolatileQualified())
+        return {};
+    std::set<std::string> names;
+    for (auto *init : rows->inits()) {
+        auto *row = dyn_cast_or_null<InitListExpr>(strip(init));
+        if (!row || row->getNumInits() <= field->getFieldIndex())
+            return {};
+        auto *element = row->getInit(field->getFieldIndex());
+        auto *getter = dyn_cast_or_null<FunctionDecl>(reference(element));
+        if (!getter
+            || !ctx.hasSameType(getter->getType(),
+                                field->getType()->getPointeeType()))
+            return {};
+        names.insert(getter->getNameAsString());
+    }
+    return names;
+}
 
 // Use the loop failure rules for ordinary forwarding helpers too. The
 // wrapper must reach this exact call, without changing any operand.
@@ -482,22 +608,10 @@ registrationLoop(ASTContext &ctx, const CallExpr *call, std::string *rejection)
     if (!inputs.collect(ctx, body, index))
         return reject(inputs.rejected ? inputs.rejected : body);
     for (auto *stmt : inputs.other) {
-        // A statement before registration must always fall through.
-        std::vector<const Stmt *> pending{ stmt };
-        while (!pending.empty()) {
-            auto *part = evaluatedPart(ctx, pending.back());
-            pending.pop_back();
-            if (!part)
-                continue;
-            if (isa<ReturnStmt, BreakStmt, ContinueStmt, GotoStmt,
-                    IndirectGotoStmt, LabelStmt, ForStmt, WhileStmt, DoStmt>(
-                    part))
-                return reject(part);
-            for (auto *child : part->children())
-                pending.push_back(child);
-        }
-        if (!failure.harmless(stmt))
-            return reject(stmt);
+        if (!inputs.skipsEmpty(ctx, stmt) && !failure.harmless(stmt, true))
+            return reject(isa<CallExpr>(stmt) || !failure.rejected
+                              ? stmt
+                              : failure.rejected);
     }
     if (!failure.accepts(body->body_back(), call))
         return reject(failure.rejected ? failure.rejected : body->body_back());

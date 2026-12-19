@@ -60,9 +60,40 @@ hasRegistrationArguments(const CallExpr *call)
            && call->getArg(2)->getType()->isIntegerType();
 }
 
+// Recognize the C library interface in both declaration-only and inline
+// headers. The result may point anywhere within the array, so it can carry
+// a mutation back to the base but cannot identify a registration prefix.
+static const Expr *
+searchArray(const Expr *expr)
+{
+    auto *call = dyn_cast_or_null<CallExpr>(strip(expr));
+    auto *fn = call ? call->getDirectCallee() : nullptr;
+    if (!fn || fn->getName() != "bsearch" || fn->getNumParams() != 5
+        || call->getNumArgs() != 5 || fn->isVariadic()
+        || fn->getFormalLinkage() != Linkage::External
+        || (fn->hasBody() && !fn->isInlined()))
+        return nullptr;
+    auto &ctx = fn->getASTContext();
+    auto input = ctx.getPointerType(ctx.VoidTy.withConst());
+    auto *compare =
+        fn->getParamDecl(4)->getType()->getPointeeType().getTypePtrOrNull();
+    auto *proto = compare ? compare->getAs<FunctionProtoType>() : nullptr;
+    if (!ctx.hasSameType(fn->getReturnType(), ctx.VoidPtrTy) || !proto
+        || proto->isVariadic() || proto->getNumParams() != 2
+        || !ctx.hasSameType(proto->getReturnType(), ctx.IntTy))
+        return nullptr;
+    for (unsigned i = 0; i < 2; ++i)
+        if (!ctx.hasSameUnqualifiedType(fn->getParamDecl(i)->getType(), input)
+            || !ctx.hasSameUnqualifiedType(fn->getParamDecl(i + 2)->getType(),
+                                           ctx.getSizeType())
+            || !ctx.hasSameUnqualifiedType(proto->getParamType(i), input))
+            return nullptr;
+    return call->getArg(1);
+}
+
 // Collect storage mutations before reading string initializers. A table can
 // precede the function that changes one of its backing strings.
-class StringMutations : public EvaluatedVisitor<StringMutations>
+class StorageUses : public EvaluatedVisitor<StorageUses>
 {
     std::map<const Decl *, std::set<const Decl *>> aliases;
     std::set<const Decl *> storage;
@@ -90,6 +121,22 @@ class StringMutations : public EvaluatedVisitor<StringMutations>
   public:
     using EvaluatedVisitor::EvaluatedVisitor;
     std::set<const Decl *> invalid;
+    // Include uses in definitions after the setup routine. A later write or
+    // escape can invalidate a static initializer or a once-only flag.
+    std::map<const VarDecl *, std::vector<const DeclRefExpr *>> uses;
+    bool VisitDeclRefExpr(DeclRefExpr *ref)
+    {
+        auto *var = dyn_cast<VarDecl>(ref->getDecl());
+        if (!var)
+            return true;
+        auto type = var->getType();
+        if ((var->hasGlobalStorage()
+             && (type->isIntegerType() || type->isRecordType()))
+            || (isa<ParmVarDecl>(var) && type->isPointerType()
+                && type->getPointeeType()->isRecordType()))
+            uses[var->getCanonicalDecl()].push_back(ref);
+        return true;
+    }
     bool VisitVarDecl(VarDecl *decl)
     {
         auto type = decl->getType();
@@ -130,7 +177,8 @@ class StringMutations : public EvaluatedVisitor<StringMutations>
         auto name = callee ? callee->getNameAsString() : "";
         // Resolve forwarding functions in the main pass before deciding
         // whether their arguments escape.
-        if (isRegistration(name) || hasRegistrationArguments(call))
+        if (isRegistration(name) || hasRegistrationArguments(call)
+            || searchArray(call))
             return true;
         for (auto *arg : call->arguments()) {
             auto q = arg->getType();
@@ -195,9 +243,62 @@ isNativeSymbol(QualType q)
            == std::vector<std::string>{ "symbol", "func_ptr", "signature",
                                         "attachment" };
 }
+// Fortified headers may provide an inline memset. Require its entire body
+// to forward the original destination, byte and size to the builtin.
+bool
+isByteClear(const CallExpr *call)
+{
+    auto *fn = call->getDirectCallee();
+    if (!fn)
+        return false;
+    if (fn->getName() == "__builtin___memset_chk")
+        return fn->getBuiltinID() && call->getNumArgs() == 4;
+    if (call->getNumArgs() != 3)
+        return false;
+    if (fn->getName() == "__builtin_memset")
+        return fn->getBuiltinID();
+    if (fn->getName() != "memset" || fn->getNumParams() != 3
+        || fn->getFormalLinkage() != Linkage::External)
+        return false;
+    auto *def = fn->getDefinition();
+    if (!def)
+        return true;
+    auto *body = dyn_cast<CompoundStmt>(def->getBody());
+    if (!body || body->size() != 1)
+        return false;
+    auto *ret = dyn_cast<ReturnStmt>(body->body_front());
+    auto *inner =
+        ret && ret->getRetValue()
+            ? dyn_cast<CallExpr>(ret->getRetValue()->IgnoreParenImpCasts())
+            : nullptr;
+    auto *callee = inner ? inner->getDirectCallee() : nullptr;
+    if (!callee || !callee->getBuiltinID()
+        || (callee->getName() != "__builtin_memset"
+            && callee->getName() != "__builtin___memset_chk"))
+        return false;
+    for (unsigned i = 0; i < 3; ++i) {
+        auto *arg = inner->getArg(i);
+        auto *ref = dyn_cast<DeclRefExpr>(arg->IgnoreParenImpCasts());
+        if (!ref || ref->getDecl() != def->getParamDecl(i)
+            || !fn->getASTContext().hasSameUnqualifiedType(arg->getType(),
+                                                           ref->getType()))
+            return false;
+    }
+    if (inner->getNumArgs() == 3)
+        return true;
+    auto *size = dyn_cast<CallExpr>(inner->getArg(3)->IgnoreParenImpCasts());
+    auto *builtin = size ? size->getDirectCallee() : nullptr;
+    return builtin && builtin->getBuiltinID() && size->getNumArgs() == 2
+           && (builtin->getName() == "__builtin_object_size"
+               || builtin->getName() == "__builtin_dynamic_object_size")
+           && reference(size->getArg(0)) == def->getParamDecl(0)
+           && !size->getArg(0)->HasSideEffects(fn->getASTContext())
+           && size->getArg(1)->isIntegerConstantExpr(fn->getASTContext());
+}
+
 class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
 {
-    StringMutations stringMutations;
+    StorageUses storageUses;
     // Follow constant string aliases without confusing an empty string with
     // NULL.
     const StringLiteral *stringLiteral(const Expr *e, unsigned depth = 0)
@@ -208,7 +309,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         if (auto *literal = dyn_cast_or_null<StringLiteral>(e))
             return literal->getCharByteWidth() == 1 ? literal : nullptr;
         if (auto *variable = dyn_cast_or_null<VarDecl>(reference(e))) {
-            if (stringMutations.invalid.count(variable->getCanonicalDecl())
+            if (storageUses.invalid.count(variable->getCanonicalDecl())
                 || variable->getType().isVolatileQualified())
                 return nullptr;
             auto *literal = stringLiteral(variable->getInit(), depth + 1);
@@ -239,22 +340,39 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
     std::set<std::string> externalTables;
     std::set<const ValueDecl *> unstable;
     std::set<const ParmVarDecl *> escapedParameters;
+    std::map<const ValueDecl *, const ParmVarDecl *> readerAliases;
     std::vector<const CallExpr *> symbolConsumers;
+    std::map<const Expr *, std::pair<std::string, std::string>> searchOrigins;
     std::set<const CallExpr *> loopGetters;
     std::vector<const Stmt *> transfers;
     llvm::json::Array statusGuards;
 
     // Follow the parameter up to the read, not past it. The value of
     // list[i].symbol can be passed on, the address of that slot cannot.
-    bool readsSymbol(const Expr *expr)
+    bool readsSymbol(const Expr *expr, const ParmVarDecl *root)
     {
-        bool field = false;
+        bool field = false, step = false;
         for (;;) {
             auto parents = ctx.getParents(*expr);
             if (parents.size() != 1)
                 return false;
             if (auto *branch = parents[0].get<IfStmt>())
                 return !field && branch->getCond() == expr;
+            if (auto *local = parents[0].get<VarDecl>()) {
+                auto type = local->getType()->getPointeeType();
+                if (field || !local->hasLocalStorage() || type.isNull()
+                    || !type.isConstQualified() || !isNativeSymbol(type)
+                    || local->getType().isVolatileQualified())
+                    return false;
+                readerAliases[local] = root;
+                return true; // Check every subsequent use of this alias.
+            }
+            if (step) {
+                if (parents[0].get<CompoundStmt>())
+                    return true;
+                if (auto *loop = parents[0].get<ForStmt>())
+                    return loop->getInc() == expr;
+            }
             auto *next = parents[0].get<Expr>();
             if (!next)
                 return false;
@@ -267,18 +385,28 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
             }
             else if (field)
                 return false;
+            else if (auto *call = dyn_cast<CallExpr>(next)) {
+                if (searchArray(call) != expr)
+                    return false;
+            }
             else if (isa<MemberExpr>(next))
                 field = true;
             else if (auto *op = dyn_cast<UnaryOperator>(next)) {
                 if (op->getOpcode() == UO_LNot)
                     return true;
-                if (op->getOpcode() != UO_Deref)
+                if (op->isIncrementDecrementOp() && reference(expr) == root)
+                    step = true;
+                else if (op->getOpcode() != UO_Deref
+                         && !(op->getOpcode() == UO_AddrOf
+                              && isNativeSymbol(expr->getType())))
                     return false;
             }
             else if (auto *op = dyn_cast<BinaryOperator>(next)) {
                 if (op->isComparisonOp() || op->isLogicalOp())
                     return true;
-                if (!op->isAdditiveOp())
+                if (step && op->isCommaOp() && op->getLHS() == expr)
+                    return true;
+                if (!op->isAdditiveOp() && !(step && op->isCommaOp()))
                     return false;
             }
             else if (!isa<ArraySubscriptExpr>(next))
@@ -290,7 +418,9 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
     const FunctionDecl *caller = nullptr;
     std::map<const ValueDecl *, const Expr *> aliases;
     std::map<const ValueDecl *, std::set<const ValueDecl *>> dependents;
-    std::map<const ValueDecl *, std::string> getterAliases, countGetterAliases;
+    using GetterNames = std::set<std::string>;
+    std::map<const ValueDecl *, GetterNames> getterAliases;
+    std::map<const ValueDecl *, std::string> countGetterAliases;
     std::map<const ValueDecl *, std::map<std::string, const Expr *>> initFields;
     std::set<const ValueDecl *> zeroInitialized;
     struct Getter {
@@ -500,8 +630,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
             currentGetter.count = std::move(value);
         }
     }
-    // Only the then-branch of a failed call can be an error exit.
-    const CallExpr *failureTest(const Stmt *exit, bool &status)
+    const IfStmt *exitGuard(const Stmt *exit)
     {
         const Stmt *child = exit;
         for (;;) {
@@ -509,117 +638,210 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
             if (parents.size() != 1)
                 return nullptr;
             auto *parent = parents[0].get<Stmt>();
-            if (isa_and_nonnull<CompoundStmt>(parent)) {
-                child = parent;
-                continue;
-            }
-            auto *branch = dyn_cast_or_null<IfStmt>(parent);
-            if (!branch || branch->getThen() != child)
-                return nullptr;
-            auto *condition = branch->getCond()->IgnoreParens();
-            if (auto *call = dyn_cast<CallExpr>(condition)) {
+            if (!isa_and_nonnull<CompoundStmt>(parent))
+                return dyn_cast_or_null<IfStmt>(parent);
+            child = parent;
+        }
+    }
+
+    const CallExpr *failureTest(const Expr *condition, bool &status)
+    {
+        condition = condition->IgnoreParens();
+        if (auto *call = dyn_cast<CallExpr>(condition)) {
+            status = true;
+            return call;
+        }
+        if (auto *ne = dyn_cast<BinaryOperator>(condition))
+            if (ne->getOpcode() == BO_NE
+                && constant(ctx, ne->getRHS()).getAsInteger() == 0) {
                 status = true;
-                return call;
+                return dyn_cast<CallExpr>(ne->getLHS()->IgnoreParenImpCasts());
             }
-            if (auto *ne = dyn_cast<BinaryOperator>(condition))
-                if (ne->getOpcode() == BO_NE
-                    && constant(ctx, ne->getRHS()).getAsInteger() == 0) {
-                    status = true;
-                    return dyn_cast<CallExpr>(
-                        ne->getLHS()->IgnoreParenImpCasts());
-                }
-            if (auto *both = dyn_cast<BinaryOperator>(condition))
-                if (both->getOpcode() == BO_LAnd)
-                    condition = both->getRHS()->IgnoreParens();
-            if (auto *negation = dyn_cast<UnaryOperator>(condition))
-                if (negation->getOpcode() == UO_LNot)
-                    return dyn_cast<CallExpr>(
-                        negation->getSubExpr()->IgnoreParenImpCasts());
-            if (auto *equal = dyn_cast<BinaryOperator>(condition))
-                if (equal->getOpcode() == BO_EQ
-                    && constant(ctx, equal->getRHS()).getAsInteger() == 0)
-                    return dyn_cast<CallExpr>(
-                        equal->getLHS()->IgnoreParenImpCasts());
-            return nullptr;
-        }
+        if (auto *both = dyn_cast<BinaryOperator>(condition))
+            if (both->getOpcode() == BO_LAnd)
+                condition = both->getRHS()->IgnoreParens();
+        if (auto *negation = dyn_cast<UnaryOperator>(condition))
+            if (negation->getOpcode() == UO_LNot)
+                return dyn_cast<CallExpr>(
+                    negation->getSubExpr()->IgnoreParenImpCasts());
+        if (auto *equal = dyn_cast<BinaryOperator>(condition))
+            if (equal->getOpcode() == BO_EQ
+                && constant(ctx, equal->getRHS()).getAsInteger() == 0)
+                return dyn_cast<CallExpr>(
+                    equal->getLHS()->IgnoreParenImpCasts());
+        return nullptr;
     }
 
-    // The first registration can establish the shared cleanup label too.
-    // Walk out from the call only as far as its enclosing failure test.
-    const LabelDecl *registrationFailureLabel(const Stmt *site)
+    // A Boolean setup reports failure with false, while an integer status
+    // can use a negative error code or propagate the nonzero value tested.
+    bool reportsFailure(const ReturnStmt *ret, const IfStmt *guard,
+                        const Stmt *exit, bool immediate)
     {
-        const Stmt *current = site;
-        while (isa<Expr>(current)) {
-            auto parents = ctx.getParents(*current);
-            if (parents.size() != 1 || !(current = parents[0].get<Stmt>()))
-                return nullptr;
-        }
-        auto *branch = dyn_cast<IfStmt>(current);
-        if (!branch)
-            return nullptr;
-        auto *exit = branch->getThen();
-        if (auto *block = dyn_cast<CompoundStmt>(exit)) {
-            if (block->body_empty())
-                return nullptr;
-            exit = block->body_back();
-        }
-        auto *jump = dyn_cast<GotoStmt>(exit);
-        bool status = false;
-        return jump && failureTest(jump, status) == site && !status
-                   ? jump->getLabel()
-                   : nullptr;
-    }
-
-    // Only straight-line cleanup ending in a constant false return rules
-    // out a path that skips a registration and still reports success.
-    bool failureTail(const LabelDecl *label)
-    {
-        if (!caller || !caller->getReturnType()->isBooleanType())
+        auto *value = ret->getRetValue();
+        if (!value || !value->getType()->isIntegerType())
             return false;
+        if (value->isIntegerConstantExpr(ctx)) {
+            auto result = constant(ctx, value).getAsInteger();
+            if (!result)
+                return false;
+            return value->getType()->isBooleanType()
+                       ? *result == 0
+                       : value->getType()->isSignedIntegerType() && *result < 0;
+        }
+
+        auto *then = guard->getThen();
+        if (auto *block = dyn_cast<CompoundStmt>(then))
+            if (block->size() == 1)
+                then = block->body_front();
+        if (!immediate || then != exit || value->getType()->isBooleanType())
+            return false;
+        auto *result = dyn_cast<DeclRefExpr>(value->IgnoreParenImpCasts());
+        auto *var = result ? dyn_cast<VarDecl>(result->getDecl()) : nullptr;
+        if (!var || !var->hasLocalStorage()
+            || var->getType().isVolatileQualified()
+            || !ctx.hasSameUnqualifiedType(value->getType(), var->getType()))
+            return false;
+        const Expr *tested = guard->getCond()->IgnoreParens();
+        if (auto *op = dyn_cast<BinaryOperator>(tested)) {
+            if (op->getOpcode() != BO_NE)
+                return false;
+            auto zero = [&](const Expr *e) {
+                return e->isIntegerConstantExpr(ctx)
+                       && constant(ctx, e).getAsInteger() == 0;
+            };
+            if (zero(op->getRHS()))
+                tested = op->getLHS();
+            else if (zero(op->getLHS()))
+                tested = op->getRHS();
+            else
+                return false;
+        }
+        auto *ref = dyn_cast<DeclRefExpr>(tested->IgnoreParenImpCasts());
+        return ref && ref->getDecl() == var;
+    }
+
+    // Only straight-line cleanup ending in a failure return can establish
+    // that a forward jump cannot skip registration and still succeed.
+    bool failureTail(const GotoStmt *jump, const IfStmt *guard)
+    {
         auto *body = dyn_cast<CompoundStmt>(caller->getBody());
         if (!body)
             return false;
-        bool reached = false;
+        auto *label = jump->getLabel()->getStmt();
+        bool reached = false, immediate = true;
         for (auto *stmt : body->body()) {
-            if (stmt == label->getStmt()) {
+            if (stmt == label) {
                 reached = true;
-                stmt = label->getStmt()->getSubStmt();
+                stmt = label->getSubStmt();
             }
             if (!reached)
                 continue;
             if (auto *ret = dyn_cast<ReturnStmt>(stmt))
-                return constant(ctx, ret->getRetValue()).getAsInteger() == 0;
+                return reportsFailure(ret, guard, jump, immediate);
             if (!isa<CallExpr, NullStmt>(stmt))
                 return false;
+            immediate = false;
         }
         return false;
+    }
+
+    const Stmt *nextUse(const Stmt *use)
+    {
+        do {
+            auto parents = ctx.getParents(*use);
+            if (parents.size() != 1 || !(use = parents[0].get<Stmt>()))
+                return nullptr;
+        } while (isa<ImplicitCastExpr, ParenExpr>(use));
+        return use;
+    }
+
+    // A successful early return is safe only on a repeat of this same
+    // setup. Require an initially clear, private flag with one later set.
+    bool alreadyRegistered(const ReturnStmt *exit, const IfStmt *guard,
+                           const Stmt *site)
+    {
+        auto *result = exit->getRetValue();
+        auto *test =
+            dyn_cast<DeclRefExpr>(guard->getCond()->IgnoreParenImpCasts());
+        auto *flag = test ? dyn_cast<VarDecl>(test->getDecl()) : nullptr;
+        if (!result || !result->getType()->isBooleanType()
+            || !result->isIntegerConstantExpr(ctx)
+            || constant(ctx, result).getAsInteger().value_or(0) == 0 || !flag
+            || !flag->hasGlobalStorage()
+            || flag->getFormalLinkage() == Linkage::External
+            || !flag->getType()->isIntegerType()
+            || flag->getType().isVolatileQualified()
+            || nextUse(guard) != caller->getBody())
+            return false;
+        auto *then = guard->getThen();
+        if (auto *body = dyn_cast<CompoundStmt>(then))
+            if (body->size() == 1)
+                then = body->body_front();
+        if (then != exit || guard->getElse())
+            return false;
+        if (auto *init = flag->getAnyInitializer())
+            if (constant(ctx, init).getAsInteger() != 0)
+                return false;
+        bool set = false;
+        for (auto *use : storageUses.uses[flag->getCanonicalDecl()]) {
+            if (use == test)
+                continue;
+            auto *op = dyn_cast_or_null<BinaryOperator>(nextUse(use));
+            if (set || !op || op->getOpcode() != BO_Assign
+                || op->getLHS()->IgnoreParens() != use
+                || nextUse(op) != caller->getBody()
+                || !op->getRHS()->isIntegerConstantExpr(ctx)
+                || constant(ctx, op->getRHS()).getAsInteger().value_or(0) == 0
+                || !ctx.getSourceManager().isBeforeInTranslationUnit(
+                    site->getEndLoc(), op->getBeginLoc()))
+                return false;
+            set = true;
+        }
+        return set;
     }
 
     bool priorTransfer(const Stmt *site)
     {
         auto &sm = ctx.getSourceManager();
-        std::set<const LabelDecl *> failureLabels;
-        if (auto *label = registrationFailureLabel(site))
-            failureLabels.insert(label);
         for (auto *exit : transfers) {
             if (!sm.isBeforeInTranslationUnit(exit->getEndLoc(),
                                               site->getBeginLoc()))
                 continue;
+            if (isa<BreakStmt, ContinueStmt>(exit)) {
+                auto *target = transferTarget(ctx, exit);
+                if (!target
+                    || !sm.isBeforeInTranslationUnit(target->getEndLoc(),
+                                                     site->getBeginLoc()))
+                    return true;
+                continue;
+            }
+            auto *guard = exitGuard(exit);
+            if (!guard)
+                return true;
             auto *jump = dyn_cast<GotoStmt>(exit);
             if (jump) {
-                auto *label = jump->getLabel();
-                if (!sm.isBeforeInTranslationUnit(site->getEndLoc(),
-                                                  label->getLocation()))
+                if (!sm.isBeforeInTranslationUnit(
+                        site->getEndLoc(), jump->getLabel()->getLocation()))
                     return true;
-                // Initialization checks can share the same cleanup path
-                // already established by a failed registration.
-                if (failureLabels.count(label) && failureTail(label))
+                if (failureTail(jump, guard))
                     continue;
             }
-            if (!jump && !isa<ReturnStmt>(exit))
+            else if (auto *ret = dyn_cast<ReturnStmt>(exit)) {
+                if (reportsFailure(ret, guard, exit, true)
+                    || alreadyRegistered(ret, guard, site))
+                    continue;
+            }
+            else
+                return true;
+            // Preserve the existing convention for a failed registration
+            // in an integer-returning wrapper and for a proved getter status.
+            auto *other = guard->getElse();
+            if (other
+                && !sm.isBeforeInTranslationUnit(exit->getEndLoc(),
+                                                 other->getBeginLoc()))
                 return true;
             bool status = false;
-            auto *test = failureTest(exit, status);
+            auto *test = failureTest(guard->getCond(), status);
             auto *callee = test ? test->getDirectCallee() : nullptr;
             if (!callee)
                 return true;
@@ -632,8 +854,8 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
             if (!isRegistration(name) && !forwarders.count(name))
                 return true;
             if (jump)
-                failureLabels.insert(jump->getLabel());
-            else if (auto *value = cast<ReturnStmt>(exit)->getRetValue()) {
+                continue;
+            if (auto *value = cast<ReturnStmt>(exit)->getRetValue()) {
                 auto result = constant(ctx, value).getAsInteger();
                 if (!result || *result > 0
                     || (*result != 0
@@ -745,6 +967,97 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         return initArgs(member->isArrow() ? type->getPointeeType() : type);
     }
 
+    bool clearsObject(const CallExpr *call, QualType type)
+    {
+        if (type->isIncompleteType() || !isByteClear(call))
+            return false;
+        return constant(ctx, call->getArg(1)).getAsInteger() == 0
+               && constant(ctx, call->getArg(2)).getAsInteger()
+                      == ctx.getTypeSizeInChars(type).getQuantity();
+    }
+
+    // A visible helper may configure unrelated fields. A whole-object
+    // clear at entry also establishes the initial values for a fresh local.
+    bool configuresOnly(const CallExpr *call, unsigned position, bool &clears)
+    {
+        auto *fn = call->getDirectCallee();
+        auto *def = fn ? fn->getDefinition() : nullptr;
+        if (!def || position >= def->getNumParams())
+            return false;
+        auto *param = def->getParamDecl(position);
+        auto type = param->getType()->getPointeeType();
+        if (type.isNull() || !initArgs(type))
+            return false;
+        auto *body = dyn_cast<CompoundStmt>(def->getBody());
+        for (auto *ref : storageUses.uses[param->getCanonicalDecl()]) {
+            auto *use = nextUse(ref);
+            if (auto *field = dyn_cast_or_null<MemberExpr>(use)) {
+                if (registrationField(field))
+                    return false;
+                continue;
+            }
+            auto *zero = dyn_cast_or_null<CallExpr>(use);
+            if (!zero || !body || body->body_empty()
+                || body->body_front() != zero || !clearsObject(zero, type)
+                || strip(zero->getArg(0)) != ref)
+                return false;
+            clears = true;
+        }
+        return true;
+    }
+
+    bool emptyStaticInitializer(const VarDecl *var)
+    {
+        if (!var->hasGlobalStorage() || !initArgs(var->getType())
+            || var->getFormalLinkage() == Linkage::External
+            || var->getType().isVolatileQualified())
+            return false;
+        if (auto *init = var->getAnyInitializer()) {
+            auto *list = dyn_cast<InitListExpr>(strip(init));
+            if (!list)
+                return false;
+            if (list->isSyntacticForm() && list->getSemanticForm())
+                list = list->getSemanticForm();
+            auto *record =
+                var->getType()->getAs<RecordType>()->getDecl()->getDefinition();
+            for (auto *field : record->fields()) {
+                if (!registrationFieldName(field->getName())
+                    || field->getFieldIndex() >= list->getNumInits())
+                    continue;
+                auto *value = strip(list->getInit(field->getFieldIndex()));
+                if (!value
+                    || (!isa<ImplicitValueInitExpr>(value)
+                        && constant(ctx, value).getAsInteger() != 0))
+                    return false;
+            }
+        }
+        for (auto *ref : storageUses.uses[var->getCanonicalDecl()]) {
+            auto *use = nextUse(ref);
+            if (auto *member = dyn_cast_or_null<MemberExpr>(use)) {
+                if (registrationField(member))
+                    return false;
+                continue;
+            }
+            auto *address = dyn_cast_or_null<UnaryOperator>(use);
+            if (!address || address->getOpcode() != UO_AddrOf)
+                return false;
+            auto *call = dyn_cast_or_null<CallExpr>(nextUse(address));
+            if (!call || !call->getDirectCallee())
+                return false;
+            if (call->getDirectCallee()->getName() == "wasm_runtime_full_init")
+                continue;
+            for (unsigned i = 0; i < call->getNumArgs(); ++i) {
+                if (strip(call->getArg(i)) != address)
+                    continue;
+                bool clears = false;
+                if (!(i == 0 && clearsObject(call, var->getType()))
+                    && !configuresOnly(call, i, clears))
+                    return false;
+            }
+        }
+        return true;
+    }
+
     bool symbolArray(QualType type)
     {
         auto *array = ctx.getAsArrayType(type);
@@ -777,9 +1090,8 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                 auto name = tableName(e);
                 if (!name.empty())
                     dynamicTables.insert(name);
-                auto getter = getterName(e);
-                if (!getter.empty())
-                    dynamicGetters.insert(getter);
+                auto origins = getterNames(e);
+                dynamicGetters.insert(origins.begin(), origins.end());
             }
             // Const descriptor storage protects the slots, not the rows
             // they point at. Trace writes back through aggregate initializers
@@ -832,8 +1144,21 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                 if (auto *object = addressedRecord(e))
                     if (initArgs(object->getType()))
                         unstable.insert(object);
-            // Each call handles its own arguments, including getter outputs.
-            if (!isa<CallExpr>(e))
+            // A later write through a search result also invalidates the
+            // array visible at search time, even if its local was rebound.
+            if (auto *array = searchArray(e)) {
+                auto origin = searchOrigins.find(strip(e));
+                if (origin != searchOrigins.end()) {
+                    auto &[table, getter] = origin->second;
+                    if (!table.empty())
+                        dynamicTables.insert(table);
+                    if (!getter.empty())
+                        dynamicGetters.insert(getter);
+                }
+                pending.push_back(array);
+            }
+            // Other calls handle their own arguments, including getter outputs.
+            else if (!isa<CallExpr>(e))
                 for (auto *child : e->children())
                     pending.push_back(child);
         }
@@ -852,6 +1177,8 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                 return;
             if (var->hasLocalStorage() && type->isPointerType()) {
                 auto pointee = type->getPointeeType();
+                if (searchArray(value))
+                    return;
                 if (initArgs(pointee) && addressedRecord(value))
                     return;
                 if (isNativeSymbol(pointee)
@@ -890,8 +1217,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         if (!stmt)
             return false;
         if (auto *ref = dyn_cast<DeclRefExpr>(stmt))
-            if (stringMutations.invalid.count(
-                    ref->getDecl()->getCanonicalDecl()))
+            if (storageUses.invalid.count(ref->getDecl()->getCanonicalDecl()))
                 return true;
         for (auto *child : stmt->children())
             if (invalidStringReference(child))
@@ -914,7 +1240,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                 return v->getNameAsString();
         return "";
     }
-    std::string getterName(const Expr *e)
+    GetterNames getterNames(const Expr *e)
     {
         if (auto *d = reference(e))
             if (getterAliases.count(d))
@@ -924,8 +1250,13 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
             if (c->getType()->isPointerType()
                 && isNativeSymbol(c->getType()->getPointeeType()))
                 if (auto *f = c->getDirectCallee())
-                    return f->getNameAsString();
-        return "";
+                    return { f->getNameAsString() };
+        return {};
+    }
+    std::string getterName(const Expr *e)
+    {
+        auto names = getterNames(e);
+        return names.size() == 1 ? *names.begin() : "";
     }
     // Alias expressions are evaluated at the definition, not at the call.
     // Never re-evaluate a saved operand using a later write to its source.
@@ -961,7 +1292,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         redefine(decl);
         rememberDependency(decl, value);
         // Snapshot the getter before an output variable is reused.
-        auto getter = getterName(value);
+        auto getter = getterNames(value);
         if (!getter.empty())
             getterAliases[decl] = getter;
         else
@@ -1330,14 +1661,14 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
     }
 
   public:
-    void prepareStrings(TranslationUnitDecl *decl)
+    void prepareStorage(TranslationUnitDecl *decl)
     {
-        stringMutations.TraverseDecl(decl);
-        stringMutations.finish();
+        storageUses.TraverseDecl(decl);
+        storageUses.finish();
     }
     FactsVisitor(ASTContext &ctx, llvm::json::Object &out)
       : EvaluatedVisitor(ctx)
-      , stringMutations(ctx)
+      , storageUses(ctx)
       , out(out)
     {
     }
@@ -1592,11 +1923,15 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
     }
     bool VisitDeclRefExpr(DeclRefExpr *ref)
     {
-        if (auto *param = dyn_cast<ParmVarDecl>(ref->getDecl())) {
-            auto type = param->getType()->getPointeeType();
+        const auto *root = dyn_cast<ParmVarDecl>(ref->getDecl());
+        auto alias = readerAliases.find(ref->getDecl());
+        if (alias != readerAliases.end())
+            root = alias->second;
+        if (root) {
+            auto type = root->getType()->getPointeeType();
             if (!type.isNull() && type.isConstQualified()
-                && isNativeSymbol(type) && !readsSymbol(ref))
-                escapedParameters.insert(param);
+                && isNativeSymbol(type) && !readsSymbol(ref, root))
+                escapedParameters.insert(root);
         }
         auto *function = dyn_cast<FunctionDecl>(ref->getDecl());
         if (!function || function->hasBody())
@@ -1636,6 +1971,10 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         std::string name = f ? f->getNameAsString() : "<indirect>";
         if (caller)
             functionCalls[caller->getNameAsString()].insert(name);
+        if (auto *array = searchArray(c)) {
+            searchOrigins[c] = { tableName(array), getterName(array) };
+            return true;
+        }
         bool fullInit = name == "wasm_runtime_full_init";
         bool registration = isRegistration(name);
         if (registration && !fullInit) {
@@ -1670,9 +2009,26 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         bool sort = name == "qsort" && caller
                     && caller->getName() == "register_natives"
                     && c->getNumArgs() == 4;
+        GetterNames targets;
+        if (!f) {
+            if (auto *member = dyn_cast<MemberExpr>(
+                    c->getCallee()->IgnoreParenImpCasts())) {
+                const Expr *row = member->getBase()->IgnoreParenImpCasts();
+                if (auto *ref = dyn_cast<DeclRefExpr>(row)) {
+                    auto *local = dyn_cast<VarDecl>(ref->getDecl());
+                    row = local && local->hasLocalStorage()
+                                  && !local->getType().isVolatileQualified()
+                                  && !unstable.count(local)
+                              ? aliases[local]
+                              : nullptr;
+                }
+                if (row)
+                    targets = getterColumn(ctx, c, row);
+            }
+        }
         if (!f && symbolStorage(c->getType()))
             symbolConsumers.push_back(c);
-        else if (!registration && !candidate && !sort
+        else if (!registration && !candidate && !sort && targets.empty()
                  && (!f || !f->hasBody())) {
             for (auto *arg : c->arguments()) {
                 if (!symbolStorage(arg->getType())
@@ -1708,6 +2064,9 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                     && isNativeSymbol(q->getPointeeType()->getPointeeType()))
                     getter = true;
             }
+        if (getter)
+            targets.insert(name);
+        getter = !targets.empty();
         for (unsigned i = 0; i < c->getNumArgs(); i++) {
             // Resolve the definition in the complete selection, including
             // readers with a registration-like prototype in a different TU.
@@ -1715,10 +2074,19 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
             auto type = arg->getType()->getPointeeType();
             if (!registration && !type.isNull() && type.isConstQualified()
                 && isNativeSymbol(type)) {
-                if (tableName(arg).empty() && getterName(arg).empty())
-                    markModified(arg);
-                emitCall(c, name, nullptr, arg, nullptr, "reader");
-                (*calls.back().getAsObject())["parameter"] = i;
+                auto origins = getterNames(arg);
+                if (origins.empty()) {
+                    if (tableName(arg).empty())
+                        markModified(arg);
+                    origins.insert("");
+                }
+                for (const auto &origin : origins) {
+                    auto read = registrationFact(c, name, "reader", {});
+                    read["parameter"] = i;
+                    read["table"] = tableName(arg);
+                    read["getter"] = origin;
+                    calls.push_back(std::move(read));
+                }
                 if (candidate && (!f || !f->hasBody()))
                     symbolConsumers.push_back(c);
                 candidate = false;
@@ -1745,11 +2113,14 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                 && isNativeSymbol(variable->getType()->getPointeeType())) {
                 // A double pointer can write through its old value. Require
                 // the selected body to prove a pure output before rebinding.
-                outputCalls.push_back(llvm::json::Object{
-                    { "function", name },
-                    { "location", location(ctx, c->getExprLoc()) } });
+                for (const auto &target : targets)
+                    outputCalls.push_back(llvm::json::Object{
+                        { "function", target },
+                        { "location", location(ctx, c->getExprLoc()) } });
                 aliases.erase(variable);
-                getterAliases[variable] = name;
+                getterAliases[variable] = targets;
+                if (targets.size() > 1)
+                    unstable.insert(variable);
                 continue;
             }
             if (registration
@@ -1757,22 +2128,27 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                     && (!tableName(c->getArg(i)).empty()
                         || !getterName(c->getArg(i)).empty())))
                 continue;
-            markModified(c->getArg(i));
             if (!variable)
                 variable = addressedRecord(c->getArg(i));
+            if (variable && initArgs(variable->getType())) {
+                bool clears = false;
+                if (configuresOnly(c, i, clears)) {
+                    if (clears) {
+                        if (executionGuards(c).first)
+                            unstable.insert(variable);
+                        else {
+                            initFields.erase(variable);
+                            zeroInitialized.insert(variable);
+                        }
+                    }
+                    continue;
+                }
+            }
+            markModified(c->getArg(i));
             if (getter || !variable)
                 continue;
-            bool zeroInit = false;
-            if ((name == "memset" || name == "__builtin_memset") && i == 0
-                && c->getNumArgs() == 3 && !executionGuards(c).first) {
-                auto zero = constant(ctx, c->getArg(1)).getAsInteger();
-                auto extent = constant(ctx, c->getArg(2)).getAsInteger();
-                zeroInit = zero && *zero == 0 && extent
-                           && !variable->getType()->isIncompleteType()
-                           && *extent
-                                  == ctx.getTypeSizeInChars(variable->getType())
-                                         .getQuantity();
-            }
+            bool zeroInit = i == 0 && clearsObject(c, variable->getType())
+                            && !executionGuards(c).first;
             if (zeroInit) {
                 initFields.erase(variable);
                 zeroInitialized.insert(variable);
@@ -1790,6 +2166,8 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         if (fullInit && c->getNumArgs()) {
             auto *v = addressedRecord(c->getArg(0));
             auto *storage = dyn_cast_or_null<VarDecl>(v);
+            if (storage && emptyStaticInitializer(storage))
+                return true;
             if (!storage || !storage->hasLocalStorage() || unstable.count(v)
                 || v->getType().isVolatileQualified()) {
                 emitCall(c, name, nullptr, nullptr, nullptr, "normal", true);
@@ -1946,7 +2324,7 @@ class Consumer : public ASTConsumer
         }
         FactsVisitor visitor(ctx, out);
         if (!ctx.getTargetInfo().getTriple().isWasm())
-            visitor.prepareStrings(ctx.getTranslationUnitDecl());
+            visitor.prepareStorage(ctx.getTranslationUnitDecl());
         visitor.TraverseDecl(ctx.getTranslationUnitDecl());
         if (!ctx.getDiagnostics().hasErrorOccurred()) {
             visitor.finish(defaultRegParm);

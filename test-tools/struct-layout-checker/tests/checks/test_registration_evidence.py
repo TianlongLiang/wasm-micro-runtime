@@ -453,8 +453,6 @@ void start(void) {{ {setup} wasm_runtime_register_natives("port", {args}); }}
         "if (enabled) return 1;",
         "if (!enabled) return 0;",
         "if (enabled) goto skip;",
-        "do { if (enabled) break; } while (0);",
-        "for (int i=0; i<1; i++) if (enabled) continue;",
         "if (ready()) return 0;",
     ],
 )
@@ -759,4 +757,68 @@ fail:
 }
 """
     rows, errors = providers([extract(tmp_path, source.replace("ERROR_PATH", error_path))])
+    assert bool(rows) == valid and bool(errors) != valid
+
+
+@pytest.mark.parametrize(
+    "code,valid",
+    [
+        ("do { if (level) break; } while (0); CALL;", True),
+        ("for (int i=0;i<1;i++) if (level) continue; CALL;", True),
+        ("switch (level) {case 2: break; default: break;} CALL;", True),
+        ("do { switch (level) {case 2: break;} CALL; } while (0);", True),
+        ("do { switch (level) {case 2: continue;} CALL; } while (0);", False),
+        ("do { if (level) break; CALL; } while (0);", False),
+        ("do { if (level) continue; CALL; } while (0);", False),
+        ("TRACE(level); CALL;", True),
+    ],
+)
+def test_transfer_target_must_end_before_registration(tmp_path, code, valid):
+    call = 'wasm_runtime_register_natives("port",table,1)'
+    source = REGISTRATION + """
+extern void log_message(const char *, ...);
+#define TRACE(level) do { if (!(level)) break; if ((level)<2) break; \\
+    log_message("level %d", level); if ((level)==2) break; if (level) break; } while (0)
+void start(int level) { CODE }
+"""
+    rows, errors = providers(
+        [extract(tmp_path, source.replace("CODE", code.replace("CALL", call)))]
+    )
+    assert bool(rows) == valid and bool(errors) != valid
+
+
+@pytest.mark.parametrize(
+    "result,exit_path,tail,valid",
+    [
+        ("_Bool", "if (!start_board()) return 0;", "", True),
+        ("_Bool", "if (!start_board()) return 1;", "", False),
+        ("int", "if (rc) return -7;", "", True),
+        ("int", "if (!start_board()) return 0;", "", False),
+        ("int", "if (rc != 0) return rc;", "", True),
+        ("int", "if (0 != rc) { return rc; }", "", True),
+        ("int", "if (rc == 0) return rc;", "", False),
+        ("int", "if (rc) { rc=0; return rc; }", "", False),
+        ("int", "if (rc) return (unsigned char)rc;", "", False),
+        ("int", "if (rc) goto bad;", "bad: return rc;", True),
+        ("int", "if (rc) goto bad;", "bad: finish(); return -5;", True),
+        ("int", "if (rc) goto bad;", "bad: return 0;", False),
+        ("_Bool", "if (!start_board()) goto bad;", "bad: finish(); return 0;", True),
+        ("_Bool", "if (!start_board()) goto bad;", "bad: finish(); return 1;", False),
+        ("_Bool", "if (!start_board()) goto bad;", "bad: return rc;", False),
+    ],
+)
+def test_setup_failures_cannot_masquerade_as_success(tmp_path, result, exit_path, tail, valid):
+    source = REGISTRATION + f"""
+extern int check_board(void);
+extern _Bool start_board(void);
+extern void finish(void);
+{result} start(void) {{
+    int rc = check_board();
+    {exit_path}
+    wasm_runtime_register_natives("port",table,1);
+    return 1;
+    {tail}
+}}
+"""
+    rows, errors = providers([extract(tmp_path, source)])
     assert bool(rows) == valid and bool(errors) != valid

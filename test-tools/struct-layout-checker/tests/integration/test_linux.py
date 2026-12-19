@@ -86,3 +86,23 @@ def test_wasi_threads_as_the_first_and_only_registration(tmp_path):
     report = invoke(tmp_path, "lint")
     assert report["exit_code"] == 0, report["findings"]
     assert [(p["module"], p["field"]) for p in report["providers"]] == [("wasi", "thread-spawn")]
+
+
+def test_debug_runtime_resolves_the_same_tables_without_inline_libc(tmp_path):
+    subprocess.run(
+        [
+            "cmake",
+            "-S",
+            ROOT / "product-mini/platforms/linux",
+            "-B",
+            tmp_path,
+            "-DCMAKE_BUILD_TYPE=Debug",
+            "-DCMAKE_C_COMPILER=" + shutil.which("clang"),
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            "-DWAMR_BUILD_SIMD=0",
+        ],
+        check=True,
+    )
+    report = invoke(tmp_path, "lint")
+    assert report["exit_code"] == 0, report["findings"]
+    assert report["coverage"]["providers"] == report["coverage"]["verified"] == 240
