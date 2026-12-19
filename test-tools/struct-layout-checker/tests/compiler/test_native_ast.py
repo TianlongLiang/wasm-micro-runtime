@@ -442,3 +442,38 @@ int modern(wasm_exec_env_t env, unsigned short x, char y, _Bool z)
     parameters = {f["name"]: f["params"][1:] for f in facts["functions"]}
     assert [p["canonical"] for p in parameters["legacy"]] == ["int"] * 3
     assert [p["size"] for p in parameters["modern"]] == [2, 1, 1]
+
+
+@pytest.mark.parametrize("body", [
+    "if (enabled) { int ok = CALL; (void)ok; }",
+    "while (enabled--) { int ok = CALL; (void)ok; }",
+    "switch (enabled) { case 1: { int ok = CALL; (void)ok; } }",
+    "if (!n != 0) CALL;",
+    "if (-n > 0) CALL;",
+    "if ((unsigned char)n != 0) CALL;",
+    "if (n != 0) wasm_runtime_register_natives(\"env\", table, !n);",
+])
+def test_registration_guard_needs_the_unchanged_count(tmp_path, body):
+    from utils.checks.bindings import providers
+
+    call = 'wasm_runtime_register_natives("env", table, n)'
+    facts = extract(tmp_path, REGISTRATION + "void reg(int enabled) { int n = 1;"
+                    + body.replace("CALL", call) + "}")
+    rows, issues = providers([facts])
+    assert not rows
+    assert [f["code"] for f in issues] == ["PROVIDER_DYNAMIC"]
+
+
+@pytest.mark.parametrize("guard", ["", "if (n > 0)", "if ((unsigned long)n != 0)"])
+def test_registration_initializer_keeps_valid_guards(tmp_path, guard):
+    from utils.checks.bindings import providers
+
+    facts = extract(tmp_path, REGISTRATION + f"""
+void reg(void) {{
+    unsigned n = 1;
+    {guard} {{ int ok = wasm_runtime_register_natives("env", table, n); (void)ok; }}
+}}
+""")
+    rows, issues = providers([facts])
+    assert not issues and [r["field"] for r in rows] == ["api"]
+    assert facts["registration_calls"][0]["count_guard"] == bool(guard)

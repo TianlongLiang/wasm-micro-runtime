@@ -446,8 +446,15 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         bool conditional = false, countOnly = true;
         for (unsigned depth = 0; depth < 100; ++depth) {
             auto parents = ctx.getParents(*child);
+            // A call in a local initializer reaches its control flow via
+            // VarDecl -> DeclStmt, not directly through statement parents.
+            if (parents.size() == 1)
+                if (auto *variable = parents[0].get<VarDecl>())
+                    parents = ctx.getParents(*variable);
             if (parents.empty())
                 break;
+            if (parents.size() != 1)
+                return { true, false };
             auto *parent = parents[0].get<Stmt>();
             if (!parent)
                 break;
@@ -629,8 +636,24 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         if (!b || (b->getOpcode() != BO_GT && b->getOpcode() != BO_NE))
             return false;
         auto zero = constant(ctx, b->getRHS()).getAsInteger();
-        return zero && *zero == 0 && reference(b->getLHS())
-               && reference(b->getLHS()) == reference(count);
+        // reference() also peels negations and narrowing casts. Neither
+        // proves that this condition tests the count passed to WAMR.
+        auto unchanged = [&](const Expr *value) -> const ValueDecl * {
+            while (value) {
+                value = value->IgnoreParens();
+                if (auto *ref = dyn_cast<DeclRefExpr>(value))
+                    return ref->getDecl();
+                auto *cast = dyn_cast<CastExpr>(value);
+                if (!cast
+                    || !losslessCountConversion(
+                        ctx, cast->getSubExpr()->getType(), cast->getType()))
+                    break;
+                value = cast->getSubExpr();
+            }
+            return nullptr;
+        };
+        auto *guarded = unchanged(b->getLHS());
+        return zero && *zero == 0 && guarded && guarded == unchanged(count);
     }
     // Expand only a full walk over an immutable table, with one getter
     // and registration per index. Arbitrary control flow stays dynamic.
