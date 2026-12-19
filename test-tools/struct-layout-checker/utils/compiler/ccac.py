@@ -15,7 +15,11 @@ void _nop(void);
 
 
 def discover(command):
-    defines, text = preprocess(command.compiler, command.source, command.flags, command.cwd)
+    # Both -dM and -E must produce compiler input without the driver banner.
+    flags = command.flags
+    if "-Hnocopyr" not in flags:
+        flags = ["-Hnocopyr", *flags]
+    defines, text = preprocess(command.compiler, command.source, flags, command.cwd)
     macros = dict(re.findall(r"^#define (\w+)(?:[ \t]+(.*))?$", defines, re.M))
     little = macros.get("__BYTE_ORDER__") in ("__ORDER_LITTLE_ENDIAN__", "1234") or (
         "__BYTE_ORDER__" not in macros

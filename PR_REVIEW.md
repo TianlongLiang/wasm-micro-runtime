@@ -430,7 +430,7 @@ DesignWare ARC C/C++ Compiler W-2024.09 (build 002) (LLVM 17.0.7)
 
 Without `-Hnocopyr`, `ccac -E` writes its banner to standard output. Clang then parses the banner as C, and the run ends with `INPUT` "unknown type name 'DesignWare'". The firmware's commands contain `-Hnocopyr`, so the firmware run was not affected. With a stock driver, two of the three `ccac` scenarios of the [embedded SDK sample](samples/wasm-api-check-findings/README.md#test-metaware-ccac-manually) fail.
 
-**Fix.** Add `-Hnocopyr` to the checker's own `ccac -E` and `-dM` runs, or drop all text before the first line marker.
+**Implemented.** The checker supplies `-Hnocopyr` for its own `ccac` preprocessing and macro queries. Recorded build flags and measurement commands remain unchanged.
 
 #### C9. `ccac` getter counts held in a local
 
@@ -482,7 +482,7 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 ### Pipeline integration, updated
 
 1. **Guest database.** Configure the release guest tree with `CMAKE_EXPORT_COMPILE_COMMANDS=ON`. No side build is needed. Keep the outputs of the extra configure in its own build directory. A guest SDK configure can also regenerate ignored files inside its source tree, so run it in CI and not in a developer's tree.
-2. **Native database.** Use the firmware's own database with `--native-target` and `--native-path-map`. The checker can run from any WAMR checkout. Keep `-Hnocopyr` in `ccac` commands until C8 is fixed.
+2. **Native database.** Use the firmware's own database with `--native-target` and `--native-path-map`. The checker can run from any WAMR checkout. Banner suppression is automatic during `ccac` discovery.
 3. **One invocation.** Pass every app with `--guest-target` and `--wasm`, and use `--format json`.
 4. **Waivers.** Keep a reviewed waiver file for intended embedded addresses.
 5. **Gate.** After V5, fail on exit 1. After C1–C5 and the firmware's own fixes, also fail on exit 2.

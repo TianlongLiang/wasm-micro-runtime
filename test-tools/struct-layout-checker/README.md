@@ -148,7 +148,7 @@ Native preprocessed inputs can lose WAMR feature macros. `FEATURE_CONFIG` report
 ### MetaWare ARC and Windows build paths
 
 Experimental `ccac` support targets little-endian ILP32 ARC. The checker runs
-`ccac -E` and `-dM`, adds declarations for the ARC intrinsics and asks Clang
+`ccac -E` and `-dM` with `-Hnocopyr` to suppress the banner, adds declarations for the ARC intrinsics and asks Clang
 to analyze the preprocessed C using an Arm ILP32 target. It measures native
 wrapper scalar types, scalar pointees and record layouts by compiling the
 original source with `ccac`. Supported counts include integer literals, layout-independent enum constants and array lengths computed by dividing the array size by its element size. Layout-dependent enum initializers and unknown bounds remain unresolved. This cannot prove the ARC calling convention or resolve arbitrary wrapper control flow.

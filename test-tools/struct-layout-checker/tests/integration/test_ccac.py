@@ -17,6 +17,13 @@ from .cli_helpers import build_guest, invoke
 def arc_build(tmp, size=4, enum_flags="-fno-short-enums"):
     driver = tmp / "ccac"
     driver.write_text(f"""#!/bin/sh
+if [ "$1" = "-Hnocopyr" ]; then
+    shift
+else
+    case " $* " in
+        *" -E "*) echo 'Demo compiler banner' ;;
+    esac
+fi
 [ "$1" = "-arcv2hs" ] || exit 8
 shift
 case " $* " in
@@ -65,8 +72,14 @@ int run(void) { Payload p = {0}; return step(INIT, &p); }
     )
 
 
-def test_ccac_preprocesses_and_measures_the_real_enum_abi(tmp_path):
+@pytest.mark.parametrize("quiet", [False, True])
+def test_ccac_preprocesses_and_measures_the_real_enum_abi(tmp_path, quiet):
     arc_build(tmp_path)
+    if quiet:
+        db = tmp_path / "compile_commands.json"
+        entries = json.loads(db.read_text())
+        entries[0]["arguments"].insert(1, "-Hnocopyr")
+        db.write_text(json.dumps(entries))
     for mode in ("lint", "check"):
         result = invoke(tmp_path, mode)
         assert result["exit_code"] == 0, result
