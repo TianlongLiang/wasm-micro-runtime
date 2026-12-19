@@ -1,6 +1,6 @@
 # WAMR C import and layout checker
 
-See the [build pipeline](#build-pipeline), [scans 7–9](#sequential-scans-7-to-9) and the [consolidated enhancement proposals](#potential-enhancements).
+See the [build pipeline](#build-pipeline), [scans 10–12](#sequential-scans-10-to-12) and the [consolidated enhancement proposals](#potential-enhancements).
 
 A C pointer passed to a wasm32 import appears as an `i32` in the linked module. That type tells the host nothing about the fields behind the pointer. The [checker](test-tools/struct-layout-checker/README.md) matches a linked wasm32 module to its C declarations and WAMR registrations, then asks the guest and native compilers to measure the records passed through those pointers.
 
@@ -571,6 +571,34 @@ Additional checks during these reviews found three related cases.
 
 Helper traversal follows direct parameter mappings and uses a visited set for each original wrapper pointer. It can reject an incompatible access several calls away. Positive evidence for a buffer length still comes from the signature, the wrapper or one resolved helper. Missing definitions, indirect calls and arbitrary transformations limit what the checker can observe.
 
+### Sequential scans 10 to 12
+
+Three independent reviewers examined the same clean revision, `4c9860d0`, one after another. Each covered command replay, C and Wasm extraction, registration, signatures, memory evidence, layout measurement, reporting, waivers, tests, samples and build integration. Reviewing the same revision let the later reviewers reproduce findings independently. Rounds 11 and 12 both identified the scalar enum case.
+
+| Round | Reproduction | Current behavior |
+| --- | --- | --- |
+| 10 | An old-style C definition declares a local `float x` but takes a promoted `double` from the caller. The checker accepted WAMR code `f` and rejected `F`. | The [extractor](test-tools/struct-layout-checker/utils/extractor/records.cpp) uses Clang’s promoted parameter type for the call. [Linked guest and lint tests](test-tools/struct-layout-checker/tests/integration/test_api_e2e.py) cover both signatures with GCC and Clang. A prototyped `float` still uses `f`. [Integer tests](test-tools/struct-layout-checker/tests/compiler/test_native_ast.py) also cover `unsigned short`, `char` and `_Bool`. |
+| 11 | A C declaration named `named_api` with `__asm__("api")` links as `env.api`. Lookup by the C identifier lost the declaration. | [Guest tests](test-tools/struct-layout-checker/tests/integration/test_sdk_guest.py) exercise direct calls, typed facades and bypassing calls. An explicit `import_name` takes precedence over a label. The label takes precedence over the C identifier. An explicit `import_module` selects the module independently. |
+| 12 | A record contains `char path[sizeof(__FILE__)]` and an unsigned field. The native compiler saw `native.c` and built a 16-byte record. The guest compiler saw an absolute path and built a 48-byte record. Replaying both absolute paths produced a false pass. | [Command replay](test-tools/struct-layout-checker/utils/compiler/commands.py) keeps the mapped source argument separately from the resolved file identity. [Linked and layout-only tests](test-tools/struct-layout-checker/tests/integration/test_release_builds.py) now find the width and offset changes. They cover `__FILE__`, `__BASE_FILE__`, relative paths and symlinks. [Header tests](test-tools/struct-layout-checker/tests/compiler/test_probe_driver.py) compare probe spellings with compiler output. |
+| 11 and 12 | The guest sends `MODE_ON=1` while a native wrapper tests for `MODE_ON=2`. Both declarations use an `i32` slot. | The default check still verifies the calling representation. The optional [scalar enum check](test-tools/struct-layout-checker/utils/checks/compare.py) reports `SCALAR_ENUM` at the parameter or result and exits 1 for a proven value change. |
+
+Follow-up testing found two additional ways to count calls incorrectly.
+
+- A registration inside a local initializer can be guarded by a branch or loop. The [registration tests](test-tools/struct-layout-checker/tests/compiler/test_native_ast.py) distinguish a direct initializer from a conditional one. A positive-count guard must test the same count through lossless conversions. Negation or truncation leaves the registration incomplete.
+- An unevaluated call cannot establish a provider or [embedded address conversion](test-tools/struct-layout-checker/tests/checks/test_pointer_inference.py). It also cannot bypass an otherwise valid guest facade. The checker distinguishes fixed-size `sizeof`, unselected generic associations and unevaluated builtin arguments from active calls, including evaluated variable-length array expressions. This does not prove reachability through arbitrary control flow.
+
+#### Check scalar enum values
+
+Add `--check-scalar-enums` to `check` when matching enumerator meanings are part of the API contract. In CMake append this flag to `WAMR_API_CHECK_ARGS` for a linked check. No option is needed for enum fields in shared records.
+
+```sh
+python3 test-tools/struct-layout-checker/main.py check \
+  --native-db host --guest-db guest --wasm guest/app.wasm \
+  --check-scalar-enums --format json
+```
+
+The extra comparison applies when both selected C types are enums at the same parameter or result position. It uses the field comparison rules for renamed prefixes. A proven value change gives exit 1. Equal value sets with names that cannot be paired give exit 2. Ordinary integers and mixed enum/integer pairs retain their standard ABI checks. The JSON import lists compared paths in `scalar_enums`. Each app reports their count in `coverage.scalar_enums_checked`.
+
 ### Pipeline integration
 
 1. Export the release guest and native compilation databases. Preserve generated sources, headers, toolchains and the linked Wasm artifacts for the selected configuration.
@@ -594,7 +622,7 @@ The [embedded SDK sample](samples/wasm-api-check-findings/README.md) checks 11 s
 
 ## Potential enhancements
 
-This list consolidates the proposals from all nine scans. The first table describes implemented improvements. The remaining tables cover open proposals and how to test them. Related suggestions share a row when the same tests can establish their behavior.
+This list consolidates the proposals from all twelve scans. The first table describes implemented improvements. The remaining tables cover open proposals and how to test them. Related suggestions share a row when the same tests can establish their behavior.
 
 ### Improvements already implemented
 
@@ -604,6 +632,10 @@ This list consolidates the proposals from all nine scans. The first table descri
 | Consistent pointer checks | `*`, `*~` and `$` retain incompatible typed accesses. The wrapper’s declared type remains independently checked when a cast or a chain of direct helpers changes how the bytes are read. | Compiled scalar and record reads, ambiguous casts, byte-only controls, reordered and recursive helper arguments with and without an environment, and different definitions compiled from the same header. |
 | Build compiler selection | The compiler recorded for each source controls preprocessing. The GCC adapter keeps both positive and negated plain-character options in order. | Driver-specific definitions, different Clang versions, forced headers, shared-header selection, generated inputs, signed and unsigned builds. |
 | Guest result handling | Typed facade parameters describe shared memory while the raw imported result determines call lowering. | Implicit and explicit discards, incompatible linked results, conflicting declarations and changed pointer arguments. |
+| Scalar enum semantics | `check --check-scalar-enums` compares enumerators for matching enum parameters and return types. | Equivalent renamed constants, changed values, uncertain names, ordinary integer arguments and mixed reports where a mismatch takes precedence. |
+| C calling conventions and import names | Old-style definitions use promoted call types. Explicit import names and assembly labels identify linked declarations and their uses. | Promoted integers and floating-point parameters, prototyped controls, explicit module names, labels, typed facades and raw bypasses. |
+| Registration and call evidence | Local initializers retain their guards and unevaluated calls cannot supply runtime evidence. | Conditional and direct initializers, transformed counts, generic selections, compiler builtins and variable-length array expressions. |
+| Source spelling | Preprocessing and measurement retain the mapped source token, quoted include directory and original file identity for probes. | Equivalent and different path lengths, symlinked inputs, relative and absolute source names, filename macros and sibling headers. |
 | Replay safety | The driver filters known statistics and compilation-database outputs, preserves the input’s language selection and rejects additional C inputs. | Empty and populated report directories, existing artifacts, suffixless generated inputs, joined and separate `-x` switches, forced includes and trailing language resets. |
 | CMake target selection | `WAMR_API_ARGS` remains common. `WAMR_API_CHECK_ARGS` and `WAMR_API_LAYOUT_ARGS` let the two targets coexist with different inputs. | Generated command boundaries and paths with spaces, plus a two-app API check alongside a single-app shared-header check. |
 | Native lint and waivers | JSON lint results identify each provider and its verdict. Exact waivers distinguish module and field boundaries. | Verified, mismatched and waived providers, ambiguous dotted names across apps, invalid and unused rules, and confirmed mismatches. |
@@ -630,7 +662,9 @@ This list consolidates the proposals from all nine scans. The first table descri
 | Registration lifetime | Distinguish an unregister call from an arbitrary table mutation. Explain whether registration, replacement or teardown occurs before the module is loaded when the call order is provable. | Compare register/unregister sequences, helper-mediated removal, re-registration and teardown-only functions. A proven removal before loading must eliminate the provider. Unknown ordering must remain incomplete. |
 | Reverse scalar storage order | Give a specific diagnostic for unsupported GCC storage-order attributes. Any future support needs per-field object representation evidence in addition to target endianness and offsets. | Compare ordinary and reversed integer fields, arrays and bitfields. Require measured agreement or a local incomplete result. Rejection by a generated field-address expression is currently conservative. |
 | Scalar object bytes | Compile representative initialized scalar fields to complement size, category and offset checks. Compare the meaningful bytes and account for padding. | Exercise non-symmetric integer patterns, negative values, floating-point values, arrays and nested records. Vary padding and alignment independently of the payload. Flag unavailable representations as incomplete. |
-| Scalar enum semantics | Offer a separate check of enum constants at direct function argument and return boundaries. A matching Wasm integer slot currently establishes the calling representation only. | Change values while keeping the underlying width fixed. Include equivalent renamed constants and unmatched names. Ordinary integer signedness differences should not automatically become ABI errors. |
+| Conditional execution | Extend the syntactic guard checks to control-flow paths that skip registration or conversion through earlier returns, jumps, short circuits or unreachable branches. Deduplicate variable-length bound expressions exposed through multiple AST parents. | Compare code with early successful returns, initialization failures, cleanup labels, constant branches and nested array bounds. Preserve independent providers and distinguish an unreachable call from one with unknown reachability. |
+| Linker identities across native files | Track native assembly labels and aliases when resolving external wrappers and helpers across translation units. Preserve ordinary file-local naming. | Link differently named declarations to the same external symbol, then change the target definition, remove it or add a conflicting alias. Require a unique resolution before transferring evidence. |
+| Relocated filenames and prefix maps | Extend filename checks to relocated builds, compiler wrappers, vendor-specific macros and user-supplied file or macro prefix maps. Detect when a probe cannot reproduce the compile-time spelling. | Compare the recorded compiler’s literal expansions with the probe for source and nested header names. Include mapped Windows paths, GCC invoked through a launcher, paths containing spaces, and simultaneous build prefix maps. |
 | Broader compiler coverage | Exercise packing pragmas, explicit alignment, storage order, enum ABI choices, calling convention attributes and C language modes across GCC, Clang and available vendor drivers. Include different compiler and extractor releases, even patch releases of the same major version. | Select alternative registrations, wrapper widths and guest declarations with compiler conditionals. Compare checker results with the actual preprocessor output, compiled objects and linked import types. Include matching and deliberately incompatible controls. |
 
 ### CI, command-line and reporting improvements
@@ -648,3 +682,4 @@ This list consolidates the proposals from all nine scans. The first table descri
 | Multi-app CMake selection | Accept paired lists of application modules and guest targets directly in CMake. Track each artifact as a build dependency while keeping `layout` scoped to one module. The existing CLI and `WAMR_API_CHECK_ARGS` already accept explicit pairs. | Configure two apps with different flags and paths containing spaces. Verify ordering, rebuild dependencies, missing files and rejection of unequal list lengths. |
 | Invocation time budget | Add an optional deadline shared across compiler processes, extractor calls, probe retries and multiple apps. Keep the per-process limit available. | Run slow commands concurrently and force a probe retry. Preserve completed findings, report unfinished work and ensure a confirmed mismatch still determines the exit status. |
 | Compilation database diagnostics | Identify the database, entry index, source, unsupported compiler launcher and offending option or property. Distinguish missing fields, malformed argument vectors, option operands resembling source files and ambiguous multiple inputs. | Feed missing directories, non-string arguments, compiler launchers, incomplete option pairs, forced includes and multiple sources. Require a stable JSON input error and exit 2 for unsupported entries. Keep valid operands paired with their options. |
+| Compiler launchers and response files | Support recognized `ccache` and `sccache` launchers and expand trusted response files using the build driver’s quoting and path conventions. Apply the normal option checks to the expanded command. | Compare with direct commands for spaced paths, quoted definitions, nested files, missing inputs, cycles, multiple sources and output flags. Unsupported or ambiguous expansions should give an input error before compiler execution. |
