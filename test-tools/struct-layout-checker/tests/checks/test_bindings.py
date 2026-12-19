@@ -187,3 +187,79 @@ def test_external_helper_receiving_getter_result_is_unresolved(tmp_path):
         rows, errors = providers([extract(tmp_path, text)])
         assert not rows
         assert [e["code"] for e in errors] == ["PROVIDER_UNRESOLVED"]
+
+
+def test_forwarder_chain_qualifiers_and_void_discard(tmp_path):
+    from ..ast_helpers import extract
+    common = """
+    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+        const char *signature; void *attachment; } NativeSymbol;
+    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    static int impl(void *env) { return 0; }
+    static NativeSymbol api[] = {{"read", impl, "()i", 0}};
+    int inner(const char *n, NativeSymbol *p, unsigned c) {
+        return wasm_runtime_register_natives(n,p,c);
+    }
+    void outer(char *n, NativeSymbol *p, unsigned c) {
+        (void)inner(n,p,c);
+    }
+    void start(void) { outer("port", api, 1); }
+    """
+    rows, errors = providers([extract(tmp_path, common)])
+    assert not errors, errors
+    assert [(r["module"],r["field"]) for r in rows] == [("port","read")]
+
+
+def test_cyclic_forwarders_do_not_prove_registration(tmp_path):
+    from ..ast_helpers import extract
+    text = """
+    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+        const char *signature; void *attachment; } NativeSymbol;
+    static int impl(void *env) { return 0; }
+    static NativeSymbol api[] = {{"read", impl, "()i", 0}};
+    int outer(const char *, NativeSymbol *, unsigned);
+    int inner(const char *n, NativeSymbol *p, unsigned c) { return outer(n,p,c); }
+    int outer(const char *n, NativeSymbol *p, unsigned c) { return inner(n,p,c); }
+    void start(void) { outer("port",api,1); }
+    """
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not rows and [e["code"] for e in errors] == ["PROVIDER_UNRESOLVED"]
+
+
+def test_forwarder_chain_keeps_changed_argument_unverified(tmp_path):
+    from ..ast_helpers import extract
+    text = """
+    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+        const char *signature; void *attachment; } NativeSymbol;
+    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    static int impl(void *env) { return 0; }
+    static NativeSymbol api[] = {{"read", impl, "()i", 0}};
+    int inner(const char *n, NativeSymbol *p, unsigned c) {
+        return wasm_runtime_register_natives(n,p,c);
+    }
+    void outer(char *n, NativeSymbol *p, unsigned c) { (void)inner(n,p,c+1); }
+    void start(void) { outer("port",api,1); }
+    """
+    rows, errors = providers([extract(tmp_path,text)])
+    assert not rows and errors
+
+
+def test_forwarding_chain_requires_the_terminal_definition(tmp_path):
+    from ..ast_helpers import extract
+    prefix = GETTER_CALL.split("void start")[0]
+    caller = extract(tmp_path, prefix + """
+        extern int inner(const char *, NativeSymbol *, unsigned);
+        int outer(char *name, NativeSymbol *p, unsigned n) { return inner(name,p,n); }
+        void start(void) { outer("port", api, 1); }
+    """)
+    rows, errors = providers([caller])
+    assert not rows and errors[0]["code"] == "PROVIDER_UNRESOLVED"
+    other = tmp_path / "other"
+    other.mkdir()
+    target = extract(other, prefix.split("static int impl")[0] + """
+        int inner(const char *name, NativeSymbol *p, unsigned n) {
+            return wasm_runtime_register_natives(name,p,n);
+        }
+    """)
+    rows, errors = providers([caller, target])
+    assert not errors and len(rows) == 1

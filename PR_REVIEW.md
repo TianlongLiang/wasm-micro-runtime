@@ -456,7 +456,7 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 - a module parameter typed `char *` instead of `const char *`, because the parameter types must match exactly;
 - a forwarder that returns `void` and discards the result with a `(void)` cast.
 
-**Fix.** Resolve forwarder chains, compare parameter types without qualifiers, and accept forwarders that return nothing.
+**Implemented.** Registration forwarders may chain across selected files, add pointer qualifiers or discard the result in a void wrapper. Every hop must pass all three original operands unchanged. Cycles and missing definitions stay unresolved.
 
 #### C11. CMake targets cannot pass the options a firmware needs
 

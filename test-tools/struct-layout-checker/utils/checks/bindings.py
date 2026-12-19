@@ -7,6 +7,7 @@ from ..report import finding
 def _registrations(units, functions, tables, getters, findings):
     """Resolve direct calls to proved forwarding functions in source order."""
     calls = []
+    escaped = set()
 
     def mark_dynamic(unit, name=None, getter=None):
         if getter:
@@ -16,7 +17,7 @@ def _registrations(units, functions, tables, getters, findings):
             name = definition["table"]
         _, table = _lookup(tables, unit, name)
         if table:
-            table["dynamic"] = True
+            escaped.add(id(table))
 
     for unit in units:
         for getter in unit.get("dynamic_getters", []):
@@ -26,13 +27,14 @@ def _registrations(units, functions, tables, getters, findings):
                 continue
             if call["mode"] == "candidate":
                 _, fn = _lookup(functions, unit, call["function"])
-                mode = fn and fn.get("registration_forwarder")
+                mode = _forwarder_mode(functions, unit, call["function"])
                 if not mode:
                     # Passing a symbol table to an unrelated function can
                     # change it, even when that function has the same ABI.
                     mark_dynamic(unit, call["table"], call["getter"])
-                    if not fn and (call["table"] or call["getter"]
-                                   or call["function"] == "<indirect>"):
+                    if ((not fn or fn.get("registration_forwarder_target"))
+                            and (call["table"] or call["getter"]
+                                 or call["function"] == "<indirect>")):
                         findings.append(finding("unverified", "PROVIDER_UNRESOLVED",
                                                 f"unresolved helper {call['function']}",
                                                 location=call["location"]))
@@ -41,7 +43,24 @@ def _registrations(units, functions, tables, getters, findings):
             if _failure_may_register(functions, unit, call.get("failure_helpers", [])):
                 call = dict(call, unresolved=True)
             calls.append((unit, call))
-    return calls
+    return calls, escaped
+
+
+def _forwarder_mode(functions, unit, name):
+    """Follow uniquely resolved forwarding bodies while detecting cycles."""
+    seen = set()
+    while name:
+        unit, function = _lookup(functions, unit, name)
+        if not function:
+            return None
+        key = unit["source"], name
+        if key in seen:
+            return None
+        seen.add(key)
+        if function.get("registration_forwarder"):
+            return function["registration_forwarder"]
+        name = function.get("registration_forwarder_target")
+    return None
 
 
 def _failure_may_register(functions, unit, helpers):
@@ -153,7 +172,7 @@ def providers(units):
     getters = _index(units, "getters", "function")
     functions = _index(units, "functions", "name")
     modified = {name for u in units for name in u["dynamic_tables"]}
-    calls = _registrations(units, functions, tables, getters, findings)
+    calls, escaped = _registrations(units, functions, tables, getters, findings)
     for order, (unit, call) in enumerate(calls):
         def incomplete(code, message):
             findings.append(finding("unverified", code, message, location=call["location"]))
@@ -175,7 +194,7 @@ def providers(units):
         if not table or not module or count is None or not 0 <= count <= len(table["rows"]):
             incomplete("PROVIDER_UNRESOLVED", f"cannot determine module, table or count for {name}")
             continue
-        if table.get("dynamic") or (not table["internal"] and name in modified):
+        if table.get("dynamic") or id(table) in escaped or (not table["internal"] and name in modified):
             incomplete("TABLE_DYNAMIC", f"table {name} is modified at runtime")
             continue
         active = table["rows"][:count]

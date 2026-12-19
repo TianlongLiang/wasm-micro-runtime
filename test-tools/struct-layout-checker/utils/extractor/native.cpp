@@ -91,7 +91,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     llvm::json::Object &out;
     std::map<std::string, const FunctionDecl *> funcs;
     std::map<std::string, std::set<std::string>> functionCalls;
-    std::map<std::string, std::string> forwarders;
+    std::map<std::string, std::string> forwarders, forwarderTargets;
     std::set<const RecordDecl *> records;
     std::set<std::string> dynamicTables;
     std::set<std::string> dynamicGetters;
@@ -769,13 +769,26 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         if (auto *ret = dyn_cast<ReturnStmt>(stmt))
             stmt = ret->getRetValue();
         auto *expr = dyn_cast_or_null<Expr>(stmt);
-        if (!expr || expr->IgnoreParenImpCasts() != call)
+        if (!expr)
+            return false;
+        expr = expr->IgnoreParenImpCasts();
+        if (auto *discard = dyn_cast<CStyleCastExpr>(expr))
+            if (discard->getType()->isVoidType())
+                expr = discard->getSubExpr()->IgnoreParenImpCasts();
+        if (expr != call)
             return false;
         for (unsigned i = 0; i < 3; ++i) {
             auto *arg = call->getArg(i);
             auto *ref = dyn_cast<DeclRefExpr>(arg->IgnoreParenImpCasts());
-            if (!ref || ref->getDecl() != caller->getParamDecl(i)
-                || !ctx.hasSameUnqualifiedType(arg->getType(), ref->getType()))
+            if (!ref || ref->getDecl() != caller->getParamDecl(i))
+                return false;
+            auto argumentType = arg->getType(), parameterType = ref->getType();
+            if (argumentType->isPointerType()
+                && parameterType->isPointerType()) {
+                argumentType = argumentType->getPointeeType();
+                parameterType = parameterType->getPointeeType();
+            }
+            if (!ctx.hasSameUnqualifiedType(argumentType, parameterType))
                 return false;
         }
         return true;
@@ -1074,6 +1087,10 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             && c->getArg(1)->getType()->isPointerType()
             && nativeType(c->getArg(1)->getType()->getPointeeType())
             && c->getArg(2)->getType()->isIntegerType();
+        if (candidate && f && forwardsRegistration(c)) {
+            forwarderTargets[caller->getNameAsString()] = name;
+            return true;
+        }
         bool getter = f && f->getReturnType()->isPointerType()
                       && nativeType(f->getReturnType()->getPointeeType());
         if (f)
@@ -1149,6 +1166,8 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             fact["called_functions"] = std::move(callees);
             if (forwarders.count(name))
                 fact["registration_forwarder"] = forwarders[name];
+            if (forwarderTargets.count(name))
+                fact["registration_forwarder_target"] = forwarderTargets[name];
             fact["memory_evidence"] = memoryFacts(ctx, f);
             fs.push_back(std::move(fact));
         }
