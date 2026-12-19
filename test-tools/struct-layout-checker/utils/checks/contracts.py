@@ -114,6 +114,10 @@ def _pointer_issue(native, guest, code, declaration, path):
             if declaration.get("facade_bypassed")
             else "Raw i32 import has no typed facade for this pointer"
         )
+        uses = declaration.get("untyped_import_uses", [])
+        if uses:
+            locations = dict.fromkeys(f"{use['caller']} at {use['location']}" for use in uses)
+            message += ". Import referenced by " + ", ".join(locations)
         return finding("unverified", "MEMORY_ROLE", message, path)
     if native["kind"] != "pointer" or guest["kind"] != "pointer":
         return finding(
@@ -270,8 +274,29 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
                 "unverified",
                 "MEMORY_ROLE",
                 path,
-                "Native typed access has conflicting or incomplete evidence",
+                "Native typed access has conflicting or incomplete evidence"
+                + (
+                    " in helper " + next(e["helper"] for e in observed if e.get("helper"))
+                    if any(e.get("helper") for e in observed)
+                    else ""
+                )
+                + (
+                    " at "
+                    + next(e["access_location"] for e in observed if e.get("access_location"))
+                    if any(e.get("access_location") for e in observed)
+                    else ""
+                ),
             )
+            # A unique record remains measurable even when its use is incomplete.
+            candidates = [
+                e.get("native_type", {})
+                for e in observed
+                if e.get("kind") in ("record_cast", "unresolved_cast")
+            ]
+            if len(candidates) == 1 and candidates[0].get("kind") == "record":
+                before = len(findings)
+                compare_records(gt.get("pointee", {}), candidates[0], path, index, {}, True)
+                findings[before:] = [f for f in findings[before:] if f["status"] == "mismatch"]
             continue
         if index in reinterpreted:
             # Continue the declared comparison so confirmed mismatches survive.

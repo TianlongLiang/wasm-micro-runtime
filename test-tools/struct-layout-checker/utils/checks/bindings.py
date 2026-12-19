@@ -214,8 +214,20 @@ def _helper_calls(functions, unit, function):
             yield owner, helper, arguments
 
 
-def _helper_reinterprets(functions, unit, function, index, declared):
+def _helper_reinterprets(functions, unit, function, index, declared, layout_checks):
     """Follow one wrapper pointer through every directly mapped helper argument."""
+    def changes(owner, observed):
+        if (
+            declared.get("kind") == observed.get("kind") == "record"
+            and unit.get("_command")
+            and owner.get("_command")
+        ):
+            layout_checks.append(
+                {"param": index, "caller_type": declared, "helper_type": observed, "unit": owner}
+            )
+            return False
+        return _changes_pointee(unit, declared, owner, observed)
+
     pending = [(unit, function, index)]
     seen = set()
     while pending:
@@ -234,7 +246,7 @@ def _helper_reinterprets(functions, unit, function, index, declared):
                 if (
                     owner is not unit
                     and declared.get("kind") == target.get("kind") == "record"
-                    and _changes_pointee(unit, declared, owner, target)
+                    and changes(owner, target)
                 ):
                     return True
                 for item in helper.get("memory_evidence", []):
@@ -242,7 +254,7 @@ def _helper_reinterprets(functions, unit, function, index, declared):
                         item.get("param") == slot
                         and item.get("kind")
                         in ("record_cast", "typed_reinterpretation", "unresolved_cast")
-                        and _changes_pointee(unit, declared, owner, item.get("native_type", {}))
+                        and changes(owner, item.get("native_type", {}))
                     ):
                         return True
                 pending.append((owner, helper, slot))
@@ -252,6 +264,7 @@ def _helper_reinterprets(functions, unit, function, index, declared):
 def _helper_memory(functions, unit, function):
     """Transfer direct buffer checks and detect incompatible uses along helper chains."""
     evidence = []
+    layout_checks = []
     for item in function.get("memory_evidence", []):
         if item.get("param") == -1:
             continue  # Execution environment when bound as a WAMR wrapper.
@@ -271,15 +284,33 @@ def _helper_memory(functions, unit, function):
                     valid = False
                     break
             if not valid:
-                evidence.append({"kind": "unresolved_cast", "param": item["param"]})
+                unresolved = dict(item, kind="unresolved_cast", helper=call["function"])
+                if helper:
+                    locations = [
+                        e["access_location"]
+                        for e in helper.get("memory_evidence", [])
+                        if e.get("access_location")
+                    ]
+                    if locations:
+                        unresolved["access_location"] = locations[0]
+                evidence.append(unresolved)
                 continue
         evidence.append(item)
     for index, param in enumerate(function.get("params", [])[1:]):
         marker = {"kind": "typed_reinterpretation", "param": index}
+        declared = param.get("pointee", {})
+        if declared.get("kind") == "void":
+            casts = [
+                e.get("native_type", {})
+                for e in evidence
+                if e.get("param") == index and e.get("kind") == "record_cast"
+            ]
+            if len(casts) == 1:
+                declared = casts[0]
         if (
-            param.get("pointee")
+            declared
             and marker not in evidence
-            and _helper_reinterprets(functions, unit, function, index, param["pointee"])
+            and _helper_reinterprets(functions, unit, function, index, declared, layout_checks)
         ):
             evidence.append(marker)
     for _, helper, arguments in _helper_calls(functions, unit, function):
@@ -295,7 +326,7 @@ def _helper_memory(functions, unit, function):
             mapped = dict(item, param=pointer, length_param=length)
             if mapped not in evidence:
                 evidence.append(mapped)
-    return dict(function, memory_evidence=evidence)
+    return dict(function, memory_evidence=evidence, _helper_layout_checks=layout_checks)
 
 
 def providers(units):

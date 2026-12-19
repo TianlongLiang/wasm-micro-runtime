@@ -39,7 +39,7 @@ def find_candidates(imp, units, provider=None):
         and provider.get("field") == imp["field"]
     )
     direct, wrappers, system = [], [], []
-    bypassed = False
+    bypassed = []
     for unit in units:
         facades = set()
         for fn in unit["functions"]:
@@ -51,13 +51,22 @@ def find_candidates(imp, units, provider=None):
             elif builtin and fn.get("system_declaration") and fn["name"] == imp["field"]:
                 system.append((_normalize(fn, unit), unit))
         # Check every unit, even when only another unit defines a facade.
-        bypassed |= any(
-            matches(use) and (not use["direct"] or use["caller"] not in facades)
+        bypassed.extend(
+            {
+                "caller": use.get("caller") or "<file scope>",
+                "location": use.get("location", unit.get("source", "?")),
+            }
             for use in unit.get("import_uses", [])
+            if matches(use) and (not use["direct"] or use["caller"] not in facades)
         )
     if wrappers and bypassed:
-        return [(dict(fn, facade_bypassed=True), owner) for fn, owner in direct or system]
-    return wrappers or direct or system
+        return [
+            (dict(fn, facade_bypassed=True, untyped_import_uses=bypassed), owner)
+            for fn, owner in direct or system
+        ]
+    return wrappers or [
+        (dict(fn, untyped_import_uses=bypassed), owner) for fn, owner in direct or system
+    ]
 
 
 def _shape(fn, unit):

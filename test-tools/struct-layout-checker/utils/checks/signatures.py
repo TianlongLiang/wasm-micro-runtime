@@ -233,10 +233,13 @@ def _result_issue(native, results, code, pointer_size):
     )
     if matches:
         return None
+    message = f"expected return {expected}, found {actual or native.get('spelling', 'unknown')}"
+    if native["kind"] == "bool" and expected == "i32":
+        message += ". Return int32_t from the native wrapper for the i32 result"
     return finding(
         "mismatch" if actual is not None else "unverified",
         "WRAPPER_TYPE",
-        f"expected return {expected}, found {actual or native.get('spelling', 'unknown')}",
+        message,
         "result",
     )
 

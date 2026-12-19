@@ -90,6 +90,30 @@ def test_missing_signature_compares_directly_and_never_converts_pointers():
     assert any(x["status"] == "unverified" for x in check_wrapper(ptr_reg, imp))
 
 
+def test_bool_result_stays_unverified_and_suggests_a_32_bit_wrapper_result():
+    reg = registration(result={"kind": "bool", "size": 1, "spelling": "_Bool"})
+    (issue,) = check_wrapper(reg)
+    assert (issue["status"], issue["code"], issue["path"]) == (
+        "unverified",
+        "WRAPPER_TYPE",
+        "result",
+    )
+    assert "Return int32_t" in issue["message"]
+
+
+@pytest.mark.parametrize(
+    "signature,result",
+    [
+        ("(i)I", {"kind": "bool", "size": 1, "spelling": "_Bool"}),
+        ("(i)i", {"kind": "int", "size": 1, "spelling": "char"}),
+    ],
+)
+def test_32_bit_result_hint_requires_bool_and_an_i32_result(signature, result):
+    (issue,) = check_wrapper(registration(signature, result=result))
+    assert "Return int32_t" not in issue["message"]
+    assert issue["status"] == "unverified"
+
+
 def test_raw_arguments_remain_unverified():
     reg = registration(
         "(iiiiiiii)i",

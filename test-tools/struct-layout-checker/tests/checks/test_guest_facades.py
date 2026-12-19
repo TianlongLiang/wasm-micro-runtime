@@ -248,6 +248,10 @@ int run(void) {Payload p={0}; return typed(&p)+scalar(1);}
         flags=("--target=wasm32",),
     )
     assert find_candidates({"module": "env", "field": "read"}, [facts])[0][0]["name"] == "typed"
+    assert (
+        "untyped_import_uses"
+        not in find_candidates({"module": "env", "field": "read"}, [facts])[0][0]
+    )
     assert find_candidates({"module": "env", "field": "scalar"}, [facts])[0][0]["name"] == "scalar"
 
 
@@ -278,6 +282,37 @@ def test_raw_bypass_in_another_guest_unit_is_incomplete(tmp_path):
         fn["name"] == "raw"
         for fn, _ in find_candidates({"module": "env", "field": "read"}, [facade, bypass])
     )
+    from utils.checks.contracts import _pointer_issue
+
+    declaration, _ = find_candidates({"module": "env", "field": "read"}, [facade, bypass])[0]
+    issue = _pointer_issue(
+        {"kind": "pointer"}, {"kind": "int", "size": 4}, "*", declaration, "param[0]"
+    )
+    assert issue["status"] == "unverified"
+    assert "other at " in issue["message"]
+    assert str(b / "fixture.c") in issue["message"]
+    assert "typed at " not in issue["message"]
+
+
+@pytest.mark.parametrize("facade", ["", "static int typed(int *p) { return raw((unsigned)p); }"])
+def test_untyped_import_diagnostic_names_the_call_and_its_location(tmp_path, facade):
+    from utils.checks.contracts import _pointer_issue
+
+    facts = extract(
+        tmp_path,
+        '__attribute__((import_name("read"))) extern int raw(unsigned);\n'
+        + facade
+        + "\nint run(void) { int value; return raw((unsigned)&value); }\n",
+        mode="guest",
+        flags=("--target=wasm32",),
+    )
+    declaration, _ = find_candidates({"module": "env", "field": "read"}, [facts])[0]
+    issue = _pointer_issue(
+        {"kind": "pointer"}, {"kind": "int", "size": 4}, "*", declaration, "param[0]"
+    )
+    assert issue["code"] == "MEMORY_ROLE"
+    assert "run at " + str(tmp_path / "fixture.c") + ":3:" in issue["message"]
+    assert "typed at " not in issue["message"]
 
 
 def test_ordinary_typed_import_declaration_remains_available(tmp_path):

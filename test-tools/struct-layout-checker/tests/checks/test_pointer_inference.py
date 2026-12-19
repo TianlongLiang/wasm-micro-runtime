@@ -10,6 +10,25 @@ from ..ast_helpers import NATIVE_SYMBOLS, extract
 from .helpers import BODY, fixture, fn, memory, pointer
 
 
+@pytest.mark.parametrize("candidate_count", [0, 1, 2])
+def test_unresolved_record_reports_only_unique_measured_difference(candidate_count):
+    reg, guest, records = fixture()
+    reg["function"]["params"][1]["pointee"] = {"kind": "void"}
+    records = copy.deepcopy(records)
+    records["host:1"]["size"] += 8
+    reg["function"]["memory_evidence"] = [
+        {
+            "kind": "unresolved_cast",
+            "param": 0,
+            "native_type": {"kind": "record", "record": "host:1"},
+        }
+        for _ in range(candidate_count)
+    ] or [{"kind": "unresolved_cast", "param": 0}]
+    issues, _ = memory(reg, guest, records, fixture()[2])
+    assert any(f["code"] == "MEMORY_ROLE" for f in issues)
+    assert any(f["code"] == "LAYOUT" for f in issues) == (candidate_count == 1)
+
+
 def test_buffer_inference_does_not_erase_typed_mismatch():
     reg, guest, records = fixture()
     reg["function"]["params"][1] = pointer({"kind": "void"})
@@ -525,3 +544,83 @@ int wrap(wasm_exec_env_t env, Data *p) {
     )
     evidence = fn(facts, "wrap")["memory_evidence"]
     assert any(e["kind"] == "typed_reinterpretation" for e in evidence) == active
+
+
+@pytest.mark.parametrize(
+    "initializer",
+    ["(Other){ .other = p->value }", "(Other){ p->value }", "(Other){ sizeof(p->value) }"],
+)
+def test_record_access_in_initializer_forms(tmp_path, initializer):
+    facts = extract(
+        tmp_path,
+        ERASED_TYPES
+        + "int wrapper(wasm_exec_env_t env, void *data) { Payload *p=data; Other out="
+        + initializer
+        + "; return out.other; }",
+    )
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    assert any(e.get("kind") == "record_cast" for e in wrapper["memory_evidence"]) == (
+        "sizeof" not in initializer
+    )
+
+
+@pytest.mark.parametrize(
+    "body,accepted",
+    [
+        ("Payload *p; if (!data || size != sizeof(*p)) return 0; p=data; return p->value;", True),
+        ("Payload *p; p=data; p=0; return p->value;", False),
+        ("Payload *p; if (size) p=data; return p->value;", False),
+        ("Payload *p=data; memset(p,0,sizeof(*p)); return p->value;", True),
+        ("Payload *p=data; __builtin_memset(p,0,sizeof(*p)); return p->value;", True),
+        ("Payload *p=data; consume(p); return p->value;", False),
+    ],
+)
+def test_local_assignment_and_byte_clear_keep_record_type(tmp_path, body, accepted):
+    facts = extract(
+        tmp_path,
+        ERASED_TYPES
+        + "extern void *memset(void *, int, __SIZE_TYPE__); extern void consume(void *);\n"
+        + "int wrapper(wasm_exec_env_t env,void *data,unsigned size) {"
+        + body
+        + "}",
+    )
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    assert any(e.get("kind") == "record_cast" for e in wrapper["memory_evidence"]) == accepted
+
+
+def test_user_defined_clear_does_not_supply_a_byte_write_model(tmp_path):
+    facts = extract(
+        tmp_path,
+        ERASED_TYPES
+        + "void *memset(void *p, int n, __SIZE_TYPE__ size) { return p; }\n"
+        + "int wrapper(wasm_exec_env_t env, void *data) { Payload *p=data; memset(p,0,sizeof(*p)); return p->value; }",
+    )
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    assert not any(e.get("kind") == "record_cast" for e in wrapper["memory_evidence"])
+
+
+def test_lost_record_type_names_expression_location(tmp_path):
+    facts = extract(
+        tmp_path,
+        ERASED_TYPES
+        + "extern void consume(void *);\nint wrapper(wasm_exec_env_t env, void *data) { Payload *p=data; consume(p); return p->value; }",
+    )
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    unresolved = next(e for e in wrapper["memory_evidence"] if e.get("kind") == "unresolved_cast")
+    assert "fixture.c:" in unresolved["access_location"]
+
+
+@pytest.mark.parametrize("arg", ["p", "(void *)p", "(unsigned long)p"])
+@pytest.mark.parametrize("read", [True, False])
+def test_logging_a_typed_alias_neither_proves_nor_invalidates_a_read(tmp_path, arg, read):
+    body = "return p->value;" if read else "return 0;"
+    source = ERASED_TYPES + f"""
+extern void log_message(const char *, ...);
+int wrapper(wasm_exec_env_t env, void *data) {{
+    Payload *p = data;
+    log_message("pointer %p", {arg});
+    {body}
+}}
+"""
+    wrapper = fn(extract(tmp_path, source), "wrapper")
+    assert any(e["kind"] == "record_cast" for e in wrapper["memory_evidence"]) == read

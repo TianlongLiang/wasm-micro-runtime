@@ -71,6 +71,13 @@ def _root_groups(functions, headers=(), *, native=False):
         if fn:
             _, keys = groups.setdefault(unit["source"], (unit, set()))
             keys.update(roots(fn, native=native))
+            if native:
+                for check in fn.get("_helper_layout_checks", []):
+                    keys.add(check["caller_type"]["record"])
+                    owner = check["unit"]
+                    groups.setdefault(owner["source"], (owner, set()))[1].add(
+                        check["helper_type"]["record"]
+                    )
     for key, unit in headers:
         groups.setdefault(unit["source"], (unit, set()))[1].add(key)
     return [(unit, keys) for unit, keys in groups.values() if keys]
@@ -82,6 +89,7 @@ class Measurements:
     def __init__(self, functions, headers=(), *, native=False):
         self._units = {}
         self._measured = set()
+        functions = list(functions)
         for unit, keys in _root_groups(functions, headers, native=native):
             source = unit["source"]
             facts = _batch(unit, keys, unit["_command"])
@@ -93,6 +101,34 @@ class Measurements:
             self._measured.update(
                 (source, key) for key, r in facts.items() if "probe_error" not in r
             )
+
+        if native:
+            self._check_helper_layouts(functions)
+
+    def _check_helper_layouts(self, functions):
+        from ..checks.bindings import _changes_pointee
+
+        def pointee(scope, typ):
+            record = next((r for r in scope["records"] if r["id"] == typ["record"]), {})
+            return dict(typ, **{k: record[k] for k in ("size", "align") if k in record})
+
+        for function, unit in functions:
+            if not function:
+                continue
+            for check in function.get("_helper_layout_checks", []):
+                caller = self.unit(unit)
+                helper = self.unit(check["unit"])
+                declared, observed = check["caller_type"], check["helper_type"]
+                measured = all(
+                    (scope["source"], typ["record"]) in self._measured
+                    for scope, typ in ((caller, declared), (helper, observed))
+                )
+                if not measured or _changes_pointee(
+                    caller, pointee(caller, declared), helper, pointee(helper, observed)
+                ):
+                    marker = {"kind": "typed_reinterpretation", "param": check["param"]}
+                    if marker not in function["memory_evidence"]:
+                        function["memory_evidence"].append(marker)
 
     def unit(self, unit):
         return self._units.get(unit["source"], unit)

@@ -24,7 +24,8 @@ def roots(function, native=False):
         types.extend(
             e["native_type"]
             for e in function.get("memory_evidence", [])
-            if e.get("kind") in ("offset", "record_cast")
+            if e.get("kind") in ("offset", "record_cast", "unresolved_cast")
+            and e.get("native_type")
         )
     return {t["record"] for t in types if t.get("kind") == "record"}
 

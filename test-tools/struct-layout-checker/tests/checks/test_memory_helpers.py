@@ -305,7 +305,10 @@ void install(void) { wasm_runtime_register_natives("env", table, 1); }
 
 
 @pytest.mark.parametrize("element", ["unsigned", "long long"])
-def test_helper_definition_can_use_a_different_record_layout_without_a_cast(tmp_path, element):
+@pytest.mark.parametrize("erased", [False, True])
+def test_helper_definition_can_use_a_different_record_layout_without_a_cast(
+    tmp_path, element, erased
+):
     (tmp_path / "shared.h").write_text("""
 typedef struct Data { ELEMENT value; } Data;
 int read_data(Data *p);
@@ -330,7 +333,205 @@ void install(void) { wasm_runtime_register_natives("env", table, 1); }
 """,
         flags=("-DELEMENT=unsigned",),
     )
+    if erased:
+        source = (
+            (tmp_path / "fixture.c")
+            .read_text()
+            .replace(
+                "wrap(wasm_exec_env_t env, Data *p) { return middle(p); }",
+                "wrap(wasm_exec_env_t env, void *p) { return middle((Data *)p); }",
+            )
+        )
+        caller = extract(tmp_path, source, flags=("-DELEMENT=unsigned",))
     rows, issues = providers([caller, reader])
     assert not issues
     observed = rows[0]["function"]["memory_evidence"]
     assert ({"kind": "typed_reinterpretation", "param": 0} in observed) == (element != "unsigned")
+
+
+@pytest.mark.parametrize(
+    "argument", ["data", "(void *)data", "(unsigned long)data", "*(unsigned *)data"]
+)
+def test_validator_pointer_logging_keeps_only_value_uses(tmp_path, argument):
+    helper = HELPER.replace(
+        "int validate(void *env, void *data, unsigned n) {",
+        'extern void demo_log(const char *, ...);\nint validate(void *env, void *data, unsigned n) {\n demo_log("pointer %p", '
+        + argument
+        + ");",
+    )
+    (row,) = providers(units(tmp_path, helper))[0]
+    buffers = [e for e in row["function"]["memory_evidence"] if e.get("kind") == "buffer"]
+    assert buffers
+    assert bool(buffers[0].get("pointee_uses")) == (argument == "*(unsigned *)data")
+    if argument == "*(unsigned *)data":
+        assert "fixture.c:" in buffers[0]["access_location"]
+
+
+@pytest.mark.parametrize("copy", ["memcpy", "memmove", "__builtin_memcpy", "__builtin_memmove"])
+@pytest.mark.parametrize("destination", ["Data", "struct Other"])
+def test_byte_copy_preserves_destination_type_evidence(tmp_path, copy, destination):
+    facts = extract(
+        tmp_path,
+        BODY
+        + "struct Other { unsigned short value, flags; };\n"
+        + "extern void *memcpy(void *, const void *, __SIZE_TYPE__);\nextern void *memmove(void *, const void *, __SIZE_TYPE__);\n"
+        + "int wrap(wasm_exec_env_t env, Data *p) { "
+        + destination
+        + " out; "
+        + copy
+        + "(&out, p, sizeof(out)); return out.value; }",
+    )
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrap")
+    assert ({"kind": "typed_reinterpretation", "param": 0} in wrapper["memory_evidence"]) == (
+        destination != "Data"
+    )
+
+
+@pytest.mark.parametrize("source", ["p", "(void *)p", "raw"])
+@pytest.mark.parametrize("destination", ["&out", "target"])
+def test_byte_copy_follows_typed_pointer_aliases(tmp_path, source, destination):
+    facts = extract(
+        tmp_path,
+        BODY
+        + "struct Other { unsigned short value, flags; };\n"
+        + "extern void *memcpy(void *, const void *, __SIZE_TYPE__);\n"
+        + "int wrap(wasm_exec_env_t env, Data *p) { struct Other out; void *target=&out; void *raw=p; memcpy("
+        + destination
+        + ","
+        + source
+        + ",sizeof(out)); return out.value; }",
+    )
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrap")
+    assert {"kind": "typed_reinterpretation", "param": 0} in wrapper["memory_evidence"]
+
+
+def test_copy_destination_explicit_cast_is_a_typed_access(tmp_path):
+    facts = extract(
+        tmp_path,
+        BODY
+        + "struct Other { unsigned short value, flags; };\n"
+        + "extern void *memcpy(void *, const void *, __SIZE_TYPE__);\n"
+        + "int wrap(wasm_exec_env_t env, Data *p) { Data out; memcpy((struct Other *)&out,p,sizeof(out)); return out.value; }",
+    )
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrap")
+    assert {"kind": "typed_reinterpretation", "param": 0} in wrapper["memory_evidence"]
+
+
+def test_unresolved_validator_names_helper_and_unsafe_reference(tmp_path):
+    facts = extract(
+        tmp_path,
+        HEADER
+        + "typedef struct Data { unsigned value; } Data;\n"
+        + "int validate(void *env, void *data, unsigned n) { return wasm_runtime_validate_native_addr(env,data,n) && *(unsigned *)data; }\n"
+        + "static int wrap(void *env,void *data) { Data *p=data; if (!validate(env,data,sizeof(*p))) return 0; return p->value; }\n"
+        + "extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);\n"
+        + 'static NativeSymbol table[]={{"api",wrap,"(*)i",0}}; void install(void) { wasm_runtime_register_natives("env",table,1); }',
+    )
+    rows, errors = providers([facts])
+    assert not errors
+    record = next(r for r in facts["records"] if r["name"] == "Data")
+    guest = {
+        "params": [pointer({"kind": "record", "record": record["id"], "size": record["size"]})]
+    }
+    issues, _ = check_memory(rows[0], guest, facts, facts)
+    assert any(
+        f["code"] == "MEMORY_ROLE" and "validate" in f["message"] and "fixture.c:" in f["message"]
+        for f in issues
+    )
+
+
+@pytest.mark.parametrize("erased", [False, True])
+@pytest.mark.parametrize("layout", ["same", "different", "discovery-difference", "probe-error"])
+def test_helper_record_checks_use_batched_build_compiler_layouts(
+    tmp_path, monkeypatch, erased, layout
+):
+    from utils.compiler import batches
+    from utils.compiler.commands import Command
+
+    (tmp_path / "shared.h").write_text(
+        "typedef struct Data { char tag; unsigned value; } Data; int read_data(Data *p);\n"
+    )
+    subdir = tmp_path / "helper"
+    subdir.mkdir()
+    helper = extract(subdir, '#include "../shared.h"\nint read_data(Data *p) { return p->value; }')
+    caller = extract(
+        tmp_path,
+        NATIVE_SYMBOLS
+        + '#include "shared.h"\nstatic int wrap(void *env, TYPE *p) { return read_data((Data *)p); }\n'.replace(
+            "TYPE", "void" if erased else "Data"
+        )
+        + 'static NativeSymbol table[]={{"api",wrap,"(*)i",0}}; void install(void) { wasm_runtime_register_natives("env",table,1); }',
+        flags=("-fpack-struct=1",) if layout == "discovery-difference" else (),
+    )
+    # Discovery sees identical layouts. The real build driver applies packing
+    # only when it compiles the helper's disposable measurement object.
+    driver = tmp_path / "compiler"
+    driver.write_text(
+        "#!/bin/sh\nexec gcc " + ("-fpack-struct=1 " if layout == "different" else "") + '"$@"\n'
+    )
+    driver.chmod(0o755)
+    caller["_command"] = Command("gcc", tmp_path / "fixture.c", [], tmp_path)
+    helper["_command"] = Command(
+        str(driver),
+        subdir / "fixture.c",
+        ["-finvalid-measurement"] if layout == "probe-error" else [],
+        subdir,
+    )
+    rows, errors = providers([caller, helper])
+    assert not errors
+    function = rows[0]["function"]
+    marker = {"kind": "typed_reinterpretation", "param": 0}
+    assert marker not in function["memory_evidence"]
+    calls = []
+    original = batches.measure_records
+
+    def count_batch(unit, keys, command):
+        calls.append(unit["source"])
+        return original(unit, keys, command)
+
+    monkeypatch.setattr(batches, "measure_records", count_batch)
+    measured = batches.Measurements([(function, caller), (function, caller)], native=True)
+    assert (marker in function["memory_evidence"]) == (layout in ("different", "probe-error"))
+    assert sorted(calls) == sorted([caller["source"], helper["source"]])
+    assert next(r for r in caller["records"] if r["name"] == "Data")["size"] == (
+        5 if layout == "discovery-difference" else 8
+    )
+    record = next(r for r in measured.unit(helper)["records"] if r["name"] == "Data")
+    if layout == "different":
+        assert record["size"] == 5
+    elif layout == "probe-error":
+        assert "probe_error" in record
+    assert function["memory_evidence"].count(marker) <= 1
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_unresolved_record_fallback_is_compiler_measured(tmp_path, packed):
+    from utils.compiler.batches import Measurements
+    from utils.compiler.commands import Command
+
+    facts = extract(
+        tmp_path,
+        NATIVE_SYMBOLS
+        + "typedef struct Data { char tag; unsigned value; } Data;\nextern void consume(void *);\n"
+        + "static int wrap(void *env,void *data) { Data *p=data; consume(p); return p->value; }\n"
+        + 'static NativeSymbol table[]={{"api",wrap,"(*)i",0}}; void install(void) { wasm_runtime_register_natives("env",table,1); }',
+    )
+    facts["_command"] = Command(
+        "gcc", tmp_path / "fixture.c", ["-fpack-struct=1"] if packed else [], tmp_path
+    )
+    rows, errors = providers([facts])
+    assert not errors
+    function = rows[0]["function"]
+    assert any(
+        e.get("kind") == "unresolved_cast" and e.get("native_type")
+        for e in function["memory_evidence"]
+    )
+    record = next(r for r in facts["records"] if r["name"] == "Data")
+    measured = Measurements([(function, facts)], native=True)
+    assert measured.count == 1
+    guest = {
+        "params": [pointer({"kind": "record", "record": record["id"], "size": record["size"]})]
+    }
+    issues, _ = check_memory(rows[0], guest, measured.unit(facts), facts)
+    assert any(f["code"] == "MEMORY_ROLE" for f in issues)
+    assert any(f["code"] == "LAYOUT" and f["status"] == "mismatch" for f in issues) == packed
