@@ -116,10 +116,18 @@ def _audit(args):
         findings.append(finding("unverified", "NO_COVERAGE", "no static native providers"))
     if args.command == "lint":
         measure_wrappers(rows)
-        for row in rows:
-            findings.extend(dict(f, module=row["module"], field=row["field"],
-                                 location=row["location"]) for f in check_wrapper(row))
-        return summarize(findings, coverage)
+        entries = []
+        for index, row in enumerate(rows):
+            issues = check_wrapper(row)
+            identity = dict(module=row["module"], field=row["field"],
+                            location=row["location"], provider_index=index)
+            entries.append(dict(identity, status=status(issues), table=row["table"],
+                                signature=row["signature"], mode=row["mode"],
+                                wrapper=(row["function"] or {}).get("name")))
+            findings.extend(dict(f, **identity) for f in issues)
+        for state in STATUSES:
+            coverage[state] = sum(p["status"] == state for p in entries)
+        return summarize(findings, coverage, providers=entries)
 
     # Gather all requested roots before mutating the shared native facts.
     # No AST, record or command is reused across invocations.
@@ -175,6 +183,9 @@ def _run(args):
         result = summarize(result["findings"], {"modules": len(reports)}, modules=reports)
     if args.command == "layout":
         result["scope"] = "layout"
+    if args.command == "lint":
+        result["scope"] = "lint"
+        result.setdefault("providers", [])
     if args.waivers:
         apply_waivers(result, args.waivers)
     return result

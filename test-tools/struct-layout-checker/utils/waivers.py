@@ -60,8 +60,11 @@ def apply_waivers(result, path):
             else:
                 active.append(item)
         report.update(findings=active, waived=waived)
-        for imp in report.get("imports", []):
+        entries = report.get("providers", report.get("imports", []))
+        for imp in entries:
             def matches(item):
+                if "provider_index" in imp:
+                    return item.get("provider_index") == imp["provider_index"]
                 return (item.get("module"), item.get("field")) == (imp["module"], imp["field"])
             if imp["status"] == "unverified" and any(map(matches, waived)):
                 remaining = [f for f in active if matches(f)]
@@ -72,7 +75,7 @@ def apply_waivers(result, path):
             coverage["waived_findings"] = len(waived)
             if "unverified" in coverage:
                 for state in ("unverified", "waived"):
-                    coverage[state] = sum(i["status"] == state for i in report["imports"])
+                    coverage[state] = sum(i["status"] == state for i in entries)
     for (module, field), code, field_path in sorted(rules.keys() - used):
         result["findings"].append(finding("unverified", "WAIVER_UNUSED",
                                          f"no eligible finding for {module}.{field} {code}", field_path))

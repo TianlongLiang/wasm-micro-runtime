@@ -133,3 +133,28 @@ def test_invalid_timeout_environment_is_reported_as_input(tmp_path, monkeypatch)
     result = invoke(tmp_path, "lint")
     assert result["exit_code"] == 2
     assert "positive finite" in result["findings"][0]["message"]
+
+
+@pytest.mark.parametrize("mutation,status,exit_code", [(None, "verified", 0), ("wrapper", "mismatch", 1)])
+def test_lint_lists_provider_verdicts_without_claiming_guest_imports(
+    tmp_path, mutation, status, exit_code
+):
+    build_sample(tmp_path, mutation)
+    report = invoke(tmp_path, "lint")
+    assert report["scope"] == "lint"
+    assert report["exit_code"] == exit_code
+    assert report["imports"] == []
+    assert len(report["providers"]) == report["coverage"]["providers"] == 3
+    assert report["coverage"]["verified"] == (3 if exit_code == 0 else 2)
+    row = next(r for r in report["providers"] if r["field"] == "print_int")
+    assert row["module"] == "env" and row["status"] == status
+    assert row["table"] == "native_symbols" and row["mode"] == "normal"
+    assert row["signature"] == "(i)" and row["wrapper"] and row["location"]
+    if exit_code:
+        assert all(f["provider_index"] == row["provider_index"] for f in report["findings"])
+
+
+def test_lint_invalid_database_has_empty_provider_list(tmp_path):
+    report = invoke(tmp_path, "lint")
+    assert report["exit_code"] == 2
+    assert report["providers"] == []

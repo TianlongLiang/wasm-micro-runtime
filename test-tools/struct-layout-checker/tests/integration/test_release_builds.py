@@ -241,6 +241,9 @@ def test_preprocessed_native_cannot_silently_lose_feature_configuration(
                                    "path": "", "reason": "Reviewed generated configuration"}]))
     waived = invoke(tmp_path, "lint", "--waivers", waiver)
     assert waived["exit_code"] == 0 and len(waived["waived"]) == 1
+    assert waived["coverage"]["waived"] == 1
+    assert waived["coverage"]["unverified"] == 0
+    assert [r["field"] for r in waived["providers"] if r["status"] == "waived"] == ["print_int"]
     # The linked import takes i32. No supported feature setting turns it
     # into a reference, even if the reviewer accepts the lost macros.
     linked = invoke(tmp_path, "check", "--waivers", waiver)

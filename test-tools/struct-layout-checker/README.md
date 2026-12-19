@@ -48,6 +48,8 @@ python3 main.py lint --native-db host
 
 `check` covers the linked function imports. `lint` checks all static registrations against native wrappers without a guest. Both use Clang to analyze native declarations and registration code. For native GCC builds, GCC preprocesses the source first. The resulting C and target options must still be understood by the Clang helper. Guest discovery requires Clang 18–21. The checker accepts C sources, generated `.i` files and explicit `-x c` inputs. It recognizes line markers from `clang -E` in generated C and avoids including expanded headers twice. A C++ command in the selection makes the check incomplete.
 
+`lint --format json` includes a `providers` array. Each entry names the module, symbol, table, mode, wrapper, signature, source location and native check status. `provider_index` connects each wrapper finding to its entry. The coverage totals refer to these registrations. An empty `imports` array is expected because lint has no guest. Registration-wide findings can still make the whole selection incomplete.
+
 Exit code `1` means at least one confirmed mismatch, even if other findings are incomplete. Exit code `2` means invalid input or incomplete evidence without a confirmed mismatch. Exit code `0` means the selected scope passed. Both CMake targets fail on either nonzero status. When registration discovery is incomplete, an unresolved lookup cannot prove that a provider is missing.
 
 ### Reviewed exceptions
@@ -112,6 +114,8 @@ When a native pointer parameter has no references in the compiled wrapper, the c
 Each inferred pointer conversion must reach a typed use. A null comparison or `sizeof` alone is insufficient. Passing the pointer through variadic arguments, erasing a pointer after arithmetic, or losing the type through a local alias leaves the import unverified.
 
 A retained conversion to a scalar pointer supplies the native pointee type. The checker compares category, size, alignment, signedness and applicable enum values, using actual compiler measurements for `ccac`. An ambiguous byte cast alone supplies no wider type. A byte length cannot override a wider typed access.
+
+For raw integer offsets, the checker follows full-width conversions to `wasm_runtime_addr_app_to_native` and unchanged local aliases. The converted pointer must reach a typed use. A discarded cast, narrowing, conflicting pointees or an extra untyped conversion of the same offset leaves it unverified.
 
 A typed facade describes a raw import only when every observed reference to that import is a direct call inside a recognized forwarding function. A direct bypass or an escaped function pointer leaves an erased pointer unverified. This conservative check includes callers in selected sources even when linking might discard them.
 
