@@ -1,6 +1,6 @@
 # Reproduce the checker review items
 
-This dummy SDK reproduces each item of the [checker review](../../PR_REVIEW.md#review-of-the-squashed-branch). One guest application calls a native "port" module through typed facades. The native library is compiled in several configurations, and each configuration models one pattern found in a real embedded code base. The runner builds everything, runs the [checker](../../test-tools/struct-layout-checker/README.md) and compares each result with the behavior described in the review. No application code runs.
+This dummy SDK exercises the sample cases from the [checker review](../../PR_REVIEW.md#review-of-the-squashed-branch). One guest application calls a native "port" module through typed facades. The native library is compiled in several configurations, and each configuration models one pattern found in a real embedded code base. The runner builds everything, runs the [checker](../../test-tools/struct-layout-checker/README.md) and compares each result with the behavior described in the review. No application code runs.
 
 | Path | Purpose |
 | --- | --- |
@@ -15,7 +15,7 @@ This dummy SDK reproduces each item of the [checker review](../../PR_REVIEW.md#r
 
 ## Run
 
-Build the checker as described in its [README](../../test-tools/struct-layout-checker/README.md#build-the-checker). Install wasi-sdk and a host Clang 18–21. From the repository root:
+Build the checker as described in its [README](../../test-tools/struct-layout-checker/README.md#build-the-checker). Install wasi-sdk and a host Clang 18–21. Run the following commands from the repository root.
 
 ```sh
 cd samples/wasm-api-check-review
@@ -24,7 +24,7 @@ python3 run.py --wasi-cc /opt/wasi-sdk/bin/clang --native-cc clang-18
 
 Add `--ccac /path/to/ccac` to include C8, which needs a licensed MetaWare compiler. Add `-v` to print every checker report.
 
-Each line starts with one of these states:
+Each line starts with a state from the table below.
 
 | State | Meaning |
 | --- | --- |
@@ -44,16 +44,16 @@ The script returns 1 only if a line says `CHANGED`. A build or input error retur
 | V3 | [register_extern.c](native/register_extern.c) registers through a helper that is not in the database. | `MISSING_PROVIDER`, exit 1. | `PROVIDER_UNRESOLVED` for both the unresolved helper and the affected import, exit 2. |
 | V4 | The native selection contains no registration at all. | `MISSING_PROVIDER` for every import, exit 1. | `NO_COVERAGE` and `PROVIDER_UNRESOLVED`, exit 2. |
 | V5 | `port_configure` casts to the service's copy of the record, whose enumerators use another prefix with the same values. | `LAYOUT_ENUM` mismatch. | Matching suffixes and values verify, with the `PRIVATE_RECORD_COPY` warning only. |
-| P1 | The native library is built with `-funsigned-char`, as on Arm and ARC targets. The shared record has a `char` array. | `LAYOUT_SIGNEDNESS` mismatch with no hint at the cause. | A dedicated finding, for example `CHAR_SIGNEDNESS`, that names the remedy. |
+| P1 | The native library is built with `-funsigned-char`, as on Arm and ARC targets. The shared record has a `char` array. | `LAYOUT_SIGNEDNESS` mismatch with no hint at the cause. | One `CHAR_SIGNEDNESS` mismatch per record with guidance on compiler flags and explicit byte types. |
 | P2 | The native compiler finds the shared header through `native/../shared`. | `PRIVATE_RECORD_COPY` warning for the same definition. | No warning. |
 | P3 | The native commands use `--save-temps`. | Clang left `wamr_probe_*` files in the native build directory. | Native records are measured without new probe files. Existing artifacts are preserved. |
 | C1 | [register_loop.c](native/register_loop.c) logs through a macro that expands to `do { ... } while (0)`. | `PROVIDER_DYNAMIC`, no providers. | 11 providers, as with the plain call in the control. |
 | C2 | Wrappers convert `void *` to a record pointer implicitly: in a local's initializer or in a call argument. | `MEMORY_ROLE` unverified. | Verified, as with the explicit casts in the control (`-DDEMO_EXPLICIT_CASTS`). |
 | C3 | `port_map_points` converts `void *` to `int16_t *`. | `MEMORY_ROLE` unverified, even with explicit casts. | Verified as an `int16_t` array. |
-| C4 | `port_set_rate` ignores its pointer in this configuration. | `MEMORY_ROLE` unverified. | Verified, because the native side does not access the memory. |
-| C5 | `demo_bus_cfg_t` contains an anonymous union. | `LAYOUT_UNSUPPORTED`. | Verified like a named union. |
+| C4 | `port_set_rate` ignores its pointer in this configuration. | `MEMORY_ROLE` unverified. | Verified with an import note explaining that the native side does not access the pointee. |
+| C5 | `demo_bus_cfg_t` contains an anonymous union. | `LAYOUT_UNSUPPORTED`. | Verified with offset, alignment, enclosing size and recursive member checks. |
 | C6 | The facade of `demo_app_port_set_gain` passes `sizeof(*gain)` for a `uint32_t` pointee. | The facade is not recognized. `MEMORY_ROLE` unverified. | Verified. |
 | C7 | A build step runs `clang -E -P` and compiles the result with `-x c`. | Every guest record probe fails with `LAYOUT_EVIDENCE`. | Verified, as with line markers in the control. |
 | C8 | The `ccac` commands lack `-Hnocopyr`. | `INPUT`: Clang parses the compiler banner in the preprocessed text. | Lint passes, as with `-Hnocopyr` in the control. |
 
-The [review](../../PR_REVIEW.md#review-of-the-squashed-branch) explains each item and the proposed fix. It also lists items without a scenario here.
+The [review](../../PR_REVIEW.md#review-of-the-squashed-branch) explains the baseline behavior and the current checks. It also lists items without a scenario here.

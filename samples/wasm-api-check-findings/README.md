@@ -11,25 +11,20 @@ This example SDK combines typed guest wrappers, packed records and table-driven 
 | [guest/apps/](guest/apps/) | Guest applications for individual scenarios. |
 | [native/](native/) | Native libraries, buffer validation helper and registration styles. |
 
+The [review sample](../wasm-api-check-review/README.md) exercises additional pointer, enum, registration and generated-source cases. Both samples use the same [extractor selection rules](../../test-tools/struct-layout-checker/README.md#build-the-checker).
+
 ## Run the scenarios
 
-Build the checker using its [setup instructions](../../test-tools/struct-layout-checker/README.md#build-the-checker).
-Install wasi-sdk and a host Clang 18–21. The 32-bit scenario also requires
-multilib development headers.
+Build the checker using its [setup instructions](../../test-tools/struct-layout-checker/README.md#build-the-checker). Install wasi-sdk and a host Clang 18–21. The 32-bit scenario also requires multilib development headers.
 
 ```sh
 cd samples/wasm-api-check-findings
 python3 run.py --wasi-cc /opt/wasi-sdk/bin/clang --native-cc clang-18
 ```
 
-Each scenario prints `PASS` when the checker reports exactly the expected
-exit status and findings. The script itself returns zero only when every
-scenario passes. Expected mismatches and incomplete checks are successful
-scenarios when they report the specific problems below.
+Each scenario prints `PASS` when the checker reports exactly the expected exit status and findings. The script itself returns zero only when every scenario passes. Expected mismatches and incomplete checks are successful scenarios when they report the specific problems below.
 
-Use `-v` to inspect the JSON reports, or `--format json` for machine-readable
-results. `--build PATH` selects a build directory and accepts relative paths.
-Existing files are retained. Repeating a run rebuilds the scenario inputs.
+Use `-v` to inspect the JSON reports, or `--format json` for machine-readable results. `--build PATH` selects a build directory and accepts relative paths. Existing files are retained. Repeating a run rebuilds the scenario inputs.
 
 | Scenario | Expected checker result |
 | --- | --- |
@@ -49,11 +44,6 @@ The checker follows the byte-pointer cast in [vision.c](native/vision.c) and com
 
 ## Test MetaWare ccac manually
 
-Pass `--ccac /path/to/ccac` or set `CCAC` to add ARC checks. The layout
-scenario measures `demo_rect_t` with ccac and wasi-sdk and expects exit 0.
-The native table-registration check expects eight providers and exit 2 for
-the narrow `sensor_set_gain` parameter. The main application has five verified imports, the same unverified narrow parameter and the mirror mismatch. The confirmed mismatch takes precedence, so the main check returns 1. The extra scenarios require a licensed compiler.
+Pass `--ccac /path/to/ccac` or set `CCAC` to add ARC checks. The layout scenario measures `demo_rect_t` with ccac and wasi-sdk and expects exit 0. The native table-registration check expects eight providers and exit 2 for the narrow `sensor_set_gain` parameter. The main application has five verified imports, the same unverified narrow parameter and the mirror mismatch. The confirmed mismatch takes precedence, so the main check returns 1. The extra scenarios require a licensed compiler.
 
-The [pytest integration test](../../test-tools/struct-layout-checker/tests/integration/test_findings_sample.py)
-runs the standard scenarios twice, checks their JSON results and confirms
-that existing files in the build directory survive both runs.
+The [pytest integration test](../../test-tools/struct-layout-checker/tests/integration/test_findings_sample.py) runs the standard scenarios twice, checks their JSON results and confirms that existing files in the build directory survive both runs.
