@@ -133,7 +133,7 @@ individual variadic values outside the check.
 
 Writes through a getter result and escapes to unproved helpers invalidate the underlying `NativeSymbol` table, even when the getter is defined in another file. Calls through registration function pointers stay unresolved.
 
-The checker can follow a full walk over a constant table, including a count assigned to an existing local and guards such as `count && !register(...)`. The failure path may log the module name and leave by returning failure, breaking or jumping to cleanup. Partial loops, modified operands and unknown getters remain unverified.
+The checker can follow a full walk over a constant table, including a count assigned to an existing local and guards such as `count && !register(...)`. The index may be declared before the loop, and the condition can use `<` or `!=`. Direct module names, null-initialized table pointers, widened unsigned counts, table/count rows and proved forwarding calls are supported. Failure paths may use logging macros and leave by any return, break or forward cleanup jump. They must preserve registration operands, avoid labels and avoid calling other registration functions directly or through selected helpers. Partial loops, modified operands and unknown getters remain unverified.
 
 An external registration helper receiving a table or getter result produces `PROVIDER_UNRESOLVED`. Include its definition in the native selection to establish forwarding.
 

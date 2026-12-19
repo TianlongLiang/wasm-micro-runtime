@@ -4,6 +4,7 @@
  */
 
 #include "facts.h"
+#include <functional>
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/ParentMapContext.h"
@@ -89,6 +90,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     ASTContext &ctx;
     llvm::json::Object &out;
     std::map<std::string, const FunctionDecl *> funcs;
+    std::map<std::string, std::set<std::string>> functionCalls;
     std::map<std::string, std::string> forwarders;
     std::set<const RecordDecl *> records;
     std::set<std::string> dynamicTables;
@@ -345,16 +347,29 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             dyn_cast_or_null<BinaryOperator>(strip(loop->getCond()));
         auto *increment =
             dyn_cast_or_null<UnaryOperator>(strip(loop->getInc()));
-        if (!body || !init || !init->isSingleDecl() || !condition
-            || condition->getOpcode() != BO_LT || !increment
-            || !increment->isIncrementOp())
+        if (!body || !condition
+            || (condition->getOpcode() != BO_LT
+                && condition->getOpcode() != BO_NE)
+            || !increment || !increment->isIncrementOp())
             return false;
-        auto *index = dyn_cast<VarDecl>(init->getSingleDecl());
-        if (!index || !index->getType()->isIntegerType()
+        auto *index = init && init->isSingleDecl()
+                          ? dyn_cast<VarDecl>(init->getSingleDecl())
+                          : nullptr;
+        const Expr *initial = index ? index->getInit() : nullptr;
+        if (!index) {
+            auto *assignment =
+                dyn_cast_or_null<BinaryOperator>(loop->getInit());
+            if (!assignment || assignment->getOpcode() != BO_Assign)
+                return false;
+            index = dyn_cast_or_null<VarDecl>(direct(assignment->getLHS()));
+            initial = assignment->getRHS();
+        }
+        if (!index || !index->isLocalVarDecl() || index->isStaticLocal()
+            || !index->getType()->isIntegerType()
             || direct(condition->getLHS()) != index
             || direct(increment->getSubExpr()) != index)
             return false;
-        auto zero = constant(ctx, index->getInit()).getAsInteger();
+        auto zero = constant(ctx, initial).getAsInteger();
         auto bound = constant(ctx, condition->getRHS()).getAsInteger();
         if (!zero || *zero != 0 || !bound || *bound < 1 || *bound > 4096)
             return false;
@@ -364,20 +379,20 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         auto *nameLocal = dyn_cast_or_null<VarDecl>(direct(module));
         auto *tableLocal = dyn_cast_or_null<VarDecl>(direct(table));
         auto *countLocal = dyn_cast_or_null<VarDecl>(direct(count));
-        if (!nameLocal || !tableLocal || !countLocal
-            || !nameLocal->isLocalVarDecl() || !tableLocal->isLocalVarDecl()
-            || !countLocal->isLocalVarDecl() || nameLocal->isStaticLocal()
-            || tableLocal->isStaticLocal() || countLocal->isStaticLocal()
-            || nameLocal->getType().isVolatileQualified()
-            || tableLocal->getType().isVolatileQualified()
-            || countLocal->getType().isVolatileQualified())
-            return false;
-        auto pointerType = tableLocal->getType();
+        for (auto *local : { nameLocal, tableLocal, countLocal })
+            if (local
+                && (!local->isLocalVarDecl() || local->isStaticLocal()
+                    || local->getType().isVolatileQualified()))
+                return false;
+        auto pointerType = table->IgnoreParenImpCasts()->getType();
         if (!pointerType->isPointerType()
             || !nativeType(pointerType->getPointeeType()))
             return false;
-        const Expr *nameValue = nullptr, *countValue = nullptr;
-        unsigned nameWrites = 0, countWrites = 0;
+        const Expr *nameValue = nameLocal ? nullptr : module;
+        const Expr *countValue = countLocal ? nullptr : count;
+        const Expr *tableValue = tableLocal ? nullptr : table;
+        unsigned nameWrites = !nameLocal, countWrites = !countLocal,
+                 tableWrites = !tableLocal;
         std::vector<const Stmt *> statements(body->body_begin(),
                                              body->body_end());
         if (statements.empty())
@@ -397,20 +412,34 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                         countValue = variable->getInit();
                         countWrites += variable->hasInit();
                     }
-                    else if (variable != tableLocal || variable->hasInit())
+                    else if (variable == tableLocal) {
+                        if (variable->hasInit()
+                            && !variable->getInit()->isNullPointerConstant(
+                                ctx, Expr::NPC_ValueDependentIsNotNull)) {
+                            tableValue = variable->getInit();
+                            ++tableWrites;
+                        }
+                    }
+                    else
                         return false;
                 }
             }
             else if (auto *assignment = dyn_cast<BinaryOperator>(stmt)) {
                 if (assignment->getOpcode() != BO_Assign)
                     return false;
-                if (direct(assignment->getLHS()) == nameLocal) {
+                if (nameLocal && direct(assignment->getLHS()) == nameLocal) {
                     nameValue = assignment->getRHS();
                     ++nameWrites;
                 }
-                else if (direct(assignment->getLHS()) == countLocal) {
+                else if (countLocal
+                         && direct(assignment->getLHS()) == countLocal) {
                     countValue = assignment->getRHS();
                     ++countWrites;
+                }
+                else if (tableLocal
+                         && direct(assignment->getLHS()) == tableLocal) {
+                    tableValue = assignment->getRHS();
+                    ++tableWrites;
                 }
                 else
                     return false;
@@ -418,9 +447,13 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             else
                 return false;
         }
+        if (tableWrites > 1)
+            return false;
         if (nameWrites != 1 || countWrites != 1 || !nameValue || !countValue)
             return false;
         auto positive = [&](const Expr *condition) {
+            if (!countLocal)
+                return false;
             auto *ref = direct(condition);
             if (ref == countLocal)
                 return true;
@@ -432,13 +465,20 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             auto zero = constant(ctx, test->getRHS()).getAsInteger();
             return zero && *zero == 0;
         };
+        llvm::json::Array failureHelpers;
         const Stmt *last = statements.back();
         auto failureCondition = [&](const Expr *condition) {
             condition = condition->IgnoreParens();
-            if (auto *both = dyn_cast<BinaryOperator>(condition)) {
-                if (both->getOpcode() != BO_LAnd || !positive(both->getLHS()))
+            if (auto *both = dyn_cast<BinaryOperator>(condition);
+                both && both->getOpcode() == BO_LAnd) {
+                if (!positive(both->getLHS()))
                     return false;
                 condition = both->getRHS()->IgnoreParens();
+            }
+            if (auto *equal = dyn_cast<BinaryOperator>(condition)) {
+                auto zero = constant(ctx, equal->getRHS()).getAsInteger();
+                return equal->getOpcode() == BO_EQ && zero && *zero == 0
+                       && equal->getLHS()->IgnoreParenImpCasts() == call;
             }
             auto *negation = dyn_cast<UnaryOperator>(condition);
             return negation && negation->getOpcode() == UO_LNot
@@ -455,22 +495,55 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                 exits.push_back(failure);
             if (exits.empty())
                 return false;
-            // Logging before exit may observe the name. It cannot modify
-            // or expose the provider pointer, count or loop index.
-            for (unsigned n = 0; n + 1 < exits.size(); ++n) {
-                auto *log = dyn_cast<CallExpr>(exits[n]);
-                if (!log || !log->getDirectCallee())
+            // Failure-only statements may log or clean up, but cannot alter
+            // registration inputs, register other providers or reenter the
+            // loop.
+            std::function<bool(const Stmt *, unsigned)> harmless =
+                [&](const Stmt *stmt, unsigned depth) -> bool {
+                if (!stmt)
+                    return true;
+                if (depth > 80
+                    || isa<LabelStmt, GotoStmt, IndirectGotoStmt, ContinueStmt>(
+                        stmt))
                     return false;
-                for (auto *arg : log->arguments()) {
-                    if (direct(arg) != nameLocal
-                        && !isa<StringLiteral>(strip(arg)))
+                if (auto *binary = dyn_cast<BinaryOperator>(stmt))
+                    if (binary->isAssignmentOp()) {
+                        auto *target = direct(binary->getLHS());
+                        if (target
+                            && (target == index || target == nameLocal
+                                || target == tableLocal
+                                || target == countLocal))
+                            return false;
+                    }
+                if (auto *unary = dyn_cast<UnaryOperator>(stmt)) {
+                    auto *target = direct(unary->getSubExpr());
+                    if ((unary->isIncrementDecrementOp()
+                         || unary->getOpcode() == UO_AddrOf)
+                        && target
+                        && (target == index || target == nameLocal
+                            || target == tableLocal || target == countLocal))
                         return false;
                 }
-            }
+                if (auto *ref = dyn_cast<DeclRefExpr>(stmt))
+                    if (ref->getDecl() == tableLocal)
+                        return false;
+                if (auto *nested = dyn_cast<CallExpr>(stmt)) {
+                    auto *callee = nested->getDirectCallee();
+                    if (!callee)
+                        return false;
+                    failureHelpers.push_back(callee->getNameAsString());
+                }
+                for (auto *part : stmt->children())
+                    if (!harmless(part, depth + 1))
+                        return false;
+                return true;
+            };
+            for (unsigned n = 0; n + 1 < exits.size(); ++n)
+                if (!harmless(exits[n], 0))
+                    return false;
             auto *exit = exits.back();
             if (auto *ret = dyn_cast<ReturnStmt>(exit)) {
-                auto value = constant(ctx, ret->getRetValue()).getAsInteger();
-                if (!value || *value != 0)
+                if (!harmless(ret->getRetValue(), 0))
                     return false;
             }
             else if (auto *jump = dyn_cast<GotoStmt>(exit)) {
@@ -499,22 +572,43 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         auto *getter = dyn_cast<CallExpr>(countValue->IgnoreParenImpCasts());
         auto *member =
             getter ? dyn_cast_or_null<MemberExpr>(strip(getter->getCallee()))
-                   : nullptr;
-        if (!name || !member || getter->getNumArgs() != 1
-            || !ctx.hasSameUnqualifiedType(countLocal->getType(),
-                                           getter->getType()))
+                   : dyn_cast<MemberExpr>(countValue->IgnoreParenImpCasts());
+        auto *tableMember =
+            tableValue ? dyn_cast<MemberExpr>(tableValue->IgnoreParenImpCasts())
+                       : nullptr;
+        auto countType = count->IgnoreParenImpCasts()->getType();
+        if (!name || !member || !countType->isUnsignedIntegerType()
+            || !countValue->IgnoreParenImpCasts()
+                    ->getType()
+                    ->isUnsignedIntegerType()
+            || ctx.getIntWidth(countType) < ctx.getIntWidth(
+                   countValue->IgnoreParenImpCasts()->getType()))
             return false;
-        auto *address =
-            dyn_cast_or_null<UnaryOperator>(strip(getter->getArg(0)));
-        if (!address || address->getOpcode() != UO_AddrOf
-            || direct(address->getSubExpr()) != tableLocal)
+        if (getter) {
+            if (tableWrites || !countLocal || getter->getNumArgs() != 1)
+                return false;
+            auto *address =
+                dyn_cast_or_null<UnaryOperator>(strip(getter->getArg(0)));
+            if (!address || address->getOpcode() != UO_AddrOf
+                || direct(address->getSubExpr()) != tableLocal)
+                return false;
+        }
+        else if (!tableMember)
             return false;
         auto *names =
             dyn_cast_or_null<ArraySubscriptExpr>(strip(name->getBase()));
         auto *getters =
             dyn_cast_or_null<ArraySubscriptExpr>(strip(member->getBase()));
+        auto *tableSubscript = tableMember
+                                   ? dyn_cast_or_null<ArraySubscriptExpr>(
+                                         strip(tableMember->getBase()))
+                                   : nullptr;
         if (!names || !getters || direct(names->getIdx()) != index
-            || direct(getters->getIdx()) != index)
+            || direct(getters->getIdx()) != index
+            || (!getter
+                && (!tableSubscript || direct(tableSubscript->getIdx()) != index
+                    || reference(tableSubscript->getBase())
+                           != reference(names->getBase()))))
             return false;
         auto *array = dyn_cast_or_null<VarDecl>(reference(names->getBase()));
         if (!array || reference(getters->getBase()) != array
@@ -531,17 +625,23 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
             values = values->getSemanticForm();
         if (values->getNumInits() != (uint64_t)*bound)
             return false;
-        int nameIndex = -1, getterIndex = -1, fieldIndex = 0;
+        int nameIndex = -1, getterIndex = -1, tableIndex = -1, fieldIndex = 0;
         for (auto *field : record->getDecl()->fields()) {
             if (field == name->getMemberDecl())
                 nameIndex = fieldIndex;
             if (field == member->getMemberDecl())
                 getterIndex = fieldIndex;
+            if (tableMember && field == tableMember->getMemberDecl())
+                tableIndex = fieldIndex;
             ++fieldIndex;
         }
-        if (nameIndex < 0 || getterIndex < 0)
+        if (nameIndex < 0 || getterIndex < 0 || (!getter && tableIndex < 0))
             return false;
-        std::vector<std::pair<std::string, std::string>> entries;
+        struct Entry {
+            std::string module, getter, table;
+            llvm::json::Value count;
+        };
+        std::vector<Entry> entries;
         for (auto *value : values->inits()) {
             auto *row = dyn_cast_or_null<InitListExpr>(strip(value));
             if (!row
@@ -549,24 +649,45 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                        <= (unsigned)std::max(nameIndex, getterIndex))
                 return false;
             auto moduleName = stringValue(row->getInit(nameIndex));
-            auto *fn = dyn_cast_or_null<FunctionDecl>(
-                reference(row->getInit(getterIndex)));
-            if (moduleName.empty() || !fn)
+            if (moduleName.empty())
                 return false;
-            entries.emplace_back(moduleName, fn->getNameAsString());
+            if (getter) {
+                auto *fn = dyn_cast_or_null<FunctionDecl>(
+                    reference(row->getInit(getterIndex)));
+                if (!fn)
+                    return false;
+                entries.push_back(
+                    { moduleName, fn->getNameAsString(), "", nullptr });
+            }
+            else {
+                if (row->getNumInits() <= (unsigned)tableIndex)
+                    return false;
+                auto tableNameValue = tableName(row->getInit(tableIndex));
+                auto countValue = constant(ctx, row->getInit(getterIndex));
+                if (tableNameValue.empty() || !countValue.getAsInteger()
+                    || !portableCount(row->getInit(getterIndex)))
+                    return false;
+                entries.push_back(
+                    { moduleName, "", tableNameValue, std::move(countValue) });
+            }
         }
         auto guards = executionGuards(loop);
-        bool needsLayout = !portableCount(index->getInit())
-                           || !portableCount(condition->getRHS());
+        bool needsLayout =
+            !portableCount(initial) || !portableCount(condition->getRHS());
         for (auto &entry : entries)
             calls.push_back(llvm::json::Object{
                 { "caller", caller ? caller->getNameAsString() : "" },
                 { "function", function },
-                { "module", entry.first },
-                { "table", nullptr },
-                { "count", nullptr },
+                { "module", entry.module },
+                { "failure_helpers", llvm::json::Array(failureHelpers) },
+                { "table", entry.table.empty()
+                               ? llvm::json::Value(nullptr)
+                               : llvm::json::Value(entry.table) },
+                { "count", std::move(entry.count) },
                 { "mode", mode },
-                { "getter", entry.second },
+                { "getter", entry.getter.empty()
+                                ? llvm::json::Value(nullptr)
+                                : llvm::json::Value(entry.getter) },
                 { "location", location(ctx, call->getExprLoc()) },
                 { "conditional", guards.first },
                 { "count_guard", guards.second },
@@ -637,7 +758,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                   const Expr *module, const Expr *table, const Expr *count,
                   const std::string &mode, bool initUnknown = false)
     {
-        if (mode != "candidate" && !initUnknown
+        if (!initUnknown
             && emitModuleLoop(c, function, module, table, count, mode))
             return;
         std::string tn = tableName(table), gn = getterName(table);
@@ -866,6 +987,8 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     {
         auto *f = c->getDirectCallee();
         std::string name = f ? f->getNameAsString() : "<indirect>";
+        if (caller)
+            functionCalls[caller->getNameAsString()].insert(name);
         bool fullInit = name == "wasm_runtime_full_init";
         bool registration = name == "wasm_runtime_register_natives"
                             || name == "wasm_native_register_natives"
@@ -959,6 +1082,10 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         llvm::json::Array fs, rs;
         for (auto [name, f] : funcs) {
             auto fact = functionFact(ctx, f);
+            llvm::json::Array callees;
+            for (const auto &callee : functionCalls[name])
+                callees.push_back(callee);
+            fact["called_functions"] = std::move(callees);
             if (forwarders.count(name))
                 fact["registration_forwarder"] = forwarders[name];
             fact["memory_evidence"] = memoryFacts(ctx, f);

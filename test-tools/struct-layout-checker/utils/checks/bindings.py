@@ -38,8 +38,35 @@ def _registrations(units, functions, tables, getters, findings):
                                                 location=call["location"]))
                     continue
                 call = dict(call, mode=mode)
+            if _failure_may_register(functions, unit, call.get("failure_helpers", [])):
+                call = dict(call, unresolved=True)
             calls.append((unit, call))
     return calls
+
+
+def _failure_may_register(functions, unit, helpers):
+    """Check selected helper bodies once per call graph node."""
+    pending = [(unit, name) for name in helpers]
+    seen = set()
+    registration_names = {
+        "wasm_runtime_register_natives", "wasm_native_register_natives",
+        "wasm_runtime_register_natives_raw", "wasm_native_register_natives_raw",
+        "wasm_runtime_full_init", "<indirect>",
+    }
+    while pending:
+        scope, name = pending.pop()
+        if name in registration_names:
+            return True
+        key = scope["source"], name
+        if key in seen:
+            continue
+        seen.add(key)
+        owner, helper = _lookup(functions, scope, name)
+        if helper:
+            pending.extend((owner, callee) for callee in helper.get("called_functions", []))
+        elif functions.get((scope["source"], name)) or functions.get((None, name)):
+            return True
+    return False
 
 
 def _features(units, findings):

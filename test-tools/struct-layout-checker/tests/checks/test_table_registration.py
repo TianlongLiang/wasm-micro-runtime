@@ -43,7 +43,6 @@ def test_static_module_getter_table_registers_in_order(tmp_path):
         ("; i++)", "; i+=2)"),
         ("i<sizeof(modules)/sizeof(modules[0])", "i<1"),
         (" for (unsigned i=", " if (symbols[0].attachment)\n for (unsigned i="),
-        ("return 0;\n }", "return 1;\n }"),
         ("  const char *name=", "  if (i) continue;\n  const char *name="),
         ("  const char *name=", "  if (i) return 1;\n  const char *name="),
         ("  unsigned count=", "  i++;\n  unsigned count="),
@@ -200,5 +199,141 @@ def test_count_and_name_assignments_use_last_loop_iteration_values(tmp_path):
     )
     text = text.replace("  const char *name=", "  name=")
     rows, errors = providers([extract(tmp_path, text)])
+    assert not errors
+    assert len(rows) == 2
+
+
+@pytest.mark.parametrize("old,new", [
+    ("log_error(name);", "do { if (count) log_error(name); } while (0);"),
+    ("log_error(name);", 'log_error("failed");'),
+    ("goto fail;", "return -1;"),
+    ("goto fail;", "return;"),
+    ("for (unsigned i=0;", "unsigned i; for (i=0;"),
+    ("name, table, count)", "modules[i].name, table, count)"),
+    (" NativeSymbol *table;", " NativeSymbol *table = 0;"),
+    ("unsigned count;", "__SIZE_TYPE__ count;"),
+    ("!wasm_runtime_register_natives(name, table, count)", "wasm_runtime_register_natives(name, table, count) == 0"),
+    ("i<MOD_NUM", "i!=MOD_NUM"),
+])
+def test_equivalent_registration_loop_forms(tmp_path, old, new):
+    text = REAL.replace(old, new)
+    if new == "return;":
+        text = text.replace("int register_all", "void register_all").replace(" }\n return 1;", " }\n return;").replace(" cleanup();\n return 0;", " cleanup();\n return;")
+    if new == "modules[i].name, table, count)":
+        text = text.replace("  const char *name=modules[i].name;\n", "").replace("log_error(name);", "log_error(modules[i].name);")
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not errors, errors
+    assert len(rows) == 2
+
+
+@pytest.mark.parametrize("statement", [
+    "count++;", "table++;", "name++;", "i++;",
+    "goto retry;", "retry: log_error(name);",
+    'wasm_runtime_register_natives("other", symbols, 1);',
+    'do { wasm_runtime_register_natives("other", symbols, 1); } while(0);',
+    "log_error((const char *)&count);",
+])
+def test_failure_branch_side_effects_stay_unverified(tmp_path, statement):
+    text = REAL.replace("log_error(name);", statement)
+    if statement == "goto retry;":
+        text = text.replace("  const char *name=", "retry:; const char *name=")
+    rows, errors = providers([extract(tmp_path, text)])
+    assert errors and not rows
+
+def test_direct_table_rows_and_forwarder_in_loop(tmp_path):
+    text = REAL.replace(
+        "unsigned (*get)(NativeSymbol **);",
+        "NativeSymbol *table; unsigned count;")
+    text = text.replace('{"first", getter}, {"second", getter}',
+                        '{"first", symbols, 1}, {"second", symbols, 1}')
+    text = text.replace("count=modules[i].get(&table);",
+                        "table=modules[i].table; count=modules[i].count;")
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not errors, errors
+    assert len(rows) == 2
+    text = text.replace("extern void cleanup(void);",
+        "extern void cleanup(void);\n"
+        "int forward(const char *n, NativeSymbol *t, unsigned c) "
+        "{ return wasm_runtime_register_natives(n,t,c); }")
+    text = text.replace("!wasm_runtime_register_natives(name, table, count)",
+                        "!forward(name, table, count)")
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not errors, errors
+    assert len(rows) == 2
+
+
+@pytest.mark.parametrize("change", [
+    "table=modules[0].table; count=modules[i].count;",
+    "table=modules[i].table; count=modules[0].count;",
+    "table=modules[i].table; count=modules[i].count; table++;",
+])
+def test_direct_table_rows_require_same_index(tmp_path, change):
+    text = REAL.replace("unsigned (*get)(NativeSymbol **);",
+                        "NativeSymbol *table; unsigned count;")
+    text = text.replace('{"first", getter}, {"second", getter}',
+                        '{"first", symbols, 1}, {"second", symbols, 1}')
+    text = text.replace("count=modules[i].get(&table);", change)
+    rows, errors = providers([extract(tmp_path, text)])
+    assert errors and not rows
+
+
+def test_failure_branch_helper_cannot_register_another_module(tmp_path):
+    text = REAL.replace("extern void cleanup(void);",
+        'extern void cleanup(void);\nstatic void extra(void) '
+        '{ wasm_runtime_register_natives("other", symbols, 1); }')
+    rows, errors = providers([extract(tmp_path, text.replace("log_error(name);", "extra();"))])
+    assert errors
+    assert not any(row["module"] in ("first", "second") for row in rows)
+
+
+def test_direct_rows_without_loop_locals(tmp_path):
+    text = SOURCE.replace("unsigned (*get)(NativeSymbol **);",
+                          "NativeSymbol *table; unsigned count;")
+    text = text.replace('{"first", getter}, {"second", getter}',
+                        '{"first", symbols, 1}, {"second", symbols, 1}')
+    text = text[:text.index("  const char *name=")] + """
+  if (wasm_runtime_register_natives(modules[i].name, modules[i].table,
+                                   modules[i].count) == 0) return -1;
+ }
+ return 1;
+}
+"""
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not errors and [row["module"] for row in rows] == ["first", "second"]
+    for bad in ("modules[0].count", "(unsigned char)modules[i].count"):
+        rows, errors = providers([extract(tmp_path, text.replace("modules[i].count", bad))])
+        assert errors and not rows
+
+
+def test_failure_helper_in_another_unit_cannot_register(tmp_path):
+    text = REAL.replace("extern void cleanup(void);",
+                        "extern void cleanup(void); extern void failure_log(void);")
+    text = text.replace("log_error(name);", "failure_log();")
+    caller_unit = extract(tmp_path, text)
+    other = tmp_path / "other"
+    other.mkdir()
+    prefix = SOURCE[:SOURCE.index("static const struct Module")]
+    helper_unit = extract(other, prefix + """
+    static void nested(void) { wasm_runtime_register_natives("extra",symbols,1); }
+    void failure_log(void) { nested(); }
+    """)
+    rows, errors = providers([caller_unit, helper_unit])
+    assert errors
+    assert not any(row["module"] in ("first", "second") for row in rows)
+
+
+def test_failure_helper_cycles_terminate_without_registration(tmp_path):
+    text = REAL.replace("extern void cleanup(void);",
+                        "extern void cleanup(void); extern void failure_log(void);")
+    text = text.replace("log_error(name);", "failure_log();")
+    caller_unit = extract(tmp_path, text)
+    other = tmp_path / "other"
+    other.mkdir()
+    helper_unit = extract(other, """
+    void failure_log(void);
+    static void nested(void) { failure_log(); }
+    void failure_log(void) { nested(); }
+    """)
+    rows, errors = providers([caller_unit, helper_unit])
     assert not errors
     assert len(rows) == 2

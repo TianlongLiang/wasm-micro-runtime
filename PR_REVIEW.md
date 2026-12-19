@@ -337,9 +337,9 @@ Before the final exit, the loop matcher accepts only direct calls whose argument
 - rows of `{name, table, count}` without a getter;
 - a forwarder called inside the loop.
 
-**Fix.** Before the final exit of the failure branch, accept any statements that do not register natives, directly or through a function in the selection, do not assign the index or the registration operands, contain no label, and do not jump back into the loop. These statements run only after a failed registration, and the loop is left in every case. Accept any `return` as an exit. Accept the variants above when they do not change which modules are registered.
+**Implemented.** Complete constant-table loops may use a predeclared index, `<` or `!=`, direct module names, a widened count, null-initialized table pointers, table/count rows or proved forwarding calls. A failed registration may run logging macros and leave by any return, break or forward cleanup jump. Mutated or escaped operands, jumps back into the loop and failure helpers that can register natives stay unverified.
 
-**Workaround.** Move the logging into a function that takes the module name. On the firmware, this resolved all 160 providers.
+The logging macro and direct logging controls in the review sample both expose all 11 providers.
 
 #### C2. Implicit conversions of erased pointers
 
@@ -466,7 +466,6 @@ These forwarder shapes are not recognized and give `PROVIDER_UNRESOLVED`:
 
 #### Documentation and smaller items
 
-- The [checker README](test-tools/struct-layout-checker/README.md) says that the loop's failure path may log the module name. This holds only for a direct call (C1).
 - The checker README wraps paragraphs across lines. The other Markdown files use one line per paragraph.
 - `tests/compiler/test_imports.py` fails when `wat2wasm` is not on `PATH`. It should be skipped.
 - The `WAMR_API_EXTRACTOR` override in `llvm.py` is not documented.
