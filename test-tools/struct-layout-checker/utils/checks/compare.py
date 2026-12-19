@@ -59,6 +59,10 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
     def typ(g, n, path, offset=False):
         equal("LAYOUT", path, g.get("size"), n.get("size"))
         gk, nk = g.get("kind"), n.get("kind")
+        supported = {"int", "enum", "bool", "float", "array", "record", "pointer"}
+        if gk not in supported or nk not in supported:
+            issue("unverified", "LAYOUT_UNSUPPORTED", path, gk, nk)
+            return
         if offset:
             if (gk != "pointer" or nk != "int" or g.get("size") != 4
                     or n.get("size") != 4 or n.get("signed") is not False):
@@ -110,8 +114,6 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
         elif gk == "pointer":
             issue("unverified", "LAYOUT_POINTER", path,
                   message="Embedded address has no observed application-offset conversion")
-        else:
-            issue("unverified", "LAYOUT_UNSUPPORTED", path, gk, nk)
 
     def rec(g, n, path, offsets=()):
         nonlocal union_layout, union_schema

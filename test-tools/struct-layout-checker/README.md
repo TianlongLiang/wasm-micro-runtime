@@ -260,6 +260,8 @@ The checker rejects nonstandard Boolean bitfield widths. Conversion diagnostics 
 
 A macro defined after a declaration can replace the name of an enumerator or field in a later probe. Temporary probes undefine those identifiers after processing the original source, so they measure the declarations. Preprocessed compiler input already has its macros expanded.
 
+An unsupported field category such as an atomic integer gives `LAYOUT_UNSUPPORTED` instead of a type mismatch. Any independent size or offset difference still fails the comparison.
+
 Enum comparisons first match exact names. For separately named definitions, each side drops its longest common prefix ending in `_`. Equal suffix sets, values, widths and signedness verify. Different values still fail. Equal values with unpaired suffixes stay unverified.
 
 A union member can represent a guest pointer as an unsigned 32-bit native offset when the wrapper explicitly converts that member. Active member selection remains unchecked.

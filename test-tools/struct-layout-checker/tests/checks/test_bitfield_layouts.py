@@ -400,3 +400,19 @@ struct Data { unsigned first; unsigned second; unsigned flag:1; unsigned other:1
     fields = measure_records(unit, {key}, command)[key]["fields"]
     assert [field["offset"] for field in fields[:2]] == [0, 4]
     assert fields[2]["bit_mask"] != fields[3]["bit_mask"]
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+def test_atomic_field_without_representation_model_is_incomplete(tmp_path, compiler):
+    source = "struct Data { unsigned value; };"
+    command = Command(shutil.which(compiler), tmp_path / "fixture.c", [], tmp_path)
+    guest_unit = extract(tmp_path, source)
+    guest_rec = next(r for r in guest_unit["records"] if r["name"] == "Data")
+    guest = measure_records(guest_unit, {guest_rec["id"]}, command)[guest_rec["id"]]
+    native_unit = extract(tmp_path, source.replace("unsigned", "_Atomic unsigned"))
+    native_rec = next(r for r in native_unit["records"] if r["name"] == "Data")
+    native = measure_records(native_unit, {native_rec["id"]}, command)[native_rec["id"]]
+    assert native["fields"][0]["type"]["kind"] == "unknown"
+    findings = compare_record(guest, native)
+    assert any(f["code"] == "LAYOUT_UNSUPPORTED" for f in findings)
+    assert not any(f["status"] == "mismatch" for f in findings)

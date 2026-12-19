@@ -203,3 +203,16 @@ def test_plain_char_repeated_imports_retain_mismatch_status():
     assert report["exit_code"] == 1
     assert [item["field"] for item in report["findings"]] == ["read", "status"]
     assert report["findings"][0]["also_affects"] == ["port.write"]
+
+
+def test_unknown_native_type_is_incomplete_even_with_known_guest_type():
+    guest = record()
+    native = copy.deepcopy(guest)
+    native["fields"][0]["type"]["kind"] = "unknown"
+    results = compare_record(guest, native)
+    assert any(f["code"] == "LAYOUT_UNSUPPORTED" and f["status"] == "unverified"
+               for f in results)
+    assert not any(f["status"] == "mismatch" for f in results)
+    native["fields"][0]["type"]["size"] = 8
+    assert any(f["code"] == "LAYOUT" and f["status"] == "mismatch"
+               for f in compare_record(guest, native))
