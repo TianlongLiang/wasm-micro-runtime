@@ -46,7 +46,7 @@ python3 main.py check --native-db host --guest-db guest --wasm guest/app.wasm --
 python3 main.py lint --native-db host
 ```
 
-`check` covers the linked function imports. `lint` checks all static registrations against native wrappers without a guest. Both use Clang to analyze native declarations and registration code. For native GCC builds, GCC preprocesses the source first. The resulting C and target options must still be understood by the Clang helper. Guest discovery requires Clang 18–21. The checker accepts C sources, generated `.i` files and explicit `-x c` inputs. It recognizes line markers from `clang -E` in generated C and avoids including expanded headers twice. A C++ command in the selection makes the check incomplete.
+`check` covers the linked function imports. `lint` checks all static registrations against native wrappers without a guest. The recorded compiler preprocesses each C input so its headers, predefined macros and conditional declarations reach the Clang helper. The helper must understand the expanded C and target options. Guest discovery requires Clang 18–21. The checker accepts C sources, generated `.i` files and explicit `-x c` inputs. It reads already preprocessed inputs directly and avoids including expanded headers twice. A C++ command in the selection makes the check incomplete.
 
 `lint --format json` includes a `providers` array. Each entry names the module, symbol, table, mode, wrapper, signature, source location and native check status. `provider_index` connects each wrapper finding to its entry. The coverage totals refer to these registrations. An empty `imports` array is expected because lint has no guest. Registration-wide findings can still make the whole selection incomplete.
 

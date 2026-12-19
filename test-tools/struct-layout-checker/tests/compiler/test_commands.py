@@ -268,3 +268,42 @@ def test_process_statistics_switches_are_never_replayed(tmp_path):
                               "arguments": ["clang", "-fproc-stat-report",
                                             "-fproc-stat-reportstats.csv", "-c", "api.c"]}]))
     assert not commands(db)[0].flags
+
+
+@pytest.mark.parametrize("mode", ["native", "guest"])
+def test_clang_discovery_uses_the_recorded_drivers_preprocessor(tmp_path, mode):
+    from utils.compiler.discovery import read_units
+
+    # Simulate a distribution-specific builtin, without requiring a second LLVM.
+    driver = tmp_path / "driver"
+    driver.write_text('#!/bin/sh\nexec clang -DDEMO_DRIVER=1 "$@"\n')
+    driver.chmod(0o755)
+    (tmp_path / "config.h").write_text("struct Header { int x; };\n")
+    source = tmp_path / "api.c"
+    source.write_text("""
+#if DEMO_DRIVER
+#define WASM_ENABLE_REF_TYPES 1
+typedef long long Value;
+#else
+#define WASM_ENABLE_REF_TYPES 0
+typedef int Value;
+#endif
+#ifdef __wasm__
+__attribute__((import_module("svc"), import_name("demo")))
+#endif
+extern Value demo(struct Header *p);
+""")
+    flags = ["--target=wasm32"] if mode == "guest" else []
+    args = [str(driver), *flags, "-Werror", "-I.", "-include", "config.h",
+            "-c", source.name, "-o", "api.o"]
+    subprocess.run(args, cwd=tmp_path, check=True)
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps([{"directory": str(tmp_path), "file": source.name, "arguments": args}]))
+    unit, = read_units(db, mode)
+    demo = next(f for f in unit["functions"] if f["name"] == "demo")
+    assert demo["result"]["size"] == 8
+    assert demo["location"].startswith(str(source) + ":")
+    if mode == "native":
+        assert unit["feature_macros"]["WASM_ENABLE_REF_TYPES"] == 1
+    else:
+        assert (demo["module"], demo["field"]) == ("svc", "demo")

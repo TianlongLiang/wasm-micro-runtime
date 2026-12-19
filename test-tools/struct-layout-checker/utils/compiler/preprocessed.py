@@ -1,4 +1,4 @@
-"""Preprocess with a native compiler before Clang declaration discovery."""
+"""Use the recorded build compiler before Clang declaration discovery."""
 
 from pathlib import Path
 import re
@@ -60,11 +60,11 @@ def preprocess(compiler, source, flags, cwd):
     return defines, preprocessed
 
 
-def parse(source, text, defines, flags, cwd):
-    with tempfile.TemporaryDirectory(prefix="wamr-native-") as temporary:
-        path = Path(temporary) / "native.i"
+def parse(source, text, defines, flags, cwd, *, mode="native"):
+    with tempfile.TemporaryDirectory(prefix=f"wamr-{mode}-") as temporary:
+        path = Path(temporary) / f"{mode}.i"
         path.write_text(text)
-        unit = extract("native", path, [*flags, "-x", "cpp-output"], cwd)
+        unit = extract(mode, path, [*flags, "-x", "cpp-output"], cwd)
     unit["source"] = str(source)
     unit["feature_macros"] = _features(defines)
     return unit
