@@ -1,0 +1,488 @@
+"""Compare typed guest and native memory representations."""
+
+from copy import deepcopy
+from itertools import groupby
+from os.path import commonprefix
+
+from ..compiler.layouts import union_groups
+from ..reporting.findings import finding
+
+
+def _memberships(fields, aliases=None):
+    """Use member names to identify anonymous unions across translation units."""
+    aliases = aliases or {}
+
+    def names(fields):
+        return sorted(aliases.get(f["name"], f["name"]) for f in fields)
+
+    paths = {}
+    for group in union_groups(fields).values():
+        members = names(f for arm in group.values() for f in arm)
+        for arm in group.values():
+            alternative = names(arm)
+            for field in arm:
+                paths.setdefault(field["name"], []).append(
+                    {"union": members, "alternative": alternative}
+                )
+    return paths
+
+
+def _promoted_offset_aliases(guest, native, path, offsets):
+    """Pair a single renamed offset only when all other names agree."""
+    if not offsets:
+        return {}
+    gnames = {f["name"]: f for f in guest}
+    nnames = {f["name"]: f for f in native}
+    removed, added = gnames.keys() - nnames.keys(), nnames.keys() - gnames.keys()
+    if len(removed) == len(added) == 1:
+        pointer, offset = removed.pop(), added.pop()
+        key = path + "." + offset if path else offset
+        if (
+            key in offsets
+            and gnames[pointer]["type"]["kind"] == "pointer"
+            and gnames[pointer].get("anonymous_union_group")
+            and nnames[offset].get("anonymous_union_group")
+        ):
+            return {offset: pointer}
+    return {}
+
+
+def type_shape(value, unit):
+    """Normalize a declaration while retaining the layout of each nested type."""
+    records = {r["id"]: r for r in unit["records"]}
+
+    def semantic(value, active=()):
+        if isinstance(value, list):
+            return [semantic(v, active) for v in value]
+        if not isinstance(value, dict):
+            return value
+        result = {
+            k: deepcopy(v) if k == "values" else semantic(v, active)
+            for k, v in value.items()
+            if k
+            not in (
+                "name",
+                "spelling",
+                "canonical",
+                "location",
+                "id",
+                "record",
+                "source",
+                "anonymous_union_group",
+                "anonymous_union_path",
+            )
+        }
+        key = value.get("record")
+        if key:
+            if key not in records:
+                result["record"] = key
+            elif key in active:
+                result["recursive_record"] = active.index(key)
+            else:
+                rec = records[key]
+                result["record"] = {
+                    k: semantic(v, (*active, key))
+                    for k, v in rec.items()
+                    if k not in ("id", "name", "spelling", "location", "fields")
+                }
+                # Field names remain part of the shared C contract.
+                fields = rec.get("fields") or []
+                memberships = _memberships(fields)
+                ordered = (
+                    sorted(fields, key=lambda f: f["name"])
+                    if rec.get("union")
+                    else _member_order(fields)
+                )
+                result["record"]["fields"] = [
+                    dict(
+                        semantic(f, (*active, key)),
+                        name=f["name"],
+                        membership=memberships.get(f["name"]),
+                    )
+                    for f in ordered
+                ]
+        return result
+
+    return semantic(value)
+
+
+def _enum_difference(guest, native, path, code, **locations):
+    """Pair enumerators by exact names or suffixes after a shared prefix."""
+    gv, nv = guest.get("values"), native.get("values")
+    state, reason = "mismatch", None
+    if any(not isinstance(v, dict) or not v or None in v.values() for v in (gv, nv)):
+        state = "unverified"
+        if code == "LAYOUT_ENUM":
+            code = "LAYOUT_EVIDENCE"
+        reason = "Enum constants are unavailable"
+    elif gv.keys() != nv.keys():
+
+        def suffixes(values):
+            prefix = commonprefix(list(values))
+            prefix = prefix[: prefix.rfind("_") + 1]
+            return {name[len(prefix) :]: value for name, value in values.items()}
+
+        gs, ns = suffixes(gv), suffixes(nv)
+        if gs.keys() == ns.keys():
+            gv, nv = gs, ns
+        elif all(gs[key] == ns[key] for key in gs.keys() & ns.keys()) and sorted(
+            map(str, gv.values())
+        ) == sorted(map(str, nv.values())):
+            state = "unverified"
+            reason = "Enum names cannot be paired after removing their prefixes"
+    if not reason and gv == nv:
+        return None
+    return finding(
+        state,
+        code,
+        reason or f"guest={gv!r} native={nv!r}",
+        path,
+        expected=gv,
+        actual=nv,
+        **locations,
+    )
+
+
+def compare_scalar_enums(guest, native):
+    """Compare the C contract only at positions declared as enums on both sides."""
+    paths, findings = [], []
+    pairs = [
+        (f"param[{i}]", g, n) for i, (g, n) in enumerate(zip(guest["params"], native["params"][1:]))
+    ]
+    pairs.append(("result", guest["result"], native["result"]))
+    for path, g, n in pairs:
+        if g["kind"] == n["kind"] == "enum":
+            paths.append(path)
+            difference = _enum_difference(g, n, path, "SCALAR_ENUM")
+            if difference:
+                findings.append(difference)
+    return paths, findings
+
+
+def _member_order(fields, aliases=None):
+    """Keep struct order while allowing reordered members within a promoted union."""
+    aliases = aliases or {}
+    for group, members in groupby(fields, key=lambda f: f.get("anonymous_union_group")):
+        yield from (
+            sorted(members, key=lambda f: aliases.get(f["name"], f["name"])) if group else members
+        )
+
+
+def compare_record(
+    guest,
+    native,
+    path="",
+    *,
+    guest_records=None,
+    native_records=None,
+    offset_fields=(),
+    incomplete_offsets=(),
+    checked=None,
+):
+    """Compare nested fields and count a complete comparison even if it differs."""
+    findings = []
+    current_locations = {}
+    union_layout = False
+    union_schema = False
+    char_reported = set()
+    offset_paths = {path + "." + field if path else field for field in offset_fields}
+    uncertain_paths = {path + "." + field if path else field for field in incomplete_offsets}
+
+    def issue(status, code, path, expected=None, actual=None, message=None, **details):
+        findings.append(
+            finding(
+                status,
+                code,
+                message or f"guest={expected!r} native={actual!r}",
+                path=path,
+                expected=expected,
+                actual=actual,
+                **current_locations,
+                **details,
+            )
+        )
+
+    def equal(code, path, g, n):
+        if g is None or n is None:
+            issue("unverified", "LAYOUT_EVIDENCE", path, g, n)
+        elif g != n:
+            issue("mismatch", code, path, g, n)
+
+    def enum(g, n, path):
+        difference = _enum_difference(g, n, path, "LAYOUT_ENUM", **current_locations)
+        if difference:
+            findings.append(difference)
+
+    def typ(g, n, path, offset=False):
+        gk, nk = g.get("kind"), n.get("kind")
+        variable_extent = any(
+            t.get("kind") == "array" and (not isinstance(t.get("count"), int) or t["count"] <= 0)
+            for t in (g, n)
+        )
+        if variable_extent:
+            issue(
+                "unverified",
+                "LAYOUT_UNSUPPORTED",
+                path,
+                message="Cannot establish a flexible or empty array extent",
+            )
+        else:
+            equal("LAYOUT", path, g.get("size"), n.get("size"))
+        supported = {"int", "enum", "bool", "float", "array", "record", "pointer"}
+        if gk not in supported or nk not in supported:
+            issue("unverified", "LAYOUT_UNSUPPORTED", path, gk, nk)
+            return
+        if offset:
+            if (
+                gk != "pointer"
+                or nk != "int"
+                or g.get("size") != 4
+                or n.get("size") != 4
+                or n.get("signed") is not False
+            ):
+                issue(
+                    "mismatch",
+                    "LAYOUT_REPRESENTATION",
+                    path,
+                    "wasm32 pointer -> unsigned 32-bit offset",
+                    (g, n),
+                )
+            return
+        if gk != nk:
+            issue("mismatch", "LAYOUT_TYPE", path, gk, nk)
+            return
+        if gk in ("int", "enum"):
+            plain_char = all(
+                t.get("canonical", t.get("spelling", ""))
+                .replace("const", "")
+                .replace("volatile", "")
+                .strip()
+                == "char"
+                for t in (g, n)
+            )
+            if (
+                plain_char
+                and g.get("signed") is not None
+                and n.get("signed") is not None
+                and g["signed"] != n["signed"]
+            ):
+                key = tuple(current_locations.values())
+                if key not in char_reported:
+                    issue(
+                        "mismatch",
+                        "CHAR_SIGNEDNESS",
+                        path,
+                        g["signed"],
+                        n["signed"],
+                        "Plain char has different signedness. Build the guest with "
+                        "-funsigned-char to match an unsigned-char native target, or "
+                        "use unsigned char or uint8_t in shared records",
+                    )
+                    char_reported.add(key)
+            else:
+                equal("LAYOUT_SIGNEDNESS", path, g.get("signed"), n.get("signed"))
+            if gk == "enum":
+                enum(g, n, path)
+        elif gk == "bool":
+            if g.get("size") != 1 or n.get("size") != 1:
+                issue(
+                    "unverified",
+                    "LAYOUT_UNSUPPORTED",
+                    path,
+                    message="Boolean representation outside supported byte bool",
+                )
+        elif gk == "float":
+            # These Clang targets use IEEE f32 and f64.
+            if g.get("size") not in (4, 8) or n.get("size") not in (4, 8):
+                issue(
+                    "unverified",
+                    "LAYOUT_UNSUPPORTED",
+                    path,
+                    message="Floating point format outside supported f32/f64",
+                )
+        elif gk == "array":
+            if not variable_extent:
+                equal("LAYOUT_EXTENT", path, g.get("count"), n.get("count"))
+            typ(g.get("element", {}), n.get("element", {}), path + "[]")
+        elif gk == "record":
+            gr = (guest_records or {}).get(g.get("record"))
+            nr = (native_records or {}).get(n.get("record"))
+            if gr is None or nr is None:
+                issue(
+                    "unverified",
+                    "LAYOUT_EVIDENCE",
+                    path,
+                    message="Nested record declaration unavailable",
+                )
+            else:
+                rec(gr, nr, path)
+        elif gk == "pointer":
+            issue(
+                "unverified",
+                "LAYOUT_POINTER",
+                path,
+                message="Embedded address has no observed application-offset conversion",
+            )
+
+    def rec(g, n, path):
+        nonlocal union_layout, union_schema
+        previous_locations = dict(current_locations)
+        current_locations.update(
+            guest_location=g.get("location"), native_location=n.get("location")
+        )
+        if g.get("probe_error") or n.get("probe_error"):
+            issue(
+                "unverified",
+                "LAYOUT_EVIDENCE",
+                path,
+                message="; ".join(str(r["probe_error"]) for r in (g, n) if r.get("probe_error")),
+            )
+            current_locations.clear()
+            current_locations.update(previous_locations)
+            return
+        is_union = bool(g.get("union") or n.get("union"))
+        if any(r.get("anonymous_union") and not r.get("anonymous_union_measured") for r in (g, n)):
+            issue(
+                "unverified",
+                "LAYOUT_UNSUPPORTED",
+                path,
+                message="Promoted anonymous union members need independent union layout evidence",
+            )
+        elif bool(g.get("union")) != bool(n.get("union")):
+            issue(
+                "mismatch",
+                "LAYOUT_TYPE",
+                path,
+                "union" if g.get("union") else "struct",
+                "union" if n.get("union") else "struct",
+            )
+        elif is_union or g.get("anonymous_union") or n.get("anonymous_union"):
+            union_layout = True
+            union_schema |= bool(g.get("guest_schema") or n.get("guest_schema"))
+        for key, code in (
+            ("size", "LAYOUT"),
+            ("align", "LAYOUT_ALIGNMENT"),
+            ("endian", "LAYOUT_ENDIAN"),
+        ):
+            equal(code, path + ("." + key if path else key), g.get(key), n.get(key))
+        gfields = g.get("fields")
+        nfields = n.get("fields")
+        if gfields is None or nfields is None:
+            issue("unverified", "LAYOUT_EVIDENCE", path, gfields, nfields)
+            current_locations.clear()
+            current_locations.update(previous_locations)
+            return
+        if len(gfields) != len(nfields):
+            issue("mismatch", "LAYOUT_FIELD", path, len(gfields), len(nfields))
+        aliases = {}
+        if is_union:
+            if any(not f["name"] for f in [*gfields, *nfields]):
+                issue(
+                    "unverified", "LAYOUT_EVIDENCE", path, message="Union member names are required"
+                )
+            by_name = {f["name"]: f for f in nfields}
+            if len(by_name) != len(nfields) or len({f["name"] for f in gfields}) != len(gfields):
+                issue("unverified", "LAYOUT_EVIDENCE", path, message="Duplicate union member names")
+            pairs = []
+            for gf in gfields:
+                name = gf["name"]
+                if name in by_name:
+                    pairs.append((gf, by_name.pop(name)))
+                else:
+                    issue(
+                        "mismatch",
+                        "LAYOUT_FIELD",
+                        path + "." + name if path else name,
+                        "present",
+                        "missing",
+                    )
+            for name in by_name:
+                issue(
+                    "mismatch",
+                    "LAYOUT_FIELD",
+                    path + "." + name if path else name,
+                    "missing",
+                    "present",
+                )
+        else:
+            aliases = _promoted_offset_aliases(gfields, nfields, path, offset_paths)
+            pairs = zip(_member_order(gfields), _member_order(nfields, aliases))
+        guest_membership = _memberships(gfields)
+        native_membership = _memberships(nfields, aliases)
+        for gf, nf in pairs:
+            name = gf["name"]
+            child_path = path + "." + name if path else name
+            gp, np = guest_membership.get(name), native_membership.get(nf["name"])
+            if gp != np:
+                issue(
+                    "mismatch",
+                    "LAYOUT_TYPE",
+                    child_path,
+                    gp,
+                    np,
+                    "Promoted union membership differs",
+                    guest_field_location=gf.get("location"),
+                    native_field_location=None if n.get("guest_schema") else nf.get("location"),
+                )
+            if "member_align" in gf or "member_align" in nf:
+                equal(
+                    "LAYOUT_ALIGNMENT", child_path, gf.get("member_align"), nf.get("member_align")
+                )
+            if not name or not nf["name"]:
+                issue("unverified", "LAYOUT_EVIDENCE", child_path, message="Anonymous field")
+            native_path = path + "." + nf["name"] if path else nf["name"]
+            offset = native_path in offset_paths and gf["type"]["kind"] == "pointer"
+            if not offset:
+                equal("LAYOUT_FIELD", child_path, name, nf["name"])
+            elif native_path in uncertain_paths:
+                issue(
+                    "unverified",
+                    "LAYOUT_POINTER",
+                    child_path,
+                    message="No consistent full-width translation of the original embedded offset",
+                )
+            if "bit_width" in gf or "bit_width" in nf:
+                if any(
+                    key not in f for f in (gf, nf) for key in ("bit_width", "bit_mask", "bit_one")
+                ):
+                    issue(
+                        "unverified",
+                        "LAYOUT_UNSUPPORTED",
+                        child_path,
+                        message="Bitfield representation requires compiler object measurements",
+                    )
+                    continue
+                equal("LAYOUT_TYPE", child_path, gf["type"].get("kind"), nf["type"].get("kind"))
+                for key in ("bit_width", "bit_mask", "bit_one"):
+                    equal("LAYOUT_BITFIELD", child_path + "." + key, gf.get(key), nf.get(key))
+                equal(
+                    "LAYOUT_SIGNEDNESS",
+                    child_path,
+                    gf["type"].get("signed"),
+                    nf["type"].get("signed"),
+                )
+                if gf["type"].get("kind") == nf["type"].get("kind") == "enum":
+                    enum(gf["type"], nf["type"], child_path)
+                continue
+            equal("LAYOUT", child_path, gf.get("offset"), nf.get("offset"))
+            typ(gf["type"], nf["type"], child_path, offset)
+        current_locations.clear()
+        current_locations.update(previous_locations)
+
+    rec(guest, native, path)
+    if checked is not None and not any(f["status"] == "unverified" for f in findings):
+        checked.append(
+            {
+                "path": path,
+                "guest": guest.get("name"),
+                "native": native.get("name"),
+                "guest_size": guest.get("size"),
+                "native_size": native.get("size"),
+            }
+        )
+        if union_layout:
+            checked[-1]["union_layout_only"] = True
+            checked[-1]["union_member_coverage"] = (
+                "guest-declarations" if union_schema else "both-declarations"
+            )
+    return findings

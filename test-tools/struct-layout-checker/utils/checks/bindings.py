@@ -1,0 +1,372 @@
+"""Bind static NativeSymbol registrations to their C definitions."""
+
+from collections import defaultdict
+
+from ..compiler.path_mapping import source_position
+from ..reporting.findings import finding
+from .compare import type_shape
+
+
+def _registrations(units, functions, tables, getters, findings):
+    """Resolve direct calls to proved forwarding functions in source order."""
+    calls = []
+    escaped = set()
+
+    def mark_dynamic(unit, name=None, getter=None):
+        if getter:
+            unit, definition = _lookup(getters, unit, getter)
+            if not definition:
+                return
+            name = definition["table"]
+        _, table = _lookup(tables, unit, name)
+        if table:
+            escaped.add(id(table))
+
+    for unit in units:
+        for getter in unit.get("dynamic_getters", []):
+            mark_dynamic(unit, getter=getter)
+        for call in unit["registration_calls"]:
+            if call["function"] == "wasm_runtime_full_init" and call["count"] == 0:
+                continue
+            if call["mode"] == "candidate":
+                _, fn = _lookup(functions, unit, call["function"])
+                mode = _forwarder_mode(functions, unit, call["function"])
+                if not mode:
+                    # Passing a symbol table to an unrelated function can
+                    # change it, even when that function has the same ABI.
+                    mark_dynamic(unit, call["table"], call["getter"])
+                    if (not fn or fn.get("registration_forwarder_target")) and (
+                        call["table"] or call["getter"] or call["function"] == "<indirect>"
+                    ):
+                        findings.append(
+                            finding(
+                                "unverified",
+                                "PROVIDER_UNRESOLVED",
+                                f"unresolved helper {call['function']}",
+                                location=call["location"],
+                            )
+                        )
+                    continue
+                call = dict(call, mode=mode)
+            if _failure_may_register(functions, unit, call.get("failure_helpers", [])):
+                call = dict(call, unresolved=True)
+            calls.append((unit, call))
+    return calls, escaped
+
+
+def _forwarder_mode(functions, unit, name):
+    """Follow uniquely resolved forwarding bodies while detecting cycles."""
+    seen = set()
+    while name:
+        unit, function = _lookup(functions, unit, name)
+        if not function:
+            return None
+        key = unit["source"], name
+        if key in seen:
+            return None
+        seen.add(key)
+        if function.get("registration_forwarder"):
+            return function["registration_forwarder"]
+        name = function.get("registration_forwarder_target")
+    return None
+
+
+def _failure_may_register(functions, unit, helpers):
+    """Check selected helper bodies once per call graph node."""
+    pending = [(unit, name) for name in helpers]
+    seen = set()
+    registration_names = {
+        "wasm_runtime_register_natives",
+        "wasm_native_register_natives",
+        "wasm_runtime_register_natives_raw",
+        "wasm_native_register_natives_raw",
+        "wasm_runtime_full_init",
+        "<indirect>",
+    }
+    while pending:
+        scope, name = pending.pop()
+        if name in registration_names:
+            return True
+        key = scope["source"], name
+        if key in seen:
+            continue
+        seen.add(key)
+        owner, helper = _lookup(functions, scope, name)
+        if helper:
+            pending.extend((owner, callee) for callee in helper.get("called_functions", []))
+        elif functions.get((scope["source"], name)) or functions.get((None, name)):
+            return True
+    return False
+
+
+def _features(units, findings):
+    features = {}
+    unknown = [unit["source"] for unit in units if unit.get("feature_macros_lost")]
+    if unknown:
+        features["preprocessed"] = unknown
+        features["unknown"] = True
+    for macro, name in (
+        ("REF_TYPES", "reference_types"),
+        ("GC", "gc"),
+        ("STRINGREF", "stringref"),
+        ("MEMORY64", "memory64"),
+    ):
+        values = {
+            v
+            for u in units
+            for k, v in u["feature_macros"].items()
+            if k in ("WASM_ENABLE_" + macro, "WAMR_BUILD_" + macro)
+        }
+        if len(values) > 1 or not values <= {0, 1}:
+            features["unknown"] = True
+            findings.append(
+                finding(
+                    "unverified",
+                    "FEATURE_CONFIG",
+                    f"unresolved or conflicting native settings for {macro}",
+                )
+            )
+        features[name] = values == {1}
+    return features
+
+
+def _index(units, collection, key):
+    """Keep file-local symbols separate from external definitions."""
+    index = defaultdict(list)
+    for unit in units:
+        for item in unit[collection]:
+            if item.get("defined", True):
+                scope = unit["source"] if item.get("internal") else None
+                index[scope, item[key]].append((unit, item))
+    return index
+
+
+def _lookup(index, unit, name):
+    matches = index.get((unit["source"], name)) or index.get((None, name), [])
+    return matches[0] if len(matches) == 1 else (None, None)
+
+
+def _changes_pointee(unit, declared, owner, observed):
+    """Check that a helper recovers the caller's type after a void pointer conversion."""
+    if not declared:
+        return False
+    if declared["kind"] != observed.get("kind"):
+        return True
+    if declared["kind"] == "record":
+
+        def definition(scope, typ):
+            return source_position(scope, typ["record"].rsplit(":", 1)[0])
+
+        if definition(unit, declared) != definition(owner, observed):
+            return True
+    # The same header can describe different layouts under different flags.
+    return type_shape(dict(declared, const=False), unit) != type_shape(
+        dict(observed, const=False), owner
+    )
+
+
+def _helper_calls(functions, unit, function):
+    """Yield direct calls whose callee and parameter positions are known."""
+    for call in function.get("memory_evidence", []):
+        if call.get("kind") != "helper_call":
+            continue
+        owner, helper = _lookup(functions, unit, call["function"])
+        if not helper or (call["internal"] and owner["source"] != unit["source"]):
+            continue
+        arguments = call["arguments"]
+        if len(arguments) == len(helper.get("params", [])):
+            yield owner, helper, arguments
+
+
+def _helper_reinterprets(functions, unit, function, index, declared):
+    """Follow one wrapper pointer through every directly mapped helper argument."""
+    pending = [(unit, function, index)]
+    seen = set()
+    while pending:
+        scope, caller, source = pending.pop()
+        for owner, helper, arguments in _helper_calls(functions, scope, caller):
+            # Evidence numbers parameters relative to the wrapper environment.
+            # Slot -1 is ordinary data in a helper with no environment.
+            for slot, argument in enumerate(arguments, start=-1):
+                key = id(helper), slot
+                if argument != source or key in seen:
+                    continue
+                seen.add(key)
+                # The definition can see a different layout of a shared
+                # header even when neither side contains an explicit cast.
+                target = helper["params"][slot + 1].get("pointee", {})
+                if (
+                    owner is not unit
+                    and declared.get("kind") == target.get("kind") == "record"
+                    and _changes_pointee(unit, declared, owner, target)
+                ):
+                    return True
+                for item in helper.get("memory_evidence", []):
+                    if (
+                        item.get("param") == slot
+                        and item.get("kind")
+                        in ("record_cast", "typed_reinterpretation", "unresolved_cast")
+                        and _changes_pointee(unit, declared, owner, item.get("native_type", {}))
+                    ):
+                        return True
+                pending.append((owner, helper, slot))
+    return False
+
+
+def _helper_memory(functions, unit, function):
+    """Transfer direct buffer checks and detect incompatible uses along helper chains."""
+    evidence = []
+    for item in function.get("memory_evidence", []):
+        if item.get("param") == -1:
+            continue  # Execution environment when bound as a WAMR wrapper.
+        if item.get("kind") == "record_cast":
+            valid = True
+            for call in item.get("helpers", []):
+                owner, helper = _lookup(functions, unit, call["function"])
+                if not helper or (call["internal"] and owner["source"] != unit["source"]):
+                    valid = False
+                    break
+                buffers = {
+                    e["param"]
+                    for e in helper.get("memory_evidence", [])
+                    if e.get("kind") == "buffer" and not e.get("pointee_uses")
+                }
+                if not set(call["positions"]) <= buffers:
+                    valid = False
+                    break
+            if not valid:
+                evidence.append({"kind": "unresolved_cast", "param": item["param"]})
+                continue
+        evidence.append(item)
+    for index, param in enumerate(function.get("params", [])[1:]):
+        marker = {"kind": "typed_reinterpretation", "param": index}
+        if (
+            param.get("pointee")
+            and marker not in evidence
+            and _helper_reinterprets(functions, unit, function, index, param["pointee"])
+        ):
+            evidence.append(marker)
+    for _, helper, arguments in _helper_calls(functions, unit, function):
+        for item in helper.get("memory_evidence", []):
+            if item.get("kind") != "buffer":
+                continue
+            pointer, length = item["param"] + 1, item["length_param"] + 1
+            if not 0 <= pointer < len(arguments) or not 0 <= length < len(arguments):
+                continue
+            pointer, length = arguments[pointer], arguments[length]
+            if pointer is None or length is None or pointer < 0 or length < 0:
+                continue
+            mapped = dict(item, param=pointer, length_param=length)
+            if mapped not in evidence:
+                evidence.append(mapped)
+    return dict(function, memory_evidence=evidence)
+
+
+def providers(units):
+    rows, findings, owners = [], [], {}
+    features = _features(units, findings)
+    tables = _index(units, "tables", "name")
+    getters = _index(units, "getters", "function")
+    functions = _index(units, "functions", "name")
+    modified = {name for u in units for name in u["dynamic_tables"]}
+    calls, escaped = _registrations(units, functions, tables, getters, findings)
+    registrations = []
+    sorted_extent = defaultdict(int)
+
+    def incomplete(call, code, message):
+        findings.append(finding("unverified", code, message, location=call["location"]))
+
+    for unit, call in calls:
+        source, name, module, count = unit, call["table"], call["module"], call["count"]
+        if call["getter"]:
+            source, getter = _lookup(getters, unit, call["getter"])
+            if not getter or getter["unresolved"]:
+                incomplete(call, "GETTER_UNRESOLVED", f"cannot resolve getter {call['getter']}")
+                continue
+            name = getter["table"]
+            module = module or getter["module"]
+            if count is None and call.get("count_getter") == call["getter"]:
+                count = getter["count"]
+        source, table = _lookup(tables, source, name)
+        # WAMR retains the original array and sorts each registered prefix
+        # in place. Even a later registration can change an earlier view.
+        if table:
+            limit = len(table["rows"]) if count is None or call["unresolved"] else count
+            sorted_extent[id(table)] = max(sorted_extent[id(table)], limit)
+        if call["unresolved"] or (call["conditional"] and not call["count_guard"]):
+            incomplete(call, "PROVIDER_DYNAMIC", "cannot determine registration at compile time")
+            continue
+        if not table or not module or count is None or not 0 <= count <= len(table["rows"]):
+            incomplete(
+                call, "PROVIDER_UNRESOLVED", f"cannot determine module, table or count for {name}"
+            )
+            continue
+        if (
+            table.get("dynamic")
+            or id(table) in escaped
+            or (not table["internal"] and name in modified)
+        ):
+            incomplete(call, "TABLE_DYNAMIC", f"table {name} is modified at runtime")
+            continue
+        if count:
+            registrations.append((unit, call, source, table, module, count))
+
+    for order, (unit, call, source, table, module, count) in enumerate(registrations):
+        name = table["name"]
+        active = table["rows"][:count]
+        names = {r["name"] for r in active}
+        if not all(names):
+            incomplete(call, "PROVIDER_ROW", f"unknown name in {name}")
+            continue
+        if len(names) != count:
+            incomplete(call, "DUPLICATE_PROVIDER", f"duplicate symbol in {name}")
+            continue
+        tail = table["rows"][count : sorted_extent[id(table)]]
+        largest = max(names)
+        if any(not r["name"] or r["name"] <= largest for r in tail):
+            incomplete(
+                call,
+                "TABLE_DYNAMIC",
+                f"sorting a larger registration can change the prefix of {name}",
+            )
+            continue
+        for symbol in active:
+            field = symbol["name"]
+            # Source order only determines precedence within one caller.
+            caller = unit["source"], call["caller"]
+            for lookup in (field, "_" + field):
+                if owners.setdefault((module, lookup), caller) != caller:
+                    incomplete(call, "PROVIDER_ORDER", f"ambiguous order for {module}.{lookup}")
+                    break
+            owner, fn = _lookup(functions, source, symbol["function"])
+            if fn:
+                fn = _helper_memory(functions, owner, fn)
+            rows.append(
+                dict(
+                    symbol,
+                    module=module,
+                    field=field,
+                    table=name,
+                    order=order,
+                    caller=caller,
+                    mode=call["mode"],
+                    features=features,
+                    function=fn,
+                    unit=owner,
+                    target=source["target"],
+                )
+            )
+    return rows, findings
+
+
+def resolve(imp, rows):
+    """WAMR tries the exact name then one underscore alias in each table, newest first."""
+    field = imp["field"]
+    matches = [
+        r
+        for r in rows
+        if r["module"] == imp["module"] and (field == r["field"] or field == "_" + r["field"])
+    ]
+    if len({r.get("caller") for r in matches}) > 1:
+        return None
+    return max(matches, key=lambda r: (r["order"], field == r["field"]), default=None)
