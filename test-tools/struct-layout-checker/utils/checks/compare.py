@@ -12,7 +12,7 @@ def _member_order(fields):
 
 
 def compare_record(guest, native, path="", *, guest_records=None, native_records=None,
-                   offset_fields=(), checked=None):
+                   offset_fields=(), incomplete_offsets=(), checked=None):
     """Compare nested fields and count a complete comparison even if it differs."""
     findings = []
     current_locations = {}
@@ -20,6 +20,7 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
     union_schema = False
     char_reported = set()
     offset_paths = {path + "." + field if path else field for field in offset_fields}
+    uncertain_paths = {path + "." + field if path else field for field in incomplete_offsets}
 
     def issue(status, code, path, expected=None, actual=None, message=None):
         findings.append(finding(status, code, message or
@@ -187,6 +188,9 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
             offset = native_path in offset_paths and gf["type"]["kind"] == "pointer"
             if not offset:
                 equal("LAYOUT_FIELD", child_path, name, nf["name"])
+            elif native_path in uncertain_paths:
+                issue("unverified", "LAYOUT_POINTER", child_path,
+                      message="No consistent full-width translation of the original embedded offset")
             if "bit_width" in gf or "bit_width" in nf:
                 if any(key not in f for f in (gf, nf)
                        for key in ("bit_width", "bit_mask", "bit_one")):

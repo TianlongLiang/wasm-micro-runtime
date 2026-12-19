@@ -28,6 +28,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
     std::vector<const CallExpr *> helperCalls;
     bool convertedReturn = false;
     std::vector<const CallExpr *> offsetCalls;
+    std::vector<const MemberExpr *> changedMembers;
     std::map<const ParmVarDecl *, std::vector<const CastExpr *>>
         typedConversions;
     std::map<const ValueDecl *, std::vector<const DeclRefExpr *>> references;
@@ -153,14 +154,16 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
 
     // Preserve all 32 offset bits through casts and unchanged local aliases.
     // strip()/resolve() deliberately discard casts and cannot prove this.
-    const ParmVarDecl *offsetParameter(const Expr *expr, unsigned depth = 0)
+    const Expr *offsetSource(const Expr *expr, unsigned depth = 0)
     {
         if (!expr || depth > 24 || !expr->getType()->isIntegerType()
             || ctx.getTypeSize(expr->getType()) < 32)
             return nullptr;
         expr = expr->IgnoreParens();
         if (auto *cast = dyn_cast<CastExpr>(expr))
-            return offsetParameter(cast->getSubExpr(), depth + 1);
+            return offsetSource(cast->getSubExpr(), depth + 1);
+        if (isa<MemberExpr>(expr))
+            return expr;
         auto *ref = dyn_cast<DeclRefExpr>(expr);
         if (!ref || modified.count(ref->getDecl())
             || escapedOrIncremented.count(ref->getDecl())
@@ -168,7 +171,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             return nullptr;
         if (auto *p = dyn_cast<ParmVarDecl>(ref->getDecl()))
             return ctx.getTypeSize(p->getType()) == 32 && !assignments.count(p)
-                       ? p
+                       ? ref
                        : nullptr;
         auto *local = dyn_cast<VarDecl>(ref->getDecl());
         auto it = aliases.find(ref->getDecl());
@@ -186,12 +189,44 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                 || outer[0].get<Stmt>() != function->getBody())
                 return nullptr;
         }
-        return offsetParameter(it->second, depth + 1);
+        return offsetSource(it->second, depth + 1);
+    }
+
+    void observeOffsetField(const Expr *expr, const char *use)
+    {
+        // Keep the complete path back to the wrapper parameter. Two
+        // parameters can share a type without sharing conversion evidence.
+        std::string path;
+        const RecordDecl *record = nullptr;
+        while (auto *member = dyn_cast_or_null<MemberExpr>(expr)) {
+            auto *field = dyn_cast<FieldDecl>(member->getMemberDecl());
+            if (!field)
+                break;
+            if (!field->getName().empty())
+                path =
+                    field->getNameAsString() + (path.empty() ? "" : "." + path);
+            record = field->getParent();
+            expr = resolve(member->getBase());
+        }
+        if (auto *op = dyn_cast_or_null<UnaryOperator>(expr))
+            if (op->getOpcode() == UO_Deref)
+                expr = resolve(op->getSubExpr());
+        auto *param = directParameter(expr);
+        if (record && param && param->getFunctionScopeIndex() > 0
+            && !assignments.count(param)) {
+            observations.push_back(llvm::json::Object{
+                { "record", recordId(ctx, record) },
+                { "offset_param", (int64_t)param->getFunctionScopeIndex() - 1 },
+                { "offset_field", path },
+                { "offset_use", use } });
+        }
     }
 
     // Also find parameters behind unsupported arithmetic or narrowing, so a
     // second, valid conversion cannot conceal an unexplained conversion.
-    std::set<const ParmVarDecl *> offsetSources(const Expr *argument)
+    std::set<const ParmVarDecl *> offsetSources(const Expr *argument,
+                                                const Expr *source,
+                                                bool validation)
     {
         std::set<const ParmVarDecl *> sources;
         std::set<const Stmt *> seen;
@@ -201,6 +236,13 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             pending.pop_back();
             if (!stmt || !seen.insert(stmt).second)
                 continue;
+            if (auto *member = dyn_cast<MemberExpr>(stmt)) {
+                if (member->getType()->isIntegerType())
+                    observeOffsetField(member, validation ? "validation"
+                                               : source == member
+                                                   ? "conversion"
+                                                   : "incomplete");
+            }
             if (auto *ref = dyn_cast<DeclRefExpr>(stmt)) {
                 if (auto *p = dyn_cast<ParmVarDecl>(ref->getDecl()))
                     sources.insert(p);
@@ -405,8 +447,11 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                 }
             }
         }
-        if (op->isAssignmentOp())
-            if (auto *d = dyn_cast_or_null<DeclRefExpr>(strip(op->getLHS()))) {
+        if (op->isAssignmentOp()) {
+            auto *lhs = strip(op->getLHS());
+            if (auto *member = dyn_cast<MemberExpr>(lhs))
+                changedMembers.push_back(member);
+            if (auto *d = dyn_cast<DeclRefExpr>(lhs)) {
                 assignments[d->getDecl()].push_back(op->getRHS());
                 if (op->getOpcode() != BO_Assign)
                     escapedOrIncremented.insert(d->getDecl());
@@ -417,6 +462,7 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                 else
                     aliases[d->getDecl()] = op->getRHS();
             }
+        }
         return true;
     }
     bool VisitDeclRefExpr(DeclRefExpr *ref)
@@ -435,12 +481,15 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             if (auto *p = directParameter(op->getSubExpr()))
                 ++handleUses[p];
         }
-        if (op->isIncrementDecrementOp() || op->getOpcode() == UO_AddrOf)
-            if (auto *d =
-                    dyn_cast_or_null<DeclRefExpr>(strip(op->getSubExpr()))) {
+        if (op->isIncrementDecrementOp() || op->getOpcode() == UO_AddrOf) {
+            auto *target = strip(op->getSubExpr());
+            if (auto *member = dyn_cast<MemberExpr>(target))
+                changedMembers.push_back(member);
+            if (auto *d = dyn_cast<DeclRefExpr>(target)) {
                 modified.insert(d->getDecl());
                 escapedOrIncremented.insert(d->getDecl());
             }
+        }
         return true;
     }
     bool VisitIfStmt(IfStmt *branch)
@@ -504,7 +553,8 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
         if (!callee)
             return true;
         auto name = callee->getNameAsString();
-        if (name == "wasm_runtime_addr_app_to_native")
+        if (name == "wasm_runtime_addr_app_to_native"
+            || name == "wasm_runtime_validate_app_addr")
             offsetCalls.push_back(call);
         if (name.compare(0, 13, "wasm_runtime_") != 0)
             helperCalls.push_back(call);
@@ -512,37 +562,6 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             if (auto *p = directParameter(lastArg(call))) {
                 ++handleUses[p];
                 convertedOrDiscarded.insert(p);
-            }
-        }
-        if (name == "wasm_runtime_addr_app_to_native"
-            || name == "wasm_runtime_validate_app_addr") {
-            auto *expr = resolve(lastArg(
-                call, name == "wasm_runtime_validate_app_addr" ? 2 : 1));
-            // Keep the complete path back to the wrapper parameter. Two
-            // parameters can share a type without sharing conversion evidence.
-            std::string path;
-            const RecordDecl *record = nullptr;
-            while (auto *member = dyn_cast_or_null<MemberExpr>(expr)) {
-                auto *field = dyn_cast<FieldDecl>(member->getMemberDecl());
-                if (!field)
-                    break;
-                if (!field->getName().empty())
-                    path = field->getNameAsString()
-                           + (path.empty() ? "" : "." + path);
-                record = field->getParent();
-                expr = resolve(member->getBase());
-            }
-            if (auto *op = dyn_cast_or_null<UnaryOperator>(expr))
-                if (op->getOpcode() == UO_Deref)
-                    expr = resolve(op->getSubExpr());
-            auto *param = directParameter(expr);
-            if (record && param && param->getFunctionScopeIndex() > 0
-                && !assignments.count(param)) {
-                observations.push_back(llvm::json::Object{
-                    { "record", recordId(ctx, record) },
-                    { "offset_param",
-                      (int64_t)param->getFunctionScopeIndex() - 1 },
-                    { "offset_field", path } });
             }
         }
         if (name != "wasm_runtime_validate_native_addr"
@@ -585,10 +604,18 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
             TraverseStmt(function->getBody());
         std::map<const ParmVarDecl *, QualType> offsetTypes;
         std::set<const ParmVarDecl *> invalidOffsets;
+        if (!offsetCalls.empty())
+            for (auto *member : changedMembers)
+                observeOffsetField(member, "write");
         for (auto *call : offsetCalls) {
-            auto *argument = lastArg(call);
-            auto sources = offsetSources(argument);
-            auto *p = offsetParameter(argument);
+            bool validation = call->getDirectCallee()->getName()
+                              == "wasm_runtime_validate_app_addr";
+            auto *argument = lastArg(call, validation ? 2 : 1);
+            auto *origin = offsetSource(argument);
+            auto sources = offsetSources(argument, origin, validation);
+            if (validation)
+                continue;
+            auto *p = directParameter(origin);
             QualType pointer;
             bool valid = p && retainedOffset(call, pointer);
             for (auto *source : sources) {

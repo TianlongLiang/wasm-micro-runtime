@@ -128,11 +128,17 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
                 "Record declaration unavailable or ambiguous")
             return
         # Accept a guest pointer as an offset only where this wrapper translates it.
-        offsets = {e["offset_field"] for e in evidence
-                   if e.get("offset_param") == index and e["record"] == native_record["id"]}
+        uses = {}
+        for item in evidence:
+            if item.get("offset_param") == index and item["record"] == native_record["id"]:
+                uses.setdefault(item["offset_field"], set()).add(item.get("offset_use"))
+        offsets = {name for name, kinds in uses.items() if kinds != {"write"}}
+        incomplete = {name for name in offsets
+                      if "conversion" not in uses[name] or uses[name] & {"write", "incomplete"}}
         findings.extend(compare_record(guest_record, native_record, path,
                                        native_records=native_records, guest_records=guest_records,
-                                       offset_fields=offsets, checked=checked))
+                                       offset_fields=offsets, incomplete_offsets=incomplete,
+                                       checked=checked))
 
     result = (guest_function or {}).get("result", {})
     if result.get("kind") == "pointer":

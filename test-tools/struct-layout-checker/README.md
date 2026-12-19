@@ -226,6 +226,8 @@ Enum comparisons first match exact names. For separately named definitions, each
 
 Embedded address evidence is scoped to the wrapper parameter and the full member path, including named nested unions. Converting `a->first.ptr` cannot establish a conversion for `a->second.ptr`, another argument with the same type or an unrelated local.
 
+An embedded offset needs an observed full-width translation of the original member. Range validation alone, a narrowed intermediate, an ambiguous assignment or a write to the field leaves `LAYOUT_POINTER` unverified. Validation followed by a consistent full-width translation is supported.
+
 A union member can represent a guest pointer as an unsigned 32-bit native offset when the wrapper explicitly converts that member. Active member selection remains unchecked.
 
 For anonymous unions the compiler measures each promoted member through its enclosing record, including offsets, sizes and alignment for addressable members. Members of one union must overlap. The checker also compares nested layouts, following fields and total size. Missing group evidence or inconsistent promoted offsets leave the record unverified.

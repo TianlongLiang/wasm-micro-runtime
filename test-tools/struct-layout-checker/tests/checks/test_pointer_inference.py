@@ -111,7 +111,8 @@ def test_field_order_and_width_alone_do_not_infer_offsets():
                                'type': {'kind': 'pointer', 'size': 4}}
     assert memory(reg, guest, native, gr)[0]
     reg['function']['memory_evidence'] = [
-        {'record': 'host:1', 'offset_param': 0, 'offset_field': 'buf_offset'}
+        {'record': 'host:1', 'offset_param': 0, 'offset_field': 'buf_offset',
+         'offset_use': 'conversion'}
     ]
     assert memory(reg, guest, native, gr)[0] == []
 
@@ -717,3 +718,55 @@ def test_raw_offset_erasure_or_unexplained_conversion_stays_unverified(tmp_path,
     facts = extract(tmp_path, BODY + "typedef struct {unsigned other;} Other; extern int consume(void *);"
                     + "int wrapper(void *env,unsigned offset) {"+body+"}")
     assert not any(e.get("kind") == "offset" for e in fn(facts, "wrapper")["memory_evidence"])
+
+
+@pytest.mark.parametrize("body", [
+    "return !!wasm_runtime_addr_app_to_native(env, (unsigned char)p->ptr);",
+    "unsigned short off = p->ptr; return !!wasm_runtime_addr_app_to_native(env, off);",
+    "unsigned off; if (p->ptr) off = p->ptr; return !!wasm_runtime_addr_app_to_native(env, off);",
+    "return wasm_runtime_validate_app_addr(env, p->ptr, 1);",
+    "p->ptr=0; return !!wasm_runtime_addr_app_to_native(env, p->ptr);",
+    "p->ptr++; return !!wasm_runtime_addr_app_to_native(env, p->ptr);",
+    "unsigned *alias=&p->ptr; *alias=1; return !!wasm_runtime_addr_app_to_native(env,p->ptr);",
+    "wasm_runtime_validate_app_addr(env, p->ptr, 1); "
+    "return !!wasm_runtime_addr_app_to_native(env, (unsigned char)p->ptr);",
+    "wasm_runtime_addr_app_to_native(env, p->ptr); "
+    "return !!wasm_runtime_addr_app_to_native(env, (unsigned char)p->ptr);",
+])
+def test_incomplete_embedded_offset_cannot_prove_conversion(tmp_path, body):
+    facts = extract(tmp_path, BODY + """
+extern int wasm_runtime_validate_app_addr(void *, unsigned, unsigned);
+struct IO { unsigned ptr; };
+int io(wasm_exec_env_t env, struct IO *p) { BODY }
+""".replace("BODY", body))
+    wrapper = fn(facts, "io")
+    native = {r["id"]: r for r in facts["records"]}
+    guest = copy.deepcopy(native)
+    root = next(r for r in guest.values() if r["name"] == "IO")
+    root["fields"][0]["type"] = {"kind": "pointer", "size": 4}
+    reg = {"function": wrapper, "signature": "(*)i"}
+    declaration = {"params": copy.deepcopy(wrapper["params"][1:])}
+    issues, _ = memory(reg, declaration, native, guest)
+    assert any(f["status"] == "unverified" and f["path"] == "param[0].ptr" for f in issues)
+
+
+def test_checked_full_width_embedded_offset_keeps_layout_coverage(tmp_path):
+    facts = extract(tmp_path, BODY + """
+extern int wasm_runtime_validate_app_addr(void *, unsigned, unsigned);
+struct IO { unsigned ptr; };
+int io(wasm_exec_env_t env, struct IO *p) {
+    unsigned off = p->ptr;
+    if (!wasm_runtime_validate_app_addr(env, off, 1))
+        return -1;
+    return !!wasm_runtime_addr_app_to_native(env, off);
+}
+""")
+    wrapper = fn(facts, "io")
+    native = {r["id"]: r for r in facts["records"]}
+    guest = copy.deepcopy(native)
+    root = next(r for r in guest.values() if r["name"] == "IO")
+    root["fields"][0]["type"] = {"kind": "pointer", "size": 4}
+    reg = {"function": wrapper, "signature": "(*)i"}
+    declaration = {"params": copy.deepcopy(wrapper["params"][1:])}
+    issues, records = memory(reg, declaration, native, guest)
+    assert not issues and len(records) == 1
