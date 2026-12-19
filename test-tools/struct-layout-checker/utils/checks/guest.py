@@ -46,6 +46,17 @@ def find_candidates(imp, units, provider=None):
                 direct.append((_normalize(fn, unit), unit))
             elif builtin and fn.get("system_declaration") and fn["name"] == imp["field"]:
                 system.append((_normalize(fn, unit), unit))
+    # A facade establishes a memory type only when every observed raw-import
+    # use is the direct call inside a recognized facade. An escaped raw import
+    # or another caller can supply a different representation through i32.
+    if wrappers:
+        for unit in units:
+            facades = {fn["name"] for fn in unit["functions"]
+                       if "forwarding_import" in fn and matches(fn["forwarding_import"])}
+            for use in unit.get("import_uses", []):
+                if matches(use) and (not use["direct"] or use["caller"] not in facades):
+                    return [(dict(fn, facade_bypassed=True), owner)
+                            for fn, owner in direct or system]
     return wrappers or direct or system
 
 

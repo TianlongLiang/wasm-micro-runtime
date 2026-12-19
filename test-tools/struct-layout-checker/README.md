@@ -138,6 +138,8 @@ Each inferred pointer conversion must reach a typed use. A null comparison or `s
 
 A retained conversion to a scalar pointer supplies the native pointee type. The checker compares category, size, alignment, signedness and applicable enum values, using actual compiler measurements for `ccac`. An ambiguous byte cast alone supplies no wider type. A byte length cannot override a wider typed access.
 
+A typed facade describes a raw import only when every observed reference to that import is a direct call inside a recognized forwarding function. A direct bypass or an escaped function pointer leaves an erased pointer unverified. This conservative check includes callers in selected sources even when linking might discard them.
+
 A wrapper can take a `void *` or byte pointer and cast it to a single record type. The checker follows explicit casts, implicit `void *` conversions in local initializers and typed call arguments, and one unchanged local. It then measures the record. A separate definition triggers `PRIVATE_RECORD_COPY`, a nonfatal warning. Waiving the warning leaves every layout check active. Conflicting casts, reassigned aliases and unexplained pointer uses remain unverified. A conversion back to `void *`, to a different pointee or to an integer invalidates the cast evidence. A validation helper that also reads the pointee cannot justify an independent cast. A typed guest facade may supply a trailing 32-bit `sizeof` argument for its final pointee when it has a complete, fixed-size object type.
 
 The checker recognizes direct typed forwarding calls, including float and

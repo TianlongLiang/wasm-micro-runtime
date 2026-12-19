@@ -485,6 +485,10 @@ Each inferred pointer conversion must reach a typed use. A null comparison or `s
 
 Bitfield measurements place the record’s required padding before the leading marker. The payload therefore covers exactly the object bytes even when alignment exceeds 64 bytes.
 
+#### Calls bypassing a facade
+
+A typed facade describes a raw import only when every observed reference to that import is a direct call inside a recognized forwarding function. A direct bypass or an escaped function pointer leaves an erased pointer unverified. This conservative check includes callers in selected sources even when linking might discard them.
+
 ### Pipeline integration, updated
 
 1. **Guest database.** Configure the release guest tree with `CMAKE_EXPORT_COMPILE_COMMANDS=ON`. No side build is needed. Keep the outputs of the extra configure in its own build directory. A guest SDK configure can also regenerate ignored files inside its source tree, so run it in CI and not in a developer's tree.

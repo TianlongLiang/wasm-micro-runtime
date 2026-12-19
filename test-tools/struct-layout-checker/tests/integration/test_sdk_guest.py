@@ -161,3 +161,139 @@ int run(void) { Data *p = calloc(1, sizeof(Data)); return send(p); }
     assert result["coverage"]["records_checked"] == 1
     imp = next(i for i in result["imports"] if i["field"] == "calloc")
     assert imp["status"] == "skipped"
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "return raw((unsigned)&value);",
+        "typed((Payload *)&value); return raw((unsigned)&value);",
+        "int (*callback)(unsigned)=raw; return callback((unsigned)&value);",
+        "int (*callback)(unsigned)=&raw; return callback((unsigned)&value);",
+    ],
+)
+def test_raw_import_bypass_cannot_borrow_a_typed_facade(tmp_path, use):
+    from utils.checks.guest import find_candidates
+
+    source = """
+typedef struct {unsigned a,b;} Payload;
+__attribute__((import_module("env"),import_name("read"))) extern int raw(unsigned);
+static inline int typed(Payload *p) {return raw((unsigned)p);}
+int run(void) {unsigned value=7; USE}
+"""
+    facts = extract(tmp_path, source.replace("USE", use), mode="guest", flags=("--target=wasm32",))
+    candidates = find_candidates({"module": "env", "field": "read"}, [facts])
+    assert candidates
+    assert all(fn["name"] == "raw" and fn.get("raw_import") for fn, unit in candidates)
+
+
+def test_global_raw_import_callback_cannot_borrow_facade(tmp_path):
+    from utils.checks.guest import find_candidates
+
+    facts = extract(
+        tmp_path,
+        """
+typedef struct {unsigned a,b;} Payload;
+__attribute__((import_module("env"),import_name("read"))) extern int raw(unsigned);
+static inline int typed(Payload *p) {return raw((unsigned)p);}
+int (*callback)(unsigned)=raw;
+int run(void) {unsigned value=7; return callback((unsigned)&value);}
+""",
+        mode="guest",
+        flags=("--target=wasm32",),
+    )
+    assert find_candidates({"module": "env", "field": "read"}, [facts])[0][0]["name"] == "raw"
+
+
+def test_typed_facade_survives_unrelated_scalar_import(tmp_path):
+    from utils.checks.guest import find_candidates
+
+    facts = extract(
+        tmp_path,
+        """
+typedef struct {unsigned a,b;} Payload;
+__attribute__((import_module("env"),import_name("read"))) extern int raw(unsigned);
+__attribute__((import_module("env"),import_name("scalar"))) extern int scalar(unsigned);
+static inline int typed(Payload *p) {return raw((unsigned)p);}
+int run(void) {Payload p={0}; return typed(&p)+scalar(1);}
+""",
+        mode="guest",
+        flags=("--target=wasm32",),
+    )
+    assert find_candidates({"module": "env", "field": "read"}, [facts])[0][0]["name"] == "typed"
+    assert find_candidates({"module": "env", "field": "scalar"}, [facts])[0][0]["name"] == "scalar"
+
+
+def test_raw_bypass_in_another_guest_unit_is_incomplete(tmp_path):
+    from utils.checks.guest import find_candidates
+
+    declaration = (
+        '__attribute__((import_module("env"),import_name("read"))) extern int raw(unsigned);'
+    )
+    a = tmp_path / "a"
+    a.mkdir()
+    b = tmp_path / "b"
+    b.mkdir()
+    facade = extract(
+        a,
+        "typedef struct {unsigned a,b;} Payload;"
+        + declaration
+        + "static inline int typed(Payload*p){return raw((unsigned)p);}"
+        "int app(void){Payload p={0};return typed(&p);}",
+        mode="guest",
+        flags=("--target=wasm32",),
+    )
+    bypass = extract(
+        b,
+        declaration + "int other(void){unsigned p=0;return raw((unsigned)&p);}",
+        mode="guest",
+        flags=("--target=wasm32",),
+    )
+    assert all(
+        fn["name"] == "raw"
+        for fn, _ in find_candidates({"module": "env", "field": "read"}, [facade, bypass])
+    )
+
+
+def test_ordinary_typed_import_declaration_remains_available(tmp_path):
+    from utils.checks.guest import find_candidates
+
+    facts = extract(
+        tmp_path,
+        "typedef struct {unsigned a,b;} Payload;"
+        '__attribute__((import_module("env"),import_name("read"))) extern int read(Payload*);'
+        "int run(void){Payload p={0};return read(&p);}",
+        mode="guest",
+        flags=("--target=wasm32",),
+    )
+    fn, _ = find_candidates({"module": "env", "field": "read"}, [facts])[0]
+    assert fn["params"][0]["pointee"]["kind"] == "record"
+
+
+def test_linked_raw_bypass_cannot_verify_an_unused_facade(tmp_path):
+    from .cli_helpers import build_native, invoke
+
+    source = tmp_path / "guest.c"
+    source.write_text("""
+typedef struct {unsigned a,b;} Payload;
+__attribute__((import_module("env"),import_name("read"))) extern int raw(unsigned);
+static inline int typed(Payload*p){return raw((unsigned)p);}
+int run(void){unsigned value=7;return raw((unsigned)&value);}
+""")
+    (tmp_path / "native.c").write_text("""
+typedef void *wasm_exec_env_t;
+typedef struct {unsigned a,b;} Payload;
+typedef struct NativeSymbol {const char *symbol;void *func_ptr;const char *signature;void *attachment;} NativeSymbol;
+int read_native(wasm_exec_env_t env,Payload *p){return p->b;}
+static NativeSymbol symbols[]={{"read",read_native,"(*)i",0}};
+extern int wasm_runtime_register_natives(const char*,NativeSymbol*,unsigned);
+void install(void){wasm_runtime_register_natives("env",symbols,1);}
+""")
+    build_guest(source, tmp_path, "wasm32")
+    build_native(tmp_path, compiler="clang")
+    report = invoke(tmp_path)
+    assert report["exit_code"] == 2
+    assert not report["imports"][0]["records"]
+    assert any(
+        f["code"] == "MEMORY_ROLE" and "bypasses" in f["message"] for f in report["findings"]
+    )

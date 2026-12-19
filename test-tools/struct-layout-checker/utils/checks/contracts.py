@@ -166,7 +166,8 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
         if (guest_function.get("raw_import") and code in ("*", "$") and nk == "pointer"
                 and gk == "int" and gt.get("size") == 4):
             add("unverified", "MEMORY_ROLE", path,
-                "Raw i32 import has no typed facade for this pointer")
+                "Raw import bypasses the recognized typed facades" if guest_function.get("facade_bypassed")
+                else "Raw i32 import has no typed facade for this pointer")
             continue
         # A registration converting an i32 offset into a data pointer requires
         # the guest declaration to establish a pointer role too.

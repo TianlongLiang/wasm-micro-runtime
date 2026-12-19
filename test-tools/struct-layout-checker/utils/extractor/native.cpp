@@ -97,7 +97,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
     std::set<std::string> dynamicGetters;
     std::set<std::string> externalTables;
     std::set<const ValueDecl *> unstable;
-    llvm::json::Array tables, calls, getters;
+    llvm::json::Array tables, calls, getters, importUses;
     const FunctionDecl *caller = nullptr;
     std::map<const ValueDecl *, const Expr *> aliases;
     std::map<const ValueDecl *, std::string> getterAliases;
@@ -1057,6 +1057,44 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         observeGetterCount(r->getRetValue());
         return true;
     }
+    bool VisitDeclRefExpr(DeclRefExpr *ref)
+    {
+        auto *function = dyn_cast<FunctionDecl>(ref->getDecl());
+        if (!function || function->hasBody())
+            return true;
+        auto *module = function->getAttr<WebAssemblyImportModuleAttr>();
+        auto *field = function->getAttr<WebAssemblyImportNameAttr>();
+        if (!module && !field)
+            return true;
+        const Expr *value = ref;
+        bool direct = false;
+        for (unsigned depth = 0; depth < 12; ++depth) {
+            auto parents = ctx.getParents(*value);
+            if (parents.size() != 1)
+                break;
+            if (auto *paren = parents[0].get<ParenExpr>())
+                value = paren;
+            else if (auto *cast = parents[0].get<ImplicitCastExpr>()) {
+                if (cast->getCastKind() != CK_FunctionToPointerDecay)
+                    break;
+                value = cast;
+            }
+            else {
+                auto *call = parents[0].get<CallExpr>();
+                direct = call && call->getCallee() == value
+                         && call->getDirectCallee() == function;
+                break;
+            }
+        }
+        importUses.push_back(llvm::json::Object{
+            { "module", module ? module->getImportModule().str() : "env" },
+            { "field", field ? field->getImportName().str()
+                             : function->getNameAsString() },
+            { "caller", caller ? caller->getNameAsString() : "" },
+            { "direct", direct },
+            { "location", location(ctx, ref->getLocation()) } });
+        return true;
+    }
     bool VisitCallExpr(CallExpr *c)
     {
         auto *f = c->getDirectCallee();
@@ -1196,6 +1234,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                         "table storage is modified or passed to an unanalyzed "
                         "function";
                 }
+        out["import_uses"] = std::move(importUses);
         out["functions"] = std::move(fs);
         out["records"] = std::move(rs);
         out["tables"] = std::move(tables);
