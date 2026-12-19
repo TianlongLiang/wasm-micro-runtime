@@ -58,6 +58,8 @@ Pass `--waivers FILE` to review intentional unverified findings or warnings. Mat
 [{"import":"msg.demo_msg_post","code":"LAYOUT_POINTER","path":"param[0].data","reason":"The receiver reads the guest address unchanged"}]
 ```
 
+When either name contains a dot, specify the import as an object, for example `"import": {"module": "demo.port", "field": "read"}`. A string containing multiple dots is ambiguous and is rejected. Duplicate JSON keys are rejected as well.
+
 Accepted findings retain their original status and reason in the JSON `waived` array and appear as `WAIVED` in text. An import accepted only by waiver has status `waived`. Confirmed mismatches and findings without an import remain active. Malformed, duplicate and unused entries cause an incomplete result. Exit 1 still wins if a mismatch is present.
 
 ### CMake integration

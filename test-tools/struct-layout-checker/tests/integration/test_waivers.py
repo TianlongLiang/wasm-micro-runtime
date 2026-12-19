@@ -103,3 +103,49 @@ void install(void) { wasm_runtime_register_natives("sensor", symbols, 1); }
     assert changed["exit_code"] == 1
     assert [f["code"] for f in changed["findings"]] == ["LAYOUT_TYPE"]
     assert changed["waived"][0]["code"] == "PRIVATE_RECORD_COPY"
+
+
+def _dotted_report(module, field):
+    from utils.report import finding, summarize
+
+    imp = {"module": module, "field": field}
+    issue = finding("unverified", "MEMORY_ROLE", "unknown", "param[0]", **imp)
+    return summarize([issue], {"unverified": 1}, imports=[dict(imp, status="unverified")])
+
+
+def test_waivers_keep_module_and_field_boundaries_across_apps(tmp_path):
+    from utils.report import summarize
+    from utils.waivers import apply_waivers
+
+    path = tmp_path / "waivers.json"
+    rule = {"import": "demo.port.read", "code": "MEMORY_ROLE",
+            "path": "param[0]", "reason": "reviewed in one module"}
+    path.write_text(json.dumps([rule]))
+    modules = [_dotted_report("demo.port", "read"), _dotted_report("demo", "port.read")]
+    result = summarize([], {}, modules=modules)
+    apply_waivers(result, path)
+    assert result["exit_code"] == 2
+    assert result["findings"][0]["code"] == "WAIVER_INVALID"
+    assert all(not m["waived"] for m in modules)
+
+    path.write_text(json.dumps([dict(rule, **{"import": {"module": "demo.port", "field": "read"}})]))
+    result = summarize([], {}, modules=modules)
+    apply_waivers(result, path)
+    assert [m["exit_code"] for m in modules] == [0, 2]
+    assert [m["imports"][0]["status"] for m in modules] == ["waived", "unverified"]
+
+
+@pytest.mark.parametrize("invalid", [
+    '[{"import":"a.x","import":"b.x","code":"MEMORY_ROLE","path":"param[0]","reason":"x"}]',
+    "[" * 10000 + "]" * 10000,
+], ids=["duplicate-key", "too-deep"])
+def test_ambiguous_or_deep_waiver_input_is_rejected(tmp_path, invalid):
+    from utils.waivers import apply_waivers
+
+    path = tmp_path / "waivers.json"
+    path.write_text(invalid)
+    report = _dotted_report("b", "x")
+    apply_waivers(report, path)
+    assert report["exit_code"] == 2
+    assert not report["waived"]
+    assert any(f["code"] == "WAIVER_INVALID" for f in report["findings"])

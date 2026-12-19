@@ -5,17 +5,34 @@ from pathlib import Path
 from .report import exit_code, finding, status
 
 
+def _unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key in waiver JSON")
+    return obj
+
+
+def _identity(value, number):
+    if isinstance(value, str) and value.count(".") == 1:
+        return tuple(value.split("."))
+    if (isinstance(value, dict) and set(value) == {"module", "field"}
+            and all(isinstance(part, str) for part in value.values())):
+        return value["module"], value["field"]
+    raise ValueError(f"invalid waiver {number}: use module.field or an import object "
+                     "with separate module and field names")
+
+
 def _rules(path):
-    entries = json.loads(Path(path).read_text())
+    entries = json.loads(Path(path).read_text(), object_pairs_hook=_unique_keys)
     if not isinstance(entries, list):
         raise ValueError("waivers must be a JSON array")
     rules = {}
     for number, entry in enumerate(entries, 1):
         if (not isinstance(entry, dict) or set(entry) != {"import", "code", "path", "reason"}
-                or not all(isinstance(v, str) for v in entry.values())
-                or not all(entry[k].strip() for k in ("import", "code", "reason"))):
+                or not all(isinstance(entry[k], str) for k in ("code", "path", "reason"))
+                or not all(entry[k].strip() for k in ("code", "reason"))):
             raise ValueError(f"invalid waiver {number}: expected import, code, path and reason")
-        key = entry["import"], entry["code"], entry["path"]
+        key = _identity(entry["import"], number), entry["code"], entry["path"]
         if key in rules:
             raise ValueError(f"duplicate waiver {number} for {key}")
         rules[key] = entry["reason"]
@@ -27,14 +44,14 @@ def apply_waivers(result, path):
     reports = result.get("modules", [result])
     try:
         rules = _rules(path)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         rules = {}
         result["findings"].append(finding("unverified", "WAIVER_INVALID", str(exc)))
     used = set()
     for report in reports:
         active, waived = [], []
         for item in report["findings"]:
-            name = f"{item.get('module', '')}.{item.get('field', '')}"
+            name = item.get("module"), item.get("field")
             key = name, item["code"], item["path"]
             if (item["status"] in ("unverified", "warning") and key in rules
                     and "module" in item and "field" in item):
@@ -56,9 +73,9 @@ def apply_waivers(result, path):
             if "unverified" in coverage:
                 for state in ("unverified", "waived"):
                     coverage[state] = sum(i["status"] == state for i in report["imports"])
-    for name, code, field_path in sorted(rules.keys() - used):
+    for (module, field), code, field_path in sorted(rules.keys() - used):
         result["findings"].append(finding("unverified", "WAIVER_UNUSED",
-                                              f"no eligible finding for {name} {code}", field_path))
+                                         f"no eligible finding for {module}.{field} {code}", field_path))
     for report in reports:
         report["exit_code"] = exit_code(report["findings"])
     if "modules" in result:
