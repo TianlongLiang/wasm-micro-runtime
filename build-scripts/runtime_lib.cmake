@@ -378,3 +378,34 @@ set (source_all
 )
 
 set (WAMR_RUNTIME_LIB_SOURCE ${source_all})
+
+# Run after compilation databases and generated headers exist. Both targets
+# fail on either nonzero checker status. A mismatch (1) takes precedence
+# over incomplete evidence (2), including in a mixed report.
+option (WAMR_CHECK_STRUCT_LAYOUT "Enable build-time API and layout checks" OFF)
+if (WAMR_CHECK_STRUCT_LAYOUT)
+  set (CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  find_package (Python3 REQUIRED COMPONENTS Interpreter)
+  set (wamr_check_args lint)
+  if (WAMR_API_WASM)
+    set (wamr_guest_args --wasm "${WAMR_API_WASM}")
+    if (WAMR_API_GUEST_DB)
+      list (APPEND wamr_guest_args --guest-db "${WAMR_API_GUEST_DB}")
+    endif ()
+    set (wamr_check_args check ${wamr_guest_args})
+    if (WAMR_API_LAYOUT_SOURCE)
+      get_filename_component (wamr_layout_source "${WAMR_API_LAYOUT_SOURCE}" ABSOLUTE)
+      add_custom_target (check_wamr_layout
+        COMMAND "${Python3_EXECUTABLE}" "${WAMR_ROOT_DIR}/test-tools/struct-layout-checker/main.py"
+                layout ${wamr_guest_args} --native-db "${CMAKE_BINARY_DIR}"
+                --native-source "${wamr_layout_source}" ${WAMR_API_ARGS} ${WAMR_API_LAYOUT_ARGS}
+        DEPENDS ${WAMR_API_DEPENDS} ${WAMR_API_WASM}
+        VERBATIM)
+    endif ()
+  endif ()
+  add_custom_target (check_wamr_api
+    COMMAND "${Python3_EXECUTABLE}" "${WAMR_ROOT_DIR}/test-tools/struct-layout-checker/main.py"
+            ${wamr_check_args} --native-db "${CMAKE_BINARY_DIR}" ${WAMR_API_ARGS} ${WAMR_API_CHECK_ARGS}
+    DEPENDS ${WAMR_API_DEPENDS} ${WAMR_API_WASM}
+    VERBATIM)
+endif ()
