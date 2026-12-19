@@ -1,6 +1,6 @@
 # WAMR C import and layout checker
 
-See the [build pipeline](#build-pipeline), [scans 10–12](#sequential-scans-10-to-12) and the [consolidated enhancement proposals](#potential-enhancements).
+See the [build pipeline](#build-pipeline), [scans 13–15](#sequential-scans-13-to-15) and the [consolidated enhancement proposals](#potential-enhancements).
 
 A C pointer passed to a wasm32 import appears as an `i32` in the linked module. That type tells the host nothing about the fields behind the pointer. The [checker](test-tools/struct-layout-checker/README.md) matches a linked wasm32 module to its C declarations and WAMR registrations, then asks the guest and native compilers to measure the records passed through those pointers.
 
@@ -404,7 +404,7 @@ typedef struct {
 
 The record gives `LAYOUT_UNSUPPORTED` "Promoted anonymous union members need independent union layout evidence". On the firmware, the records of two imports contain anonymous unions.
 
-**Implemented.** For anonymous unions the compiler measures each promoted member through its enclosing record, including offsets, sizes and alignment for addressable members. Members of one union must overlap. The checker also compares nested layouts, following fields and total size. Missing group evidence or inconsistent promoted offsets leave the record unverified.
+**Implemented.** For anonymous unions the compiler measures each promoted member through its enclosing record, including offsets, sizes and alignment for addressable members. Direct alternatives start together. Fields inside a struct alternative keep their individual offsets. The checker also compares nested layouts, following fields and total size. Missing group evidence or inconsistent starting offsets leave the record unverified.
 
 #### C6. A facade that passes the size of a scalar pointee
 
@@ -599,6 +599,42 @@ python3 test-tools/struct-layout-checker/main.py check \
 
 The extra comparison applies when both selected C types are enums at the same parameter or result position. It uses the field comparison rules for renamed prefixes. A proven value change gives exit 1. Equal value sets with names that cannot be paired give exit 2. Ordinary integers and mixed enum/integer pairs retain their standard ABI checks. The JSON import lists compared paths in `scalar_enums`. Each app reports their count in `coverage.scalar_enums_checked`.
 
+### Sequential scans 13 to 15
+
+Three fresh reviewers examined the same clean revision, `516d5668`, one after another. Each covered the CLI, compilation databases, compiler replay, C and Wasm extraction, registration, ABI checks, shared memory and layout comparisons, reports, waivers, samples, CMake and CI. Rounds 13 and 15 independently exposed different problems in anonymous aggregate handling.
+
+| Round | Reproduction | Current behavior |
+| --- | --- | --- |
+| 13 | Reversing two anonymous unions inside a named union changed their traversal numbers. All four fields had the same names, types and offsets on both sides, yet the checker reported four membership mismatches. | The [comparison](test-tools/struct-layout-checker/utils/checks/compare.py) identifies each union and alternative by the names of the fields it contains. Reordering equivalent alternatives passes. Moving a field between groups remains a mismatch. JSON identifies the membership paths and the source fields when both declarations are available. |
+| 13 | An assignment inside `sizeof(table[0].signature = "(I)i")` marked a static symbol table as modified. Removing the expression restored the provider. | The [registration tests](test-tools/struct-layout-checker/tests/compiler/test_native_ast.py) and [memory tests](test-tools/struct-layout-checker/tests/checks/test_pointer_inference.py) pair evaluated and unevaluated operations. The extractor visits the selected C expression before collecting writes, escapes, count changes, translations and pointer casts. Evaluated variable-length array bounds still count. |
+| 14 | The guest declared an unsigned 16-bit count and the native record used an unsigned 32-bit count. Both ended in `unsigned char bytes[]`. Rejecting the whole probe left only an incomplete result. | [Linked and portable checks](test-tools/struct-layout-checker/tests/integration/test_layout_scope.py) measure the fixed fields, record size and alignment, tail offset and element type. A proven difference gives exit 1. The tail extent remains unverified even when all measured properties agree. |
+| 15 | A union contains an anonymous struct with two integers and a 64-bit alternative. The two integers occupy offsets zero and four. Requiring all three fields to start together rejected this valid layout. | The [extractor](test-tools/struct-layout-checker/utils/extractor/records.cpp) retains the path from each promoted field through its enclosing alternatives. The [probe](test-tools/struct-layout-checker/utils/compiler/layouts.py) checks each alternative’s start, then compares every field offset. The [GCC and Clang fixtures](test-tools/struct-layout-checker/tests/integration/test_compiler_layouts.py) include nested groups, reordered alternatives, changed types and swapped fields. |
+
+#### Example of a nested union
+
+```c
+struct Payload {
+    union {
+        struct { int a; int b; };
+        long long both;
+    };
+};
+```
+
+On the tested targets, `a` and `both` start at zero, `b` starts at four and the enclosing record occupies eight bytes. Reordering the two alternatives preserves this layout. Swapping `a` and `b` changes the offsets associated with their names. These checks establish layout only. Runtime selection of the active member remains outside the check.
+
+For a promoted embedded address, the guest and native names can differ. When one unmatched guest pointer corresponds to one translated native offset and all other names agree, the checker uses that pairing before sorting the alternatives. The [regressions](test-tools/struct-layout-checker/tests/integration/test_compiler_layouts.py) include names that sort on either side of a second field and controls without a translation.
+
+#### Additional findings during verification
+
+- **Local type names.** A wrapper declared an eight-byte local `struct Packet` with the same name as a four-byte file-scope record. An appended probe measured the outer type and accepted the wrapper. The [linked tests](test-tools/struct-layout-checker/tests/integration/test_api_e2e.py) now require incomplete evidence for out-of-scope tags and typedefs. The [vendor adapter tests](test-tools/struct-layout-checker/tests/integration/test_ccac.py) cover local scalar aliases and enum names.
+- **Signature initialization.** C zero-initializes omitted symbol signature fields. The checker now treats positional and designated omissions like an explicit null signature. A linked scalar call can still be checked. Native lint alone reports `MISSING_SIGNATURE`.
+- **Unknown signatures and waivers.** A nonconstant signature remains `SIGNATURE_UNRESOLVED`. The checker still verifies the execution environment, arity and independent numeric parameter and result slots. The [waiver tests](test-tools/struct-layout-checker/tests/integration/test_waivers.py) confirm that accepting the unknown signature cannot turn a proven width or result mismatch into a pass.
+
+#### Reading partial results
+
+`records_checked` counts completed parameter layout comparisons, including comparisons that found mismatches. A record with an unknown tail extent can produce a confirmed mismatch and still contribute zero completed comparisons. Read the findings alongside `guest_records_probed`, `native_records_probed` and the exit code. In `layout`, `NO_COVERAGE` means no complete shared record comparison was available. An independent mismatch still takes precedence.
+
 ### Pipeline integration
 
 1. Export the release guest and native compilation databases. Preserve generated sources, headers, toolchains and the linked Wasm artifacts for the selected configuration.
@@ -622,7 +658,7 @@ The [embedded SDK sample](samples/wasm-api-check-findings/README.md) checks 11 s
 
 ## Potential enhancements
 
-This list consolidates the proposals from all twelve scans. The first table describes implemented improvements. The remaining tables cover open proposals and how to test them. Related suggestions share a row when the same tests can establish their behavior.
+This list consolidates the proposals from all fifteen scans. The first table describes implemented improvements. The remaining tables cover open proposals and how to test them. Related suggestions share a row when the same tests can establish their behavior.
 
 ### Improvements already implemented
 
@@ -634,7 +670,9 @@ This list consolidates the proposals from all twelve scans. The first table desc
 | Guest result handling | Typed facade parameters describe shared memory while the raw imported result determines call lowering. | Implicit and explicit discards, incompatible linked results, conflicting declarations and changed pointer arguments. |
 | Scalar enum semantics | `check --check-scalar-enums` compares enumerators for matching enum parameters and return types. | Equivalent renamed constants, changed values, uncertain names, ordinary integer arguments and mixed reports where a mismatch takes precedence. |
 | C calling conventions and import names | Old-style definitions use promoted call types. Explicit import names and assembly labels identify linked declarations and their uses. | Promoted integers and floating-point parameters, prototyped controls, explicit module names, labels, typed facades and raw bypasses. |
-| Registration and call evidence | Local initializers retain their guards and unevaluated calls cannot supply runtime evidence. | Conditional and direct initializers, transformed counts, generic selections, compiler builtins and variable-length array expressions. |
+| Registration and call evidence | Local initializers retain their guards. Registration, string and memory visitors exclude unevaluated operations. Omitted signature fields use C zero initialization. Independent numeric checks survive signature waivers. | Conditional and direct initializers, transformed counts, selected and unselected assignments and casts, compiler builtins, variable-length arrays and unknown signatures beside numeric mismatches. |
+| Nested anonymous aggregates | Preserve each field’s enclosing unions and alternatives. Compare group membership independently of source order, follow one unambiguous translated field rename and report the two membership paths on disagreement. | Matching, reordered and changed anonymous unions and nested structs across GCC and Clang. Controls include changed grouping, adjacent fields, explicit casts and missing translations. |
+| Partial layout measurements | Keep provable header and element differences visible even when an array extent is unknown. Reject measurements that would resolve a local declaration to a different file-scope type. | Fixed-prefix differences, changed element signedness and matching flexible records. Same-name record tags, typedefs and local scalar names have independent negative tests. |
 | Source spelling | Preprocessing and measurement retain the mapped source token, quoted include directory and original file identity for probes. | Equivalent and different path lengths, symlinked inputs, relative and absolute source names, filename macros and sibling headers. |
 | Replay safety | The driver filters known statistics and compilation-database outputs, preserves the input’s language selection and rejects additional C inputs. | Empty and populated report directories, existing artifacts, suffixless generated inputs, joined and separate `-x` switches, forced includes and trailing language resets. |
 | CMake target selection | `WAMR_API_ARGS` remains common. `WAMR_API_CHECK_ARGS` and `WAMR_API_LAYOUT_ARGS` let the two targets coexist with different inputs. | Generated command boundaries and paths with spaces, plus a two-app API check alongside a single-app shared-header check. |
@@ -657,7 +695,9 @@ This list consolidates the proposals from all twelve scans. The first table desc
 | Pointees behind embedded offsets | Follow the translated pointer to its typed consumer and compare the guest pointee with the native scalar or record, including nested records and enums. The current embedded check establishes the address representation only. | Compare a guest `short *` with an offset consumed as `unsigned *`. Cover width, alignment, signedness, values, nested arrays and recursive records. Stop safely on cycles, lost types and ambiguous consumers. |
 | Read-only helpers and longer alias chains | Extend the direct-call analysis to prove read-only access, propagate length evidence across multiple calls and track writes and escapes across translation units. Account for transformed arguments and indirect callees when their targets can be proved. | Pair every read-only case with a mutation, alias rewrite, callback escape and conflicting definition. Include cycles, repeated call sites, pointer arithmetic, unresolved callbacks and helpers that validate before accessing a different type. |
 | Complete guest import ABI | Store the raw parameter vector alongside recovered facade memory types, as the checker now does for the result. Describe width conversions, pointer returns, discarded values and implicit lengths independently of the facade’s public prototype. | Compare the same raw import through returning, discarding and casting facades. Include returned addresses, narrowing, changed arguments, a second conflicting declaration and a bypassing call. |
-| Anonymous structs inside unions | Retain the alternative containing each promoted field. Compare offsets inside that alternative separately from the offsets of other union alternatives. | Compare a union containing an anonymous two-field struct with matching, reordered and packed variants. Allow distinct offsets inside the struct. Retain incomplete results when membership is ambiguous. |
+| Extended anonymous aggregate diagnostics | Include the enclosing alternative path and field locations for successful, partial and failed comparisons, extending the current membership mismatch details. Preserve anonymous struct boundaries, unnamed padding and declared order even for overlapping fields. | Compare a packed anonymous struct, nested alternatives, leading unnamed bitfields and multiple renamed offsets. Validate the paths against source declarations and check that ambiguous mappings stay unresolved. |
+| Local type measurements | Investigate compiler-derived expressions or instrumentation at the declaration site that can identify block-scope types without selecting a namesake. Keep scope failures local to the affected wrapper or record. | Compare shadowed tags, nested typedefs, locally declared enums and names reused in sibling blocks. Include a file-scope control with identical spelling and a different layout. |
+| Variable-size payloads | Extend fixed-prefix measurements with evidence for the tail length and units where the API provides a count or byte length. Isolate errors for missing or unsupported fields so other properties can still be measured. | Exercise zero-length extensions, flexible arrays of nested records, count versus byte length, missing tail fields and independently changed fixed fields. Never infer a runtime allocation size from the header alone. |
 | Bit-precise integer ABI | Record the declared precision, signedness and lowering of `_BitInt` parameters and results on each supported target. Assess preserved address bits separately from call compatibility. | Measure signed and unsigned 17-, 31-, 32- and 33-bit values across the guest and native compilers. Equal storage sizes must never be sufficient to infer equal precision. |
 | Registration lifetime | Distinguish an unregister call from an arbitrary table mutation. Explain whether registration, replacement or teardown occurs before the module is loaded when the call order is provable. | Compare register/unregister sequences, helper-mediated removal, re-registration and teardown-only functions. A proven removal before loading must eliminate the provider. Unknown ordering must remain incomplete. |
 | Reverse scalar storage order | Give a specific diagnostic for unsupported GCC storage-order attributes. Any future support needs per-field object representation evidence in addition to target endianness and offsets. | Compare ordinary and reversed integer fields, arrays and bitfields. Require measured agreement or a local incomplete result. Rejection by a generated field-address expression is currently conservative. |
@@ -672,6 +712,7 @@ This list consolidates the proposals from all twelve scans. The first table desc
 | Proposal | What it would add | How to validate it |
 | --- | --- | --- |
 | LLVM version coverage in CI | Extend the existing LLVM 18 job to cover at least the oldest and newest supported releases. A full 18–21 matrix can run on a schedule. | Compare extractor schemas, compiler-built inference cases and verdicts across versions. Report unavailable licensed compiler checks as skipped with a reason. |
+| Systematic equivalence tests | Generate equivalent C variants for the existing GCC and Clang fixtures. Extend the paired tests for union order and unevaluated operations to all observation paths, including registration loops, helpers and alias propagation. | Permute union alternatives and inject unevaluated calls, writes and casts. Require unchanged verdicts and coverage for equivalent variants. Activate each operation or move a field between alternatives to verify that the negative control is detected. |
 | Dedicated SDK smoke checks | Make the two SDK runners individually visible in CI alongside the existing pytest integration coverage and CMake sample. Separate Clang, GCC, simulated driver and optional licensed compiler results. | Require the expected diagnostics and exit status for every intentional defect. Reusing a build must preserve unrelated artifacts. Do not count a skipped compiler as a pass. |
 | Strict standalone review runner | Offer an opt-in mode that fails when a fixed case returns to `REPRODUCED`. Preserve the current comparison mode for historical branches. | Force one fixed scenario back to baseline. The strict run should fail, while the default run should identify the baseline. Both must fail on `CHANGED`. |
 | Registration discovery diagnostics | Report discovered and rejected tables separately from wrapper and layout coverage. Include the caller, getter, count and reasons such as escapes, mutable metadata, changing sort prefixes and ambiguous aliases. | Check complete and partial selections and missing external forwarders. An unresolved registration must not be counted as a proved missing provider. |
