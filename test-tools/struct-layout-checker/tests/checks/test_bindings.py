@@ -367,3 +367,42 @@ def test_zero_initialized_full_init_has_implicit_zero_count(tmp_path):
     void start(void) { RuntimeInitArgs args = {0}; wasm_runtime_full_init(&args); }
     """
     assert providers([extract(tmp_path, text)]) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "*out=api; replace(out); return 1;",
+        "*out=api; return 1; *out=other; return 1;",
+        "*out=api; *out=0; return 1;",
+        "*out=api; *out=other; return 1;",
+        "*out=api; ++*out; return 1;",
+        "*out=api; NativeSymbol **alias=out; replace(alias); return 1;",
+    ],
+)
+def test_getter_output_rewrites_cannot_leave_static_providers(tmp_path, body):
+    from ..ast_helpers import extract
+
+    text = """
+    typedef struct NativeSymbol { const char *symbol; void *func_ptr;
+        const char *signature; void *attachment; } NativeSymbol;
+    extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+    extern void replace(NativeSymbol **);
+    static int impl(void *env) { return 0; }
+    static NativeSymbol api[]={{"first",impl,"()i",0}}, other[]={{"second",impl,"()i",0}};
+    unsigned getter(NativeSymbol **out) { BODY }
+    void start(void) { NativeSymbol *p;unsigned n=getter(&p);
+        wasm_runtime_register_natives("env",p,n); }
+    """
+    rows, errors = providers([extract(tmp_path, text.replace("BODY", body))])
+    assert errors and not rows
+
+
+def test_volatile_table_cannot_be_proved_static(tmp_path):
+    from ..ast_helpers import extract
+
+    text = GETTER_CALL.replace("ACTION", "").replace(
+        "static NativeSymbol api", "static volatile NativeSymbol api"
+    )
+    rows, errors = providers([extract(tmp_path, text)])
+    assert not rows and any(e["code"] == "TABLE_DYNAMIC" for e in errors)

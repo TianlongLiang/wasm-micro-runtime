@@ -971,6 +971,83 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         calls.push_back(std::move(item));
     }
 
+    bool getterBodySafe(const FunctionDecl *function)
+    {
+        auto *body = dyn_cast_or_null<CompoundStmt>(function->getBody());
+        if (!body)
+            return false;
+        unsigned returns = 0;
+        unsigned tableOutputs = 0, countOutputs = 0, moduleOutputs = 0;
+        const ReturnStmt *lastReturn = nullptr;
+        bool safe = true;
+        std::function<void(const Stmt *)> inspect = [&](const Stmt *statement) {
+            if (!statement || !safe)
+                return;
+            if (auto *ret = dyn_cast<ReturnStmt>(statement)) {
+                ++returns;
+                lastReturn = ret;
+                if (auto *value = ret->getRetValue()) {
+                    if (value->getType()->isIntegerType())
+                        ++countOutputs;
+                    else if (value->getType()->isPointerType()
+                             && nativeType(value->getType()->getPointeeType()))
+                        ++tableOutputs;
+                }
+            }
+            if (isa<GotoStmt, IndirectGotoStmt, LabelStmt>(statement))
+                safe = false;
+            if (auto *ref = dyn_cast<DeclRefExpr>(statement)) {
+                auto *parameter = dyn_cast<ParmVarDecl>(ref->getDecl());
+                if (parameter && parameter->getType()->isPointerType()) {
+                    const Stmt *use = ref;
+                    auto parent = [&]() -> const Stmt * {
+                        auto parents = ctx.getParents(*use);
+                        return parents.empty() ? nullptr
+                                               : parents[0].get<Stmt>();
+                    };
+                    const Stmt *next = parent();
+                    while (next && isa<ImplicitCastExpr, ParenExpr>(next)) {
+                        use = next;
+                        next = parent();
+                    }
+                    auto *deref = dyn_cast_or_null<UnaryOperator>(next);
+                    if (!deref || deref->getOpcode() != UO_Deref) {
+                        safe = false;
+                        return;
+                    }
+                    use = deref;
+                    auto *assignment =
+                        dyn_cast_or_null<BinaryOperator>(parent());
+                    if (!assignment || assignment->getOpcode() != BO_Assign
+                        || strip(assignment->getLHS()) != deref) {
+                        safe = false;
+                        return;
+                    }
+                    QualType output = parameter->getType()->getPointeeType();
+                    const Expr *value = assignment->getRHS();
+                    if (output->isPointerType()
+                        && nativeType(output->getPointeeType()))
+                        safe = ++tableOutputs == 1 && !tableName(value).empty();
+                    else if (output->isIntegerType())
+                        safe = ++countOutputs == 1
+                               && knownCount(value).getAsInteger().has_value();
+                    else if (output->isPointerType()
+                             && output->getPointeeType()->isCharType())
+                        safe = ++moduleOutputs == 1
+                               && !stringValue(resolve(value)).empty();
+                    else
+                        safe = false;
+                }
+            }
+            for (auto *child : statement->children())
+                inspect(child);
+        };
+        inspect(body);
+        return safe && tableOutputs == 1 && countOutputs <= 1 && returns <= 1
+               && (returns ? body->body_back() == lastReturn
+                           : function->getReturnType()->isVoidType());
+    }
+
   public:
     FactsVisitor(ASTContext &ctx, llvm::json::Object &out)
       : ctx(ctx)
@@ -998,7 +1075,7 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
                 { "internal", f->getFormalLinkage() == Linkage::Internal },
                 { "location", location(ctx, f->getLocation()) }
             };
-            g["unresolved"] = getterDynamic;
+            g["unresolved"] = getterDynamic || !getterBodySafe(f);
             if (getterNeedsLayout)
                 g["count_needs_layout"] = true;
             getters.push_back(std::move(g));
@@ -1056,6 +1133,8 @@ class FactsVisitor : public RecursiveASTVisitor<FactsVisitor>
         auto *a = ctx.getAsArrayType(v->getType());
         if (!a || !nativeType(a->getElementType()) || !v->hasInit())
             return true;
+        if (a->getElementType().isVolatileQualified())
+            dynamicTables.insert(v->getNameAsString());
         auto *list = dyn_cast_or_null<InitListExpr>(strip(v->getInit()));
         if (!list)
             return true;

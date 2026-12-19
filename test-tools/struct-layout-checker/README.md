@@ -155,6 +155,8 @@ The checker can follow a full walk over a constant table, including a count assi
 
 Registration counts retain the C conversions applied to direct constants, getter results and local variables. A getter’s count can fill a missing constant only when the same getter supplied the table and the count reached the call unchanged. Narrowing and unrelated dynamic counts remain unverified.
 
+The checker rejects volatile symbol tables, escaped or rewritten output parameters, ambiguous outputs, jumps and nonfinal returns in getters. These cases do not establish which entries reach registration.
+
 Registration forwarders may chain across selected files, add pointer qualifiers or discard the result in a void wrapper. Every hop must pass all three original operands unchanged. Cycles and missing definitions stay unresolved.
 
 An external registration helper receiving a table or getter result produces `PROVIDER_UNRESOLVED`. Include its definition in the native selection to establish forwarding.
