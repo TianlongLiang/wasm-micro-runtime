@@ -72,6 +72,10 @@ typeFact(ASTContext &ctx, QualType q, unsigned depth)
                             { "kind", "unknown" } };
     if (depth > 30 || q.isNull())
         return out;
+    // A probe appended after the function cannot name a local typedef.
+    if (auto *alias = q->getAs<TypedefType>())
+        if (!alias->getDecl()->isDefinedOutsideFunctionOrMethod())
+            out["block_scope"] = true;
     if (!q->isIncompleteType() && !q->isFunctionType() && !q->isVoidType()
         && !q->isDependentType()) {
         out["size"] = (int64_t)ctx.getTypeSizeInChars(q).getQuantity();
@@ -88,6 +92,8 @@ typeFact(ASTContext &ctx, QualType q, unsigned depth)
         auto *e = q->getAs<EnumType>()->getDecl();
         if (auto *def = e->getDefinition())
             e = def;
+        if (!e->isDefinedOutsideFunctionOrMethod())
+            out["block_scope"] = true;
         out["signed"] = !e->getIntegerType().isNull()
                         && e->getIntegerType()->isSignedIntegerType();
         llvm::json::Object values;
@@ -171,6 +177,7 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
     appendFields(r, 0, 0);
     return llvm::json::Object{
         { "id", recordId(ctx, r) },
+        { "block_scope", !r->isDefinedOutsideFunctionOrMethod() },
         { "name", name },
         { "spelling", ctx.getRecordType(r).getAsString() },
         { "size", (int64_t)layout.getSize().getQuantity() },

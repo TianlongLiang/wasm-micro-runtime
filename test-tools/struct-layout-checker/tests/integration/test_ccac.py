@@ -254,3 +254,20 @@ def test_unnameable_wrapper_leaves_other_imports_verified(tmp_path):
     lint = invoke(tmp_path, "lint")
     assert lint["exit_code"] == 2
     assert [(f["field"], f["code"]) for f in lint["findings"]] == [("post", "WRAPPER_EVIDENCE")]
+
+
+@pytest.mark.parametrize("outer,inner,typename", [
+    ("typedef unsigned Word;", "typedef unsigned long long Word;", "Word"),
+    ("enum Kind { READY = 1 };", "enum Kind { READY = 2 };", "enum Kind"),
+])
+def test_vendor_probe_cannot_bind_a_local_scalar_to_an_outer_name(tmp_path, outer, inner, typename):
+    arc_build(tmp_path)
+    source = tmp_path / "native.c"
+    source.write_text(outer + "\n" + source.read_text().replace(
+        "Payload *p) { return p->state; }",
+        "void *p) { " + inner + " return (State)*(" + typename + " *)p; }",
+    ))
+    report = invoke(tmp_path, "lint")
+    assert report["exit_code"] == 2, report
+    assert any(f["code"] == "WRAPPER_EVIDENCE" and "scope" in f["message"]
+               for f in report["findings"])

@@ -84,6 +84,8 @@ def measure_records(unit, ids, command):
         if key not in records:
             raise ValueError(f"missing record definition for probe {key}")
         rec = measured[key] = deepcopy(records[key])
+        if rec.get("block_scope"):
+            raise ValueError(f"record {key} is outside the scope of the file-level probe")
         typ = rec["spelling"]
         if not re.fullmatch(r"(?:struct |union )?[A-Za-z_]\w*", typ):
             if not member:

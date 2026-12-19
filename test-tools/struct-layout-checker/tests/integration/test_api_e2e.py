@@ -302,3 +302,45 @@ void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
     assert [(f["code"], f["path"]) for f in report["findings"]] == [
         ("SCALAR_ENUM", path) for path in paths
     ]
+
+
+@pytest.mark.parametrize("compiler", ["clang", "gcc"])
+@pytest.mark.parametrize("spelling,definition", [
+    ("struct Packet", "struct Packet { TYPE value; };"),
+    ("Packet", "typedef struct { TYPE value; } Packet;"),
+])
+@pytest.mark.parametrize("shadow", [False, True])
+def test_local_record_cannot_be_measured_as_a_file_scope_namesake(
+    tmp_path, compiler, spelling, definition, shadow
+):
+    from .cli_helpers import build_guest, build_native
+
+    source = tmp_path / "guest.c"
+    source.write_text("""
+struct Packet { unsigned value; };
+extern int api(struct Packet *);
+int run(void) { struct Packet p = {1}; return api(&p); }
+""")
+    outer = definition.replace("TYPE", "unsigned")
+    inner = definition.replace("TYPE", "unsigned long long") if shadow else ""
+    (tmp_path / "native.c").write_text(f"""
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {{const char *symbol; void *func_ptr;
+    const char *signature; void *attachment;}} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+{outer}
+static int wrap(wasm_exec_env_t env, void *p) {{
+    {inner}
+    return (({spelling} *)p)->value;
+}}
+static NativeSymbol table[] = {{{{"api", wrap, "(*)i", 0}}}};
+void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
+""")
+    build_native(tmp_path, compiler=compiler)
+    build_guest(source, tmp_path, "wasm32")
+    report = invoke(tmp_path)
+    assert report["exit_code"] == (2 if shadow else 0), report
+    assert report["coverage"]["native_records_probed"] == (0 if shadow else 1)
+    if shadow:
+        assert any(f["code"] == "LAYOUT_EVIDENCE" and "scope" in f["message"]
+                   for f in report["findings"])

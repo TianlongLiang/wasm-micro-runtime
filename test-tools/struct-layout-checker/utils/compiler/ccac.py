@@ -105,6 +105,8 @@ def _measure_types(unit, functions):
             name = typ["spelling"]
             if kind == "enum" and re.search(r"\((?:unnamed|anonymous)\b", name):
                 raise ValueError("cannot measure anonymous enum type without a C type name")
+            if typ.get("block_scope"):
+                raise ValueError(f"type {name} is outside the scope of the file-level probe")
             read(f"sizeof({name})", typ, "size")
             read(f"_Alignof({name})", typ, "align")
             if kind in ("int", "enum"):

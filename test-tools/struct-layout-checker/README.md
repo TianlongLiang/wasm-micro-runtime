@@ -117,6 +117,8 @@ When optimization introduces a libc call such as `env.calloc`, `check` can use a
 
 ### Pointer and facade evidence
 
+Layout probes are appended at file scope. A wrapper-local record cannot be measured there, even if a file-scope tag or typedef has the same name. The checker reports incomplete layout evidence for that record. The `ccac` scalar probe also rejects local enum tags and typedefs that are out of scope.
+
 For a guest declaration such as `extern int send(int) __asm__("api");`, the linked import is `env.api`. An explicit `import_module` changes the module and `import_name` overrides the assembly label. The same lookup applies to direct declarations, typed forwarding calls and raw uses that bypass a facade.
 
 The checker uses the calling types for old-style C function definitions. For example, an old-style parameter declared as `float` receives a `double` at the call boundary and needs WAMR argument code `F`. A prototyped `float` parameter needs `f`. The wrapper body still uses its declared type.
