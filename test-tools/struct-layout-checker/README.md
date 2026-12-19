@@ -68,7 +68,17 @@ Accepted findings retain their original status and reason in the JSON `waived` a
 
 For CMake, enable `WAMR_CHECK_STRUCT_LAYOUT` to add the explicit `check_wamr_api` target. It runs lint unless `WAMR_API_WASM` names a linked module. Use `WAMR_API_GUEST_DB` for a separate guest database and `WAMR_API_DEPENDS` for build prerequisites. Setting both `WAMR_API_WASM` and `WAMR_API_LAYOUT_SOURCE` adds the separate `check_wamr_layout` target described below.
 
-Both targets append `WAMR_API_ARGS` as a CMake list. For example, configure a single application with `-DWAMR_API_ARGS='--native-target;runtime_lib;--guest-target;app;--waivers;/work/waivers.json;--format;json'`. For multiple apps, use `check_wamr_api` with the first module in `WAMR_API_WASM`, then add its `--guest-target` and additional `--guest-target` and `--wasm` pairs to the list. The layout target accepts only one module.
+Both targets append `WAMR_API_ARGS` as a CMake list. Set `WAMR_API_CHECK_ARGS` for arguments specific to `check_wamr_api` and `WAMR_API_LAYOUT_ARGS` for `check_wamr_layout`. Each target appends its own arguments after the shared list. Supply options valid for `lint` when the API target has no linked module.
+
+For example, use these CMake options to check two apps and measure a shared header for the first app only. The layout target accepts one module. Include the build prerequisites of any additional modules in `WAMR_API_DEPENDS`.
+
+```sh
+-DWAMR_API_WASM=/work/one.wasm \
+-DWAMR_API_LAYOUT_SOURCE=/work/types.c \
+-DWAMR_API_ARGS='--native-target;runtime_lib;--format;json' \
+-DWAMR_API_CHECK_ARGS='--guest-target;one;--guest-target;two;--wasm;/work/two.wasm' \
+-DWAMR_API_LAYOUT_ARGS='--guest-target;one;--shared-header;/work/shared types.h'
+```
 
 For a Windows build, stage the linked Wasm, both databases, sources and generated headers on a Linux CI worker. Install the matching compilers and checker there, retain usable guest commands and map native source, build and compiler paths with `--native-path-map`. Run the CLI separately after the build.
 
