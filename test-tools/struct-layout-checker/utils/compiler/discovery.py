@@ -23,13 +23,14 @@ def _read_unit(command, mode):
     if vendor or (mode == "native" and re.search(r"\b(ccac|metaware)\b", version, re.I)):
         unit = ccac.discover(command)
     elif re.match(r".*\bclang version (18|19|20|21)\.", version):
-        unit = clang.discover(compiler, source, command.flags, cwd, mode)
+        unit = clang.discover(compiler, command.input_name, command.flags, cwd, mode)
     elif mode == "native" and "Free Software Foundation" in version and "clang" not in version:
-        unit = gcc.discover(compiler, source, command.flags, cwd)
+        unit = gcc.discover(compiler, command.input_name, command.flags, cwd)
     else:
         raise ValueError(f"{source} requires Clang 18–21, native GCC or ARC ccac for API discovery. "
                          "Use layout for other native compilers")
-    if mode == "native" and (source.suffix == ".i" or language(source, command.flags) == "cpp-output"
+    if mode == "native" and (Path(command.input_name).suffix == ".i"
+                             or language(command.input_name, command.flags) == "cpp-output"
                              or has_line_markers(source.read_bytes())):
         unit["feature_macros_lost"] = True
     unit["_command"] = command

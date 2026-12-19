@@ -5,6 +5,7 @@ import subprocess
 import pytest
 
 from utils.compiler.commands import commands
+from utils.compiler.path_mapping import source_position
 from utils.compiler.probe import measure
 
 
@@ -284,7 +285,7 @@ def test_analysis_preserves_source_locations_when_build_disables_line_markers(tm
     db.write_text(json.dumps([{"directory": str(tmp_path), "file": source.name, "arguments": args}]))
     unit, = read_units(db, "native")
     record = next(r for r in unit["records"] if r["name"] == "Payload")
-    assert record["location"].startswith(str(header) + ":")
+    assert source_position(unit, record["location"]) == (header, "1", "8")
 
 
 @pytest.mark.parametrize("mode", ["native", "guest"])
@@ -319,7 +320,7 @@ extern Value demo(struct Header *p);
     unit, = read_units(db, mode)
     demo = next(f for f in unit["functions"] if f["name"] == "demo")
     assert demo["result"]["size"] == 8
-    assert demo["location"].startswith(str(source) + ":")
+    assert source_position(unit, demo["location"])[0] == source
     if mode == "native":
         assert unit["feature_macros"]["WASM_ENABLE_REF_TYPES"] == 1
     else:

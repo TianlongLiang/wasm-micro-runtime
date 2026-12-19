@@ -19,7 +19,7 @@ def discover(command):
     flags = command.flags
     if "-Hnocopyr" not in flags:
         flags = ["-Hnocopyr", *flags]
-    defines, text = preprocess(command.compiler, command.source, flags, command.cwd)
+    defines, text = preprocess(command.compiler, command.input_name, flags, command.cwd)
     macros = dict(re.findall(r"^#define (\w+)(?:[ \t]+(.*))?$", defines, re.M))
     little = macros.get("__BYTE_ORDER__") in ("__ORDER_LITTLE_ENDIAN__", "1234") or (
         "__BYTE_ORDER__" not in macros
@@ -124,7 +124,7 @@ def _measure_types(unit, functions):
                 collect(evidence["native_type"])
     order, sizes = measure(
         command.compiler,
-        command.source,
+        command.input_name,
         command.flags,
         command.cwd,
         ["sizeof(void *)", "sizeof(int)", "sizeof(long)", *queries],

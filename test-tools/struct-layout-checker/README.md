@@ -260,7 +260,9 @@ For anonymous unions the compiler measures each promoted member through its encl
 
 Union payloads are checked for layout only. The probes use `__builtin_classify_type` to distinguish unions from structs. Members are matched by name and compared recursively, so reordering a union alone is harmless. `check` compares both member lists. `layout` can check only the guest-declared names. See `union_layout_only` and `union_member_coverage` on the record in JSON output. The checker does not prove which member is active.
 
-Use direct compiler commands with explicit arguments. The checker strips standard output and dependency paths and rejects response files and several options with side effects. Avoid builds whose declarations depend on the temporary source name, such as via `__BASE_FILE__`. Unsupported fields, compiler errors and missing or ambiguous object data yield an incomplete check.
+Use direct compiler commands with explicit arguments. The checker strips standard output and dependency paths and rejects response files and several options with side effects. Unsupported fields, compiler errors and missing or ambiguous object data yield an incomplete check.
+
+Source selection uses resolved paths. Preprocessing and measurement keep the compiler’s source argument after any requested path mapping, including relative names and symlinks. This preserves `__FILE__` and quoted header lookup. GCC probes use `-fmacro-prefix-map` for the temporary input so `__BASE_FILE__` also follows the recorded name. Avoid contracts that depend on filenames when relocating a build, using custom prefix maps or working with a vendor compiler whose filename macros have different rules.
 
 ## Run the tests
 

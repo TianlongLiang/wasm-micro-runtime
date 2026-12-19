@@ -123,7 +123,7 @@ def measure_records(unit, ids, command):
         identifiers.update(field["name"] for field in rec["fields"] if field["name"])
         if rec.get("name"):
             identifiers.add(rec["name"])
-    order, values = measure(command.compiler, command.source, command.flags, command.cwd,
+    order, values = measure(command.compiler, command.input_name, command.flags, command.cwd,
                             [e for _, _, e in expressions],
                             undefines=identifiers)
     for rec in measured.values():
@@ -133,7 +133,7 @@ def measure_records(unit, ids, command):
     if bitfields:
         inputs = [(typ, f".{field['name']} = -1", rec["align"])
                   for rec, typ, field, _ in bitfields]
-        blobs = measure_objects(command.compiler, command.source, command.flags, command.cwd,
+        blobs = measure_objects(command.compiler, command.input_name, command.flags, command.cwd,
                                 inputs, undefines=identifiers)
         for (rec, _, field, sign), blob in zip(bitfields, blobs):
             if len(blob) != rec["size"] or not any(blob):
@@ -149,7 +149,7 @@ def measure_records(unit, ids, command):
                        ("-2" if sign["signed"] and field["bit_width"] > 1 else
                         "-1" if sign["signed"] else "1"), rec["align"])
                       for rec, typ, field, sign in bitfields)
-        blobs = measure_objects(command.compiler, command.source, command.flags, command.cwd,
+        blobs = measure_objects(command.compiler, command.input_name, command.flags, command.cwd,
                                 inputs, undefines=identifiers)
         for index, ((rec, _, field, sign), blob) in enumerate(zip(bitfields, blobs)):
             mask = bytes.fromhex(field["bit_mask"])

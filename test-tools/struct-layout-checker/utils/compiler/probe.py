@@ -1,8 +1,10 @@
 """Read constant C expressions from objects produced by the actual compiler."""
 import json
+import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -55,7 +57,8 @@ def measure(compiler, source, flags, cwd, expressions, *, undefines=()):
 
 
 def _compile(compiler, source, flags, cwd, text, name, *, undefines=()):
-    source = (Path(cwd) / source).resolve()
+    input_name = str(source)
+    source = Path(cwd) / input_name
     flags = list(flags)
     preprocessed = language(source, flags) == "cpp-output"
     if any(f == "-flto" or f.startswith("-flto=") for f in flags):
@@ -78,10 +81,22 @@ def _compile(compiler, source, flags, cwd, text, name, *, undefines=()):
         try:
             prefix = b""
             if not preprocessed:
-                prefix = f"#line 1 {json.dumps(str(source), ensure_ascii=False)}\n".encode()
+                prefix = f"#line 1 {json.dumps(input_name, ensure_ascii=False)}\n".encode()
+                # GCC expands __BASE_FILE__ from the physical input even
+                # after #line. Map just the disposable probe on GCC drivers.
+                directory = os.path.dirname(input_name)
+                driver = Path(shutil.which(compiler) or compiler).resolve().name
+                if re.fullmatch(r"(?:.*-)?gcc(?:-[\d.]+)?", driver):
+                    flags.append(f"-fmacro-prefix-map={probe}={input_name}")
+                    if not directory:
+                        # GCC normally spells a sibling header as "api.h".
+                        # Map only the injected quote path, leaving the
+                        # build's own relative include paths unchanged.
+                        directory = os.path.join(cwd, ".")
+                        flags.append(f"-fmacro-prefix-map={directory}/=")
                 first_quote = next((i for i, f in enumerate(flags) if f.startswith("-iquote")),
                                    len(flags))
-                flags[first_quote:first_quote] = ["-iquote", str(source.parent)]
+                flags[first_quote:first_quote] = ["-iquote", directory or "."]
             probe.write_bytes(prefix + contents + b"\n" + (prelude + text).encode())
             result = subprocess.run([str(compiler), *flags, "-c", str(probe), "-o", str(obj)],
                                     cwd=cwd, capture_output=True, text=True, timeout=timeout())

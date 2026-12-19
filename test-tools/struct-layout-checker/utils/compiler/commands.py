@@ -14,6 +14,13 @@ class Command:
     source: Path
     flags: list
     cwd: Path
+    input_name: str = ""
+
+    def __post_init__(self):
+        # source is the canonical identity for selection and deduplication.
+        # The compiler sees the input argument, including ./ and symlinks.
+        if not self.input_name:
+            self.input_name = str(self.source)
 
 
 def _flags(args, source, cwd, output=None):
@@ -21,7 +28,7 @@ def _flags(args, source, cwd, output=None):
     flags = []
     explicit_output = any(a in ("-o", "--output") or a.startswith("--output=") for a in args)
     args = iter(args)
-    seen = False
+    seen = None
     for arg in args:
         if (re.fullmatch(r"--?save-(?:stats|temps)(?:=.*)?", arg)
                 or arg.startswith("-fproc-stat-report")):
@@ -66,14 +73,14 @@ def _flags(args, source, cwd, output=None):
         elif not arg.startswith("-") and (cwd / arg).resolve() == source:
             if seen:
                 raise ValueError(f"multiple inputs in compile command for {source}")
-            seen = True
+            seen = arg
         elif not arg.startswith("-") and language(Path(arg), ()):
             raise ValueError(f"multiple inputs in compile command for {source}")
         else:
             flags.append(arg)
     if not seen:
         raise ValueError(f"{source} missing from its compile command")
-    return flags
+    return flags, seen
 
 
 def language(source, args, cwd=None):
@@ -82,6 +89,7 @@ def language(source, args, cwd=None):
     options = iter(args)
     for arg in options:
         if cwd is not None and not arg.startswith("-") and (cwd / arg).resolve() == source:
+            source = Path(arg)
             break
         if arg == "-x":
             explicit = next(options, None)
@@ -91,9 +99,10 @@ def language(source, args, cwd=None):
             explicit = arg[2:]
     if explicit and explicit != "none":
         return explicit
-    if source.suffix in (".cpp", ".cxx", ".C", ".cc", ".ii", ".c++", ".CPP"):
+    suffix = Path(source).suffix
+    if suffix in (".cpp", ".cxx", ".C", ".cc", ".ii", ".c++", ".CPP"):
         return "c++"
-    return {".c": "c", ".i": "cpp-output"}.get(source.suffix)
+    return {".c": "c", ".i": "cpp-output"}.get(suffix)
 
 
 def has_line_markers(contents):
@@ -137,7 +146,8 @@ def commands(database, selected=None, target=None, path_maps=()):
             continue
         if not cwd.is_absolute() or source in result:
             raise ValueError(f"{source} requires an absolute directory and one command")
-        result[source] = Command(compiler, source, _flags(args, source, cwd, entry.get("output")), cwd)
+        flags, input_name = _flags(args, source, cwd, entry.get("output"))
+        result[source] = Command(compiler, source, flags, cwd, input_name)
     if not result:
         raise ValueError(f"no C command for {selected or target or path}")
     return list(result.values())

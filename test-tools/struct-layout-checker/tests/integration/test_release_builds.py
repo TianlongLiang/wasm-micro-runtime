@@ -336,3 +336,71 @@ void install(void) { wasm_runtime_register_natives("env", table, 1); }
     result = invoke(tmp_path)
     assert result["exit_code"] == (2 if unsigned else 0), result
     assert [f["code"] for f in result["findings"]] == (["WRAPPER_NARROW"] if unsigned else [])
+
+
+@pytest.mark.parametrize("compiler", ["clang", "gcc"])
+@pytest.mark.parametrize("macro", ["__FILE__", "__BASE_FILE__"])
+@pytest.mark.parametrize("relative", [True, False])
+def test_source_name_dependent_layout_uses_recorded_input(tmp_path, compiler, macro, relative):
+    shared = "struct Packet { char path[sizeof(" + macro + ")]; unsigned value; };\n"
+    guest = tmp_path / "guests.c"
+    guest.write_text(shared + """
+extern int api(struct Packet *);
+int run(void) { struct Packet p = {0}; return api(&p); }
+""")
+    (tmp_path / "native.c").write_text(shared + """
+typedef void *wasm_exec_env_t;
+typedef struct NativeSymbol {const char *symbol; void *func_ptr;
+    const char *signature; void *attachment;} NativeSymbol;
+extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);
+static int wrap(wasm_exec_env_t env, struct Packet *p) { return p->value; }
+static NativeSymbol table[] = {{"api", wrap, "(*)i", 0}};
+void install(void) { wasm_runtime_register_natives("env", table, 1); }
+""")
+    build_guest(guest, tmp_path, "wasm32")
+    build_native(tmp_path, compiler=compiler)
+    path = tmp_path / "compile_commands.json"
+    entry, = json.loads(path.read_text())
+    # The database file property and the actual input token can differ.
+    if relative:
+        entry["file"] = str(tmp_path / "native.c")
+    else:
+        entry["arguments"][2] = str(tmp_path / "native.c")
+        subprocess.run(entry["arguments"], cwd=tmp_path, check=True)
+    path.write_text(json.dumps([entry]))
+    for command in ("check", "layout"):
+        result = invoke(tmp_path, command)
+        assert result["exit_code"] == (1 if relative else 0), result
+        record, = result["imports"][0]["records"]
+        if relative:
+            assert record["native_size"] == 16 < record["guest_size"]
+            assert any(f["code"] == "LAYOUT_EXTENT" for f in result["findings"])
+
+
+@pytest.mark.parametrize("compiler", ["clang", "gcc"])
+@pytest.mark.parametrize("token", ["./alias.c", "src/../alias.c", "src/linked.c"])
+def test_source_spelling_survives_discovery_and_measurement(tmp_path, compiler, token):
+    from utils.compiler.discovery import read_units
+    from utils.compiler.layouts import measure_records
+
+    directory = tmp_path / "src"
+    directory.mkdir()
+    (tmp_path / "api.h").write_text("#define VALUE 1\n")
+    (directory / "api.h").write_text("#define VALUE 2\n")
+    source = tmp_path / "alias.c"
+    source.write_text("""
+#include "api.h"
+struct Data { char path[sizeof(__FILE__)]; char tag[VALUE]; };
+""")
+    (directory / "linked.c").symlink_to(source)
+    args = [compiler, "-c", token, "-o", "demo.o"]
+    subprocess.run(args, cwd=tmp_path, check=True)
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps([{"directory": str(tmp_path), "file": str(source), "arguments": args}]))
+    unit, = read_units(db, "native")
+    assert unit["source"] == str(source)
+    record = next(r for r in unit["records"] if r["name"] == "Data")
+    key = record["id"]
+    expected = len(token) + 1 + (2 if token == "src/linked.c" else 1)
+    assert record["size"] == expected
+    assert measure_records(unit, {key}, unit["_command"])[key]["size"] == expected

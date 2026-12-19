@@ -1,5 +1,4 @@
 """Discover C declarations from the source GCC actually preprocesses."""
-from pathlib import Path
 import re
 
 from .llvm import run
@@ -42,7 +41,6 @@ def discover(compiler, source, flags, cwd):
     Layout facts returned here remain candidates for the actual compiler's
     independent probes. Unsupported GCC syntax or target flags must fail.
     """
-    source = Path(source).resolve()
     flags = list(flags)
     target = run([compiler, *flags, '-dumpmachine'], cwd).strip()
     if not re.fullmatch(r'[a-zA-Z0-9_.+-]+', target):

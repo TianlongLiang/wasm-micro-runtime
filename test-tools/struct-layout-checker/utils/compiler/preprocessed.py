@@ -55,7 +55,7 @@ def preprocess(compiler, source, flags, cwd):
     if re.search(r"^#define __cplusplus\b", defines, re.M):
         raise ValueError("the API checker accepts C sources only")
     preprocessed = (
-        source.read_text() if generated else run([compiler, *flags, "-E", str(source)], cwd)
+        (Path(cwd) / source).read_text() if generated else run([compiler, *flags, "-E", str(source)], cwd)
     )
     return defines, preprocessed
 
@@ -65,6 +65,6 @@ def parse(source, text, defines, flags, cwd, *, mode="native"):
         path = Path(temporary) / f"{mode}.i"
         path.write_text(text)
         unit = extract(mode, path, [*flags, "-x", "cpp-output"], cwd)
-    unit["source"] = str(source)
+    unit["source"] = str((Path(cwd) / source).resolve())
     unit["feature_macros"] = _features(defines)
     return unit

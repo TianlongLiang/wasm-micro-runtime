@@ -1,6 +1,7 @@
 """Measure compiler decisions without linking or executing target code."""
 import json
 import shutil
+import subprocess
 
 import pytest
 
@@ -204,3 +205,16 @@ def test_timeout_override_applies_to_discovery_workers(monkeypatch):
     monkeypatch.setattr(discovery, "_read_unit", lambda *args: {"target": "x", "limit": timeout()})
     with timeout_scope(3):
         assert [u["limit"] for u in discovery.read_units("unused", "native")] == [3] * 4
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+@pytest.mark.parametrize("token", ["api.c", "./api.c", "subdir/api.c"])
+def test_quoted_header_builtin_file_name_matches_the_original_build(tmp_path, compiler, token):
+    source = tmp_path / token
+    source.parent.mkdir(exist_ok=True)
+    (source.parent / "payload.h").write_text("struct Packet { char name[sizeof(__FILE__)]; };")
+    source.write_text('#include "payload.h"\n')
+    # The original command is the reference for compiler-specific header spelling.
+    expanded = subprocess.check_output([compiler, "-E", "-P", token], cwd=tmp_path, text=True)
+    name = expanded.split('sizeof("')[1].split('"')[0]
+    assert measure(compiler, token, [], tmp_path, ["sizeof(struct Packet)"])[1] == [len(name) + 1]

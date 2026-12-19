@@ -16,7 +16,7 @@ def discover(compiler, source, flags, cwd, mode):
     if not any(f in ("-target", "--target") or f.startswith("--target=") for f in replay):
         replay.insert(0, "--target=" + target)
     if language(source, flags) == "cpp-output":
-        unit = extract(mode, source, replay, cwd)
+        unit = extract(mode, cwd / source, replay, cwd)
     else:
         # Even different patch builds of Clang can select different declarations.
         # Use the recorded driver for header lookup, builtin macros and conditionals.

@@ -507,12 +507,12 @@ def test_inferred_scalar_pointee_is_compared(change, code):
 
 
 def test_inferred_scalar_uses_vendor_compiler_measurements(monkeypatch):
-    from types import SimpleNamespace
     from utils.compiler import ccac
+    from utils.compiler.commands import Command
     typ = dict(kind="int", spelling="short",size=8,align=8,signed=False)
     fn = dict(params=[], result=dict(kind="void"),
               memory_evidence=[dict(kind="record_cast",param=0,native_type=typ)])
-    unit = {"_command":SimpleNamespace(compiler="ccac",source="demo.c",flags=[],cwd=".")}
+    unit = {"_command": Command(compiler="ccac", source="demo.c", flags=[], cwd=".")}
     def measure(*args, undefines):
         assert not undefines
         expressions = args[-1]
