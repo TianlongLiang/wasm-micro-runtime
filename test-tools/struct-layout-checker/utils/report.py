@@ -57,6 +57,8 @@ def render(report, output):
     for imp in report.get("imports", []):
         print(" ".join(filter(None, (imp["status"], f"{imp['module']}.{imp['field']}",
                                      imp.get("wrapper"), imp.get("signature")))))
+        for note in imp.get("notes", []):
+            print(" ", note["path"], note["message"])
         for record in imp.get("records", []):
             print(" ", record["path"], record["guest"], "->", record["native"])
     for record in report.get("shared_records", []):

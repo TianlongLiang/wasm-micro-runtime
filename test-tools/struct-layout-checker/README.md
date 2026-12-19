@@ -124,6 +124,8 @@ When optimization introduces a libc call such as `env.calloc`, `check` can use a
 
 `PRIVATE_RECORD_COPY` compares resolved header paths in the mapped build directories and retains the source line and column. Symlinks and `..` components alone do not indicate a private copy.
 
+When a native pointer parameter has no references in the compiled wrapper, the checker verifies the call boundary and skips pointee comparison for that parameter. A text and JSON import note explains the absence of access. Even a null check or a `sizeof` reference prevents this exemption.
+
 A retained conversion to a scalar pointer supplies the native pointee type. The checker compares category, size, alignment, signedness and applicable enum values, using actual compiler measurements for `ccac`. An ambiguous byte cast alone supplies no wider type. A byte length cannot override a wider typed access.
 
 A wrapper can take a `void *` or byte pointer and cast it to a single record type. The checker follows explicit casts, implicit `void *` conversions in local initializers and typed call arguments, and one unchanged local. It then measures the record. A separate definition triggers `PRIVATE_RECORD_COPY`, a nonfatal warning. Waiving the warning leaves every layout check active. Conflicting casts, reassigned aliases and unexplained pointer uses remain unverified. A conversion back to `void *`, to a different pointee or to an integer invalidates the cast evidence. A validation helper that also reads the pointee cannot justify an independent cast. A typed guest facade may supply a trailing 32-bit `sizeof` argument for its final record pointee.

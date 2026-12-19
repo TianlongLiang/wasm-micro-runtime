@@ -518,3 +518,41 @@ def test_inferred_scalar_uses_vendor_compiler_measurements(monkeypatch):
     monkeypatch.setattr(ccac,"measure",measure)
     ccac._measure_types(unit,[fn])
     assert (typ["size"],typ["align"],typ["signed"]) == (2,2,True)
+
+
+@pytest.mark.parametrize("body,unused", [("return 0;",True), ("(void)data; return 0;",False),
+    ("return data != 0;",False), ("return ((char *)data)[0];",False),
+    ("void *p=data; return 0;",False), ("return sizeof(data);",False),
+    ("return sizeof(char[(unsigned long)data]);",False)])
+def test_unused_pointer_requires_no_compiled_reference(tmp_path, body, unused):
+    facts = extract(tmp_path, "int wrapper(void *env,void *data) {"+body+"}")
+    wrapper = next(f for f in facts["functions"] if f["name"] == "wrapper")
+    assert any(e.get("kind") == "unused_pointer" for e in wrapper["memory_evidence"]) == unused
+
+
+def test_unused_pointer_needs_no_layout_and_reports_the_reason():
+    native = {"function":{"params":[{}, {"kind":"pointer","pointee":{"kind":"void"}}],
+                          "memory_evidence":[{"kind":"unused_pointer","param":0}]},
+              "signature":"(*)i"}
+    guest = {"params":[{"kind":"pointer","pointee":{"kind":"record","record":"missing"}}]}
+    issues, records = memory(native,guest,{}, {})
+    assert not records
+    assert [(f["status"],f["code"]) for f in issues] == [("verified","UNUSED_POINTER")]
+    assert "does not access" in issues[0]["message"]
+
+
+
+def test_unused_pointer_note_survives_json_and_text_report(monkeypatch, capsys):
+    import utils.audit as audit
+    from utils.report import render
+    monkeypatch.setattr(audit, "check_lowering", lambda *args: [])
+    monkeypatch.setattr(audit, "check_wrapper", lambda *args: [])
+    row = {"function":{"name":"wrapper", "params":[{}, {"kind":"pointer","pointee":{"kind":"void"}}],
+                       "memory_evidence":[{"kind":"unused_pointer","param":0}]},
+           "unit":{}, "signature":"(*)i", "mode":"normal"}
+    guest = {"params":[{"kind":"pointer","pointee":{"kind":"record","record":"missing"}}]}
+    imp = {"module":"port", "field":"read", "status":"verified"}
+    assert audit._check_import(imp,row,(guest,{}),True) == []
+    assert "does not access" in imp["notes"][0]["message"]
+    render({"imports":[imp],"findings":[],"exit_code":0,"coverage":{}}, "text")
+    assert "does not access" in capsys.readouterr().out

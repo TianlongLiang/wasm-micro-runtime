@@ -82,6 +82,8 @@ def _roles(nparams, gparams, codes, evidence):
             kind = candidate.get("kind")
             if kind == "buffer" and all(_byte_pointer(t, True) for t in (nt, gt)):
                 mapping = candidate
+            elif kind == "unused_pointer" and all(t.get("kind") == "pointer" for t in (nt, gt)):
+                mapping = candidate
             elif kind == "opaque_handle" and all(
                     t.get("kind") == "pointer" and t.get("pointee", {}).get("kind") == "void"
                     for t in (nt, gt)):
@@ -174,6 +176,10 @@ def check_memory(registration, guest_function, native_unit, guest_unit):
         kind = mapping.get("kind")
         if mapping:
             _check_length(mapping, index, codes, native_params, guest_params, add)
+        if kind == "unused_pointer":
+            add("verified", "UNUSED_POINTER", path,
+                "Native wrapper does not access this pointee in the selected configuration")
+            continue
         if kind == "opaque_handle":
             continue
         if kind == "offset":

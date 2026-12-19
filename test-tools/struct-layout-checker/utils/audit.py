@@ -50,7 +50,10 @@ def _check_import(imp, row, declaration, registrations_complete):
     if fn and row["function"] and row["mode"] != "raw" and not row["function"].get("probe_error"):
         imp["wrapper"] = row["function"]["name"]
         memory, imp["records"] = check_memory(row, fn, row["unit"], unit)
-        issues.extend(memory)
+        notes = [item for item in memory if item["code"] == "UNUSED_POINTER"]
+        if notes:
+            imp["notes"] = [dict(path=item["path"], message=item["message"]) for item in notes]
+        issues.extend(item for item in memory if item["code"] != "UNUSED_POINTER")
     return issues
 
 

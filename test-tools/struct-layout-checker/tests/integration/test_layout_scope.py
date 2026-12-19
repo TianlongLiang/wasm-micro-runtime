@@ -127,7 +127,7 @@ typedef struct { unsigned event_id; unsigned kind; union { MEMBERS } payload; } 
         + """
 typedef void *wasm_exec_env_t;
 typedef struct NativeSymbol { const char *symbol; void *func_ptr; const char *signature; void *attachment; } NativeSymbol;
-static void update(wasm_exec_env_t env,Event *p) {}
+static void update(wasm_exec_env_t env,Event *p) {p->event_id = 0;}
 static NativeSymbol symbols[]={{"update",update,"(*)",0}};
 extern int wasm_runtime_register_natives(const char *,NativeSymbol *,unsigned);
 void install(void) {wasm_runtime_register_natives("env",symbols,1);}

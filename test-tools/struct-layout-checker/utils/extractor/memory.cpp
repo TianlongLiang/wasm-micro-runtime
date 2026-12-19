@@ -471,6 +471,11 @@ class MemoryFacts : public RecursiveASTVisitor<MemoryFacts>
                     (*item)["pointee_uses"] = true;
             }
         }
+        if (function->hasBody())
+            for (auto *p : function->parameters())
+                if (p->getType()->isPointerType() && uses[p] == 0
+                    && !p->isReferenced())
+                    add(p, llvm::json::Object{ { "kind", "unused_pointer" } });
         bool resultKnown = !returned.empty();
         for (auto *expr : returned)
             resultKnown &= offsetResult(expr);

@@ -382,7 +382,7 @@ int port_set_rate(wasm_exec_env_t exec_env, void *rate, uint32_t size)
 
 In the selected configuration, the native side does not access the memory, so there is no layout to compare. The checker reports `MEMORY_ROLE` unverified. On the firmware, this affected five imports.
 
-**Fix.** Verify a pointer parameter that has no use in the compiled body, and state in the report that the native side does not access the pointee.
+**Implemented.** When a native pointer parameter has no references in the compiled wrapper, the checker verifies the call boundary and skips pointee comparison for that parameter. A text and JSON import note explains the absence of access. Even a null check or a `sizeof` reference prevents this exemption.
 
 #### C5. Anonymous unions
 
