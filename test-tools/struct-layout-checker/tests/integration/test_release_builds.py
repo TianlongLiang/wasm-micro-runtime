@@ -153,7 +153,7 @@ def test_preprocessed_native_preserves_layout_and_registration(tmp_path, compile
     assert result["exit_code"] == 1, result
     assert result["coverage"]["providers"] == 3
     assert any(f["path"] == "param[0].status" for f in result["findings"])
-    assert any(f["code"] == "FEATURE_CONFIG" for f in result["findings"])
+    assert not any(f["code"] == "FEATURE_CONFIG" for f in result["findings"])
 
 
 @pytest.mark.parametrize("mutation", [None, "short"])
@@ -224,7 +224,23 @@ def test_preprocessed_native_cannot_silently_lose_feature_configuration(
     )
     rows, errors = providers(read_units(tmp_path, "native"))
     assert len(rows) == 3
-    assert any(f["code"] == "FEATURE_CONFIG" and "native.i" in f["message"] for f in errors)
+    assert not errors
+    assert all(row["features"]["unknown"] for row in rows)
+    assert invoke(tmp_path, "lint")["exit_code"] == 0
+    text = generated.read_text()
+    assert '"(i)"' in text
+    generated.write_text(text.replace('"(i)"', '"(r)"'))
+    report = invoke(tmp_path, "lint")
+    assert report["exit_code"] == 2
+    assert [(f["field"], f["code"]) for f in report["findings"]] == [
+        ("print_int", "FEATURE_CONFIG")
+    ]
+    assert "native.i" in report["findings"][0]["message"]
+    waiver = tmp_path / "waiver.json"
+    waiver.write_text(json.dumps([{"import": "env.print_int", "code": "FEATURE_CONFIG",
+                                   "path": "", "reason": "Reviewed generated configuration"}]))
+    waived = invoke(tmp_path, "lint", "--waivers", waiver)
+    assert waived["exit_code"] == 0 and len(waived["waived"]) == 1
 
 
 def test_lost_reference_configuration_cannot_become_a_signature_mismatch():

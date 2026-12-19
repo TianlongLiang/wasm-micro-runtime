@@ -73,9 +73,7 @@ def _features(units, findings):
     features = {}
     unknown = [unit["source"] for unit in units if unit.get("feature_macros_lost")]
     if unknown:
-        findings.append(finding("unverified", "FEATURE_CONFIG",
-                                "feature macros were lost in preprocessed native inputs: "
-                                + ", ".join(unknown)))
+        features["preprocessed"] = unknown
         features["unknown"] = True
     for macro, name in (("REF_TYPES", "reference_types"), ("GC", "gc"),
                         ("STRINGREF", "stringref"), ("MEMORY64", "memory64")):

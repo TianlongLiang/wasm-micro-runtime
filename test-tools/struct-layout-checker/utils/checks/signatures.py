@@ -170,8 +170,10 @@ def check_wrapper(registration, import_=None):
         return rows + [finding("unverified", "SIGNATURE_UNRESOLVED", "signature expression is unresolved and cannot be treated as NULL")]
     features = reg.get("features", {})
     if features.get("unknown") and "r" in (reg.get("signature") or ""):
-        return rows + [finding("unverified", "FEATURE_CONFIG",
-                               "reference signature requires known native feature settings")]
+        message = "reference signature requires known native feature settings"
+        if features.get("preprocessed"):
+            message += " lost during preprocessing of " + ", ".join(features["preprocessed"])
+        return rows + [finding("unverified", "FEATURE_CONFIG", message)]
     try:
         shape = decode(reg.get("signature"), features)
     except ValueError as exc:

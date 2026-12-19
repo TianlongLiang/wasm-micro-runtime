@@ -304,7 +304,7 @@ Plain `char` is signed on wasm32 and x86, and unsigned by default on Arm, AArch6
 
 A preprocessed native input loses WAMR's feature macros, and the checker adds one `FEATURE_CONFIG` finding without an import. Waivers require an import, so a native build that compiles generated `.i` files can never exit 0. This happens even when no registration uses an `r` (externref) signature, which `signatures.py` already checks for each registration.
 
-**Fix.** Attach the finding to the registrations whose signatures depend on the lost macros, or drop it when none do.
+**Implemented.** Lost preprocessor macros produce `FEATURE_CONFIG` only for registrations using `r`. The finding names the affected input and supports an exact import waiver. Conflicting macro definitions still produce a configuration error.
 
 #### C1. More registration loop shapes
 
