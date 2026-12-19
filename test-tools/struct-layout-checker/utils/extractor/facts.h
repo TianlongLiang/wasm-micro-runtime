@@ -13,8 +13,24 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace wamr {
+// A complete walk over a constant array. Each row supplies either a
+// getter or a table and count. Resolution and reporting stay with the caller.
+struct RegistrationLoop {
+    struct Row {
+        const clang::Expr *module, *getter, *table, *count;
+    };
+    const clang::ForStmt *loop;
+    const clang::Expr *initial, *limit;
+    std::vector<Row> rows;
+    llvm::json::Array failureHelpers;
+};
+std::optional<RegistrationLoop>
+registrationLoop(clang::ASTContext &, const clang::CallExpr *);
+bool isNativeSymbol(clang::QualType);
+
 std::string
 location(clang::ASTContext &, clang::SourceLocation);
 std::string

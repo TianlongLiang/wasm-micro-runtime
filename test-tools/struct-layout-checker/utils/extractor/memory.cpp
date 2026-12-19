@@ -20,7 +20,7 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
     std::set<const ValueDecl *> modified;
     std::set<const ValueDecl *> escapedOrIncremented;
     llvm::json::Array observations;
-    std::map<const ParmVarDecl *, unsigned> uses, handleUses;
+    std::map<const ParmVarDecl *, unsigned> handleUses;
     std::set<const ParmVarDecl *> convertedOrDiscarded;
     std::vector<const Expr *> returned;
     std::vector<const CallExpr *> helperCalls;
@@ -31,7 +31,6 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
     std::map<const ParmVarDecl *, std::vector<const CastExpr *>>
         typedConversions;
     std::map<const ValueDecl *, std::vector<const DeclRefExpr *>> references;
-    std::map<const ValueDecl *, unsigned> aliasUses;
     std::map<const ParmVarDecl *, std::set<const DeclRefExpr *>> recordUses;
     std::map<const ParmVarDecl *, std::set<const VarDecl *>> castAliases;
     std::set<const ParmVarDecl *> indirectRecordCasts;
@@ -524,10 +523,6 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
     bool VisitDeclRefExpr(DeclRefExpr *ref)
     {
         references[ref->getDecl()].push_back(ref);
-        if (auto *p = dyn_cast<ParmVarDecl>(ref->getDecl()))
-            ++uses[p];
-        else if (ref->getType()->isPointerType())
-            ++aliasUses[ref->getDecl()];
         return true;
     }
     bool VisitUnaryOperator(UnaryOperator *op)
@@ -659,11 +654,10 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
         }
         return true;
     }
-    llvm::json::Array finish()
+
+  private:
+    void emitOffsets()
     {
-        if (function->hasBody())
-            TraverseStmt(function->getBody());
-        checkTypedCasts();
         std::map<const ParmVarDecl *, QualType> offsetTypes;
         std::set<const ParmVarDecl *> invalidOffsets;
         if (!offsetCalls.empty())
@@ -696,48 +690,63 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
                            { "kind", "offset" },
                            { "native_type",
                              typeFact(ctx, pointer->getPointeeType()) } });
+    }
+
+    static llvm::json::Object helperIdentity(const CallExpr *call)
+    {
+        auto *callee = call->getDirectCallee();
+        return llvm::json::Object{ { "function", callee->getNameAsString() },
+                                   { "internal", callee->getFormalLinkage()
+                                                     == Linkage::Internal } };
+    }
+
+    void emitHelperCalls()
+    {
         for (auto *call : helperCalls) {
-            for (auto *arg : call->arguments()) {
-                auto *ref = dyn_cast<DeclRefExpr>(arg->IgnoreParenImpCasts());
-                auto *p = ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;
-                if (p && erased(p->getType()) && erased(arg->getType())) {
-                    recordUses[p].insert(ref);
-                    rawRecordCalls[p].push_back(call);
-                }
-            }
             llvm::json::Array arguments;
             bool mapped = false;
             for (auto *arg : call->arguments()) {
+                auto *ref = dyn_cast<DeclRefExpr>(arg->IgnoreParenImpCasts());
+                auto *direct =
+                    ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;
+                if (direct && erased(direct->getType())
+                    && erased(arg->getType())) {
+                    recordUses[direct].insert(ref);
+                    rawRecordCalls[direct].push_back(call);
+                }
+                // Helpers can pass data in their first argument. Only a
+                // bound wrapper reserves that slot for the environment.
                 auto *p = helperArgument(arg);
                 if (p && !modified.count(p)) {
                     arguments.push_back((int64_t)p->getFunctionScopeIndex()
                                         - 1);
-                    // A helper's first argument may carry the wrapper's data.
-                    // Only the bound wrapper reserves it for the environment.
                     mapped = true;
                 }
                 else
                     arguments.push_back(nullptr);
             }
-            if (mapped)
-                observations.push_back(llvm::json::Object{
-                    { "kind", "helper_call" },
-                    { "function", call->getDirectCallee()->getNameAsString() },
-                    { "internal", call->getDirectCallee()->getFormalLinkage()
-                                      == Linkage::Internal },
-                    { "arguments", std::move(arguments) } });
+            if (mapped) {
+                auto item = helperIdentity(call);
+                item["kind"] = "helper_call";
+                item["arguments"] = std::move(arguments);
+                observations.push_back(std::move(item));
+            }
         }
+    }
+
+    void emitTypedConversions()
+    {
         for (auto &[p, casts] : typedConversions) {
             auto pointer = casts.front()->getType();
             bool valid = !modified.count(p) && !indirectRecordCasts.count(p)
-                         && uses[p] == recordUses[p].size();
+                         && references[p].size() == recordUses[p].size();
             for (auto *cast : casts) {
                 bool consumed = false;
                 valid &= samePointer(pointer, cast->getType())
                          && retainedUse(cast, pointer, consumed) && consumed;
             }
             for (auto *alias : castAliases[p])
-                valid &= !modified.count(alias) && aliasUses[alias] == 1
+                valid &= !modified.count(alias) && references[alias].size() == 1
                          && !alias->getType().isVolatileQualified();
             for (auto &[local, init] : aliases) {
                 auto *cast = dyn_cast_or_null<CastExpr>(init->IgnoreParens());
@@ -758,11 +767,9 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
                 for (unsigned i = 0; i < call->getNumArgs(); ++i)
                     if (directParameter(call->getArg(i)) == p)
                         positions.push_back((int64_t)i - 1);
-                helpers.push_back(llvm::json::Object{
-                    { "function", call->getDirectCallee()->getNameAsString() },
-                    { "internal", call->getDirectCallee()->getFormalLinkage()
-                                      == Linkage::Internal },
-                    { "positions", std::move(positions) } });
+                auto helper = helperIdentity(call);
+                helper["positions"] = std::move(positions);
+                helpers.push_back(std::move(helper));
             }
             add(p,
                 llvm::json::Object{
@@ -770,9 +777,13 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
                     { "native_type", typeFact(ctx, pointer->getPointeeType()) },
                     { "helpers", std::move(helpers) } });
         }
+    }
+
+    void emitPointerRoles()
+    {
         for (auto *p : function->parameters())
             if (p->getType()->isPointerType() && convertedOrDiscarded.count(p)
-                && uses[p] == handleUses[p])
+                && references[p].size() == handleUses[p])
                 add(p, llvm::json::Object{ { "kind", "opaque_handle" } });
         // A helper that also reads the bytes cannot justify a caller's
         // independent typed cast solely by checking its bounds.
@@ -783,21 +794,39 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
             auto index = item->getInteger("param");
             if (index && *index + 1 < function->getNumParams()) {
                 auto *p = function->getParamDecl(*index + 1);
-                if (uses[p] != handleUses[p])
+                if (references[p].size() != handleUses[p])
                     (*item)["pointee_uses"] = true;
             }
         }
-        if (function->hasBody())
-            for (auto *p : function->parameters())
-                if (p->getType()->isPointerType() && uses[p] == 0
-                    && !p->isReferenced())
-                    add(p, llvm::json::Object{ { "kind", "unused_pointer" } });
+        for (auto *p : function->parameters())
+            if (p->getType()->isPointerType() && references[p].empty()
+                && !p->isReferenced())
+                add(p, llvm::json::Object{ { "kind", "unused_pointer" } });
+    }
+
+    void emitReturnOffset()
+    {
         bool resultKnown = !returned.empty();
         for (auto *expr : returned)
             resultKnown &= offsetResult(expr);
         if (resultKnown && convertedReturn)
             observations.push_back(
                 llvm::json::Object{ { "kind", "result_offset" } });
+    }
+
+  public:
+    llvm::json::Array finish()
+    {
+        if (!function->hasBody())
+            return {};
+        TraverseStmt(function->getBody());
+        checkTypedCasts();
+        emitOffsets();
+        // The cast proof includes uses in direct helper calls.
+        emitHelperCalls();
+        emitTypedConversions();
+        emitPointerRoles();
+        emitReturnOffset();
         return std::move(observations);
     }
 };

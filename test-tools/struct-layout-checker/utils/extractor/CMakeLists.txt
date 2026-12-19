@@ -18,7 +18,7 @@ find_library(WAMR_LLVM_LIBRARY NAMES LLVM LLVM-${major} PATHS "${WAMR_LLVM_ROOT}
 find_library(WAMR_CLANG_LIBRARY NAMES clang-cpp clang-cpp${major} PATHS "${WAMR_LLVM_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
 set(WAMR_CLANG_RESOURCE_DIR "${WAMR_LLVM_ROOT}/lib/clang/${major}" CACHE PATH "Clang builtin headers")
 
-add_executable(wamr-api-extract main.cpp native.cpp memory.cpp records.cpp wasm.cpp)
+add_executable(wamr-api-extract main.cpp native.cpp registration_loop.cpp memory.cpp records.cpp wasm.cpp)
 target_compile_features(wamr-api-extract PRIVATE cxx_std_17)
 target_include_directories(wamr-api-extract PRIVATE "${include_dir}")
 target_compile_definitions(wamr-api-extract PRIVATE WAMR_CLANG_RESOURCE_DIR="${WAMR_CLANG_RESOURCE_DIR}")
