@@ -5,6 +5,7 @@ from itertools import groupby
 from os.path import commonprefix
 
 from ..compiler.layouts import union_groups
+from ..compiler.path_mapping import source_position
 from ..reporting.findings import finding
 
 
@@ -110,7 +111,24 @@ def type_shape(value, unit):
     return semantic(value)
 
 
-def _enum_difference(guest, native, path, code, **locations):
+def _private_enum_extension(guest, native):
+    """Allow a sentinel to shorten the common prefix of a private enum."""
+
+    def variants(values):
+        prefix = commonprefix(list(values))
+        lengths = [0, *(i + 1 for i, ch in enumerate(prefix) if ch == "_")]
+        return [{key[length:]: value for key, value in values.items()} for length in lengths]
+
+    return any(
+        (g.keys() < n.keys() or n.keys() < g.keys())
+        and g.keys() & n.keys()
+        and all(g[key] == n[key] for key in g.keys() & n.keys())
+        for g in variants(guest)
+        for n in variants(native)
+    )
+
+
+def _enum_difference(guest, native, path, code, *, private=False, **locations):
     """Pair enumerators by exact names or suffixes after a shared prefix."""
     gv, nv = guest.get("values"), native.get("values")
     state, reason = "mismatch", None
@@ -129,6 +147,9 @@ def _enum_difference(guest, native, path, code, **locations):
         gs, ns = suffixes(gv), suffixes(nv)
         if gs.keys() == ns.keys():
             gv, nv = gs, ns
+        elif private and _private_enum_extension(gv, nv):
+            state, code = "unverified", "LAYOUT_PRIVATE_ENUM"
+            reason = "Private enum has additional enumerators with no shared partner"
         elif all(gs[key] == ns[key] for key in gs.keys() & ns.keys()) and sorted(
             map(str, gv.values())
         ) == sorted(map(str, nv.values())):
@@ -172,6 +193,16 @@ def _member_order(fields, aliases=None):
         )
 
 
+def separate_definitions(guest, native, guest_unit=None, native_unit=None):
+    """Compare source positions in the respective compilation directories."""
+    return bool(
+        guest.get("location")
+        and native.get("location")
+        and source_position(guest_unit or {}, guest["location"])
+        != source_position(native_unit or {}, native["location"])
+    )
+
+
 def compare_record(
     guest,
     native,
@@ -179,6 +210,8 @@ def compare_record(
     *,
     guest_records=None,
     native_records=None,
+    guest_unit=None,
+    native_unit=None,
     offset_fields=(),
     incomplete_offsets=(),
     checked=None,
@@ -189,6 +222,7 @@ def compare_record(
     union_layout = False
     union_schema = False
     char_reported = set()
+    private = False
     offset_paths = {_child(path, field) for field in offset_fields}
     uncertain_paths = {_child(path, field) for field in incomplete_offsets}
 
@@ -213,11 +247,13 @@ def compare_record(
             issue("mismatch", code, path, g, n)
 
     def enum(g, n, path):
-        difference = _enum_difference(g, n, path, "LAYOUT_ENUM", **current_locations)
+        difference = _enum_difference(
+            g, n, path, "LAYOUT_ENUM", private=private, **current_locations
+        )
         if difference:
             findings.append(difference)
 
-    def compare_type(g, n, path, offset=False):
+    def compare_type(g, n, path, offset=False, same_offset=True):
         gk, nk = g.get("kind"), n.get("kind")
         variable_extent = any(
             t.get("kind") == "array" and (not isinstance(t.get("count"), int) or t["count"] <= 0)
@@ -253,6 +289,37 @@ def compare_record(
                 )
             return
         if gk != nk:
+            if (
+                gk == "pointer"
+                and nk == "int"
+                and g.get("size") == 4
+                and n.get("size") == 4
+                and n.get("signed") is False
+                and same_offset
+            ):
+                issue(
+                    "unverified",
+                    "LAYOUT_POINTER",
+                    path,
+                    message="Embedded guest address has no observed application-offset conversion",
+                )
+                return
+            if (
+                private
+                and {gk, nk} == {"int", "enum"}
+                and g.get("size") == n.get("size")
+                and g.get("signed") is not None
+                and g.get("signed") == n.get("signed")
+            ):
+                issue(
+                    "unverified",
+                    "LAYOUT_PRIVATE_TYPE",
+                    path,
+                    gk,
+                    nk,
+                    "Private enum and integer have the same representation",
+                )
+                return
             issue("mismatch", "LAYOUT_TYPE", path, gk, nk)
             return
         if gk in ("int", "enum"):
@@ -307,7 +374,9 @@ def compare_record(
         elif gk == "array":
             if not variable_extent:
                 equal("LAYOUT_EXTENT", path, g.get("count"), n.get("count"))
-            compare_type(g.get("element", {}), n.get("element", {}), path + "[]")
+            compare_type(
+                g.get("element", {}), n.get("element", {}), path + "[]", same_offset=same_offset
+            )
         elif gk == "record":
             gr = (guest_records or {}).get(g.get("record"))
             nr = (native_records or {}).get(n.get("record"))
@@ -377,13 +446,14 @@ def compare_record(
             enum(gt, nt, path)
 
     def compare_nested(g, n, path):
-        nonlocal current_locations
-        previous = current_locations
+        nonlocal current_locations, private
+        previous, previous_private = current_locations, private
+        private = separate_definitions(g, n, guest_unit, native_unit)
         current_locations = dict(
             guest_location=g.get("location"), native_location=n.get("location")
         )
         compare_members(g, n, path)
-        current_locations = previous
+        current_locations, private = previous, previous_private
 
     def compare_members(g, n, path):
         nonlocal union_layout, union_schema
@@ -416,10 +486,17 @@ def compare_record(
             union_schema |= bool(g.get("guest_schema") or n.get("guest_schema"))
         for key, code in (
             ("size", "LAYOUT"),
-            ("align", "LAYOUT_ALIGNMENT"),
             ("endian", "LAYOUT_ENDIAN"),
         ):
             equal(code, _child(path, key), g.get(key), n.get(key))
+        # Only the address of the root object has an alignment requirement.
+        # Nested padding and field placement are covered by sizes and offsets.
+        if g is guest and n is native:
+            ga, na = g.get("align"), n.get("align")
+            if ga is None or na is None:
+                issue("unverified", "LAYOUT_EVIDENCE", _child(path, "align"), ga, na)
+            elif na > ga:
+                issue("mismatch", "LAYOUT_ALIGNMENT", _child(path, "align"), ga, na)
         gfields = g.get("fields")
         nfields = n.get("fields")
         if gfields is None or nfields is None:
@@ -450,16 +527,30 @@ def compare_record(
                     guest_field_location=gf.get("location"),
                     native_field_location=None if n.get("guest_schema") else nf.get("location"),
                 )
-            if "member_align" in gf or "member_align" in nf:
-                equal(
-                    "LAYOUT_ALIGNMENT", child_path, gf.get("member_align"), nf.get("member_align")
-                )
             if not name or not nf["name"]:
                 issue("unverified", "LAYOUT_EVIDENCE", child_path, message="Anonymous field")
             native_path = _child(path, nf["name"])
             offset = native_path in offset_paths and gf["type"]["kind"] == "pointer"
             if not offset:
-                equal("LAYOUT_FIELD", child_path, name, nf["name"])
+                if (
+                    private
+                    and name != nf["name"]
+                    and name
+                    and nf["name"]
+                    and g.get("size") == n.get("size")
+                    and gf.get("offset") == nf.get("offset")
+                    and gf["type"].get("size") == nf["type"].get("size")
+                ):
+                    issue(
+                        "unverified",
+                        "LAYOUT_PRIVATE_FIELD",
+                        child_path,
+                        name,
+                        nf["name"],
+                        "Private record field names differ",
+                    )
+                else:
+                    equal("LAYOUT_FIELD", child_path, name, nf["name"])
             elif native_path in uncertain_paths:
                 issue(
                     "unverified",
@@ -471,7 +562,13 @@ def compare_record(
                 compare_bitfield(gf, nf, child_path)
                 continue
             equal("LAYOUT", child_path, gf.get("offset"), nf.get("offset"))
-            compare_type(gf["type"], nf["type"], child_path, offset)
+            compare_type(
+                gf["type"],
+                nf["type"],
+                child_path,
+                offset,
+                same_offset=(gf.get("offset") is not None and gf.get("offset") == nf.get("offset")),
+            )
 
     compare_nested(guest, native, path)
     if checked is not None and not any(f["status"] == "unverified" for f in findings):

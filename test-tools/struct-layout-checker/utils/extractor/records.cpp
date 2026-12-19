@@ -5,6 +5,7 @@
 
 #include "facts.h"
 #include <functional>
+#include <algorithm>
 #include "clang/AST/Attr.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/Basic/TargetInfo.h"
@@ -56,8 +57,25 @@ location(ASTContext &ctx, SourceLocation loc)
 std::string
 recordId(ASTContext &ctx, const RecordDecl *r)
 {
-    return location(ctx, r->getCanonicalDecl()->getLocation()) + ":"
-           + r->getQualifiedNameAsString();
+    r = cast<RecordDecl>(r->getCanonicalDecl());
+    std::string name = r->getQualifiedNameAsString();
+    if (r->getName().empty()) {
+        if (const auto *alias = r->getTypedefNameForAnonDecl())
+            name += alias->getNameAsString();
+        for (const DeclContext *dc = r->getDeclContext(); dc;
+             dc = dc->getParent()) {
+            if (const auto *parent = dyn_cast<RecordDecl>(dc)) {
+                std::string component = parent->getNameAsString();
+                if (component.empty())
+                    if (const auto *alias = parent->getTypedefNameForAnonDecl())
+                        component = alias->getNameAsString();
+                auto site = location(ctx, parent->getLocation());
+                std::replace(site.begin(), site.end(), ':', '_');
+                name += "/" + component + "@" + site;
+            }
+        }
+    }
+    return location(ctx, r->getLocation()) + ":" + name;
 }
 
 llvm::json::Object

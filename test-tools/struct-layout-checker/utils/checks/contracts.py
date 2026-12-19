@@ -1,8 +1,7 @@
 """Classify guest memory roles and check their compiler-derived evidence."""
 
-from ..compiler.path_mapping import source_position
 from ..reporting.findings import finding
-from .compare import compare_record
+from .compare import compare_record, separate_definitions
 from .signatures import registration_signature
 
 SCALAR_KINDS = {"int", "float", "enum", "bool"}
@@ -130,15 +129,6 @@ def _pointer_issue(native, guest, code, declaration, path):
     return None
 
 
-def _different_definition(guest, native, guest_unit, native_unit):
-    return guest.get("name") != native.get("name") or (
-        guest.get("location")
-        and native.get("location")
-        and source_position(guest_unit, guest["location"])
-        != source_position(native_unit, native["location"])
-    )
-
-
 def _matches_element(mapping, pointee, record):
     spelling = " ".join(
         part
@@ -196,7 +186,10 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
             )
             add("unverified", "MEMORY_EVIDENCE", path, message)
             return
-        if inferred and _different_definition(guest_record, native_record, guest_unit, native_unit):
+        if inferred and (
+            guest_record.get("name") != native_record.get("name")
+            or separate_definitions(guest_record, native_record, guest_unit, native_unit)
+        ):
             add(
                 "warning",
                 "PRIVATE_RECORD_COPY",
@@ -228,6 +221,8 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
                 native_record,
                 path,
                 native_records=native_records,
+                guest_unit=guest_unit,
+                native_unit=native_unit,
                 guest_records=guest_records,
                 offset_fields=offsets,
                 incomplete_offsets=incomplete,

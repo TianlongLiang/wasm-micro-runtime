@@ -176,7 +176,7 @@ def test_union_pointer_offset_uses_explicit_conversion_evidence():
     native = copy.deepcopy(guest)
     native["fields"][0]["type"] = integer()
     assert compare_record(guest, native, offset_fields={"p"}) == []
-    assert "LAYOUT_TYPE" in codes(guest, native)
+    assert "LAYOUT_POINTER" in codes(guest, native)
     native["fields"][0]["type"]["signed"] = True
     assert "LAYOUT_REPRESENTATION" in codes(guest, native, offset_fields={"p"})
     native["fields"][0]["type"] = integer(8)
@@ -274,3 +274,90 @@ def test_unknown_native_type_is_incomplete_even_with_known_guest_type():
     assert any(
         f["code"] == "LAYOUT" and f["status"] == "mismatch" for f in compare_record(guest, native)
     )
+
+
+def test_root_alignment_only_requires_native_alignment():
+    guest = record(align=8)
+    assert compare_record(guest, record(align=4)) == []
+    assert compare_record(guest, record(align=8)) == []
+    assert any(
+        f["status"] == "mismatch" and f["code"] == "LAYOUT_ALIGNMENT"
+        for f in compare_record(record(align=1), record(align=4))
+    )
+    native = record(align=1, size=9)
+    assert "LAYOUT" in codes(guest, native)
+
+
+def test_nested_alignment_is_covered_by_offsets_and_sizes():
+    nested = {"kind": "record", "record": "child", "size": 8}
+    guest = record([{"name": "item", "offset": 0, "type": nested}])
+    kwargs = dict(
+        guest_records={"child": record(align=1)}, native_records={"child": record(align=4)}
+    )
+    assert compare_record(guest, copy.deepcopy(guest), **kwargs) == []
+    kwargs["native_records"]["child"]["fields"][0]["offset"] = 4
+    assert "LAYOUT" in codes(guest, copy.deepcopy(guest), **kwargs)
+
+
+def test_private_copy_names_and_enum_forms_are_unverified():
+    guest = enum_record({"DEMO_SLOW": 0, "DEMO_FAST": 1})
+    guest["location"] = "shared.h:1:1"
+    native = enum_record({"SVC_SLOW": 0, "SVC_FAST": 1, "SVC_COUNT": 2})
+    native["location"] = "private.h:1:1"
+    results = compare_record(guest, native)
+    assert [(f["status"], f["code"]) for f in results] == [("unverified", "LAYOUT_PRIVATE_ENUM")]
+    native["fields"][0]["type"] = integer()
+    assert [(f["status"], f["code"]) for f in compare_record(guest, native)] == [
+        ("unverified", "LAYOUT_PRIVATE_TYPE")
+    ]
+    native["fields"][0]["name"] = "mode"
+    assert "LAYOUT_PRIVATE_FIELD" in codes(guest, native)
+    native["location"] = guest["location"]
+    assert {"LAYOUT_TYPE", "LAYOUT_FIELD"} <= codes(guest, native)
+
+
+def test_private_copy_semantic_and_representation_changes_remain_mismatches():
+    guest = enum_record({"DEMO_SLOW": 0, "DEMO_FAST": 1})
+    guest["location"] = "shared.h:1:1"
+    native = enum_record({"SVC_SLOW": 0, "SVC_FAST": 2, "SVC_COUNT": 3})
+    native["location"] = "private.h:1:1"
+    assert any(
+        f["code"] == "LAYOUT_ENUM" and f["status"] == "mismatch"
+        for f in compare_record(guest, native)
+    )
+    native["fields"][0]["type"] = integer(signed=True)
+    assert "LAYOUT_TYPE" in codes(guest, native)
+    native["fields"][0]["type"] = integer(8)
+    assert "LAYOUT" in codes(guest, native)
+    native = copy.deepcopy(guest)
+    native["fields"][0]["type"]["values"]["DEMO_COUNT"] = 2
+    assert any(
+        f["code"] == "LAYOUT_ENUM" and f["status"] == "mismatch"
+        for f in compare_record(guest, native)
+    )
+
+
+def test_private_enum_sentinel_with_a_shorter_prefix():
+    guest = enum_record({"DEMO_SPEED_SLOW": 0, "DEMO_SPEED_FAST": 1})
+    guest["location"] = "shared.h:1:1"
+    native = enum_record({"SVC_SPEED_SLOW": 0, "SVC_SPEED_FAST": 1, "SVC_COUNT": 2})
+    native["location"] = "private.h:1:1"
+    assert [(f["status"], f["code"]) for f in compare_record(guest, native)] == [
+        ("unverified", "LAYOUT_PRIVATE_ENUM")
+    ]
+    native["fields"][0]["type"]["values"]["SVC_SPEED_FAST"] = 2
+    assert any(f["status"] == "mismatch" for f in compare_record(guest, native))
+
+
+def test_embedded_pointer_unsigned_offset_is_incomplete_without_conversion():
+    guest = record([{"name": "data", "offset": 0, "type": {"kind": "pointer", "size": 4}}])
+    native = record([{"name": "data", "offset": 0, "type": integer()}])
+    results = compare_record(guest, native)
+    assert [(f["status"], f["code"]) for f in results] == [("unverified", "LAYOUT_POINTER")]
+    assert compare_record(guest, native, offset_fields={"data"}) == []
+    native["fields"][0]["type"]["signed"] = True
+    assert "LAYOUT_TYPE" in codes(guest, native)
+    native["fields"][0]["type"] = integer(8)
+    assert {"LAYOUT", "LAYOUT_TYPE"} <= codes(guest, native)
+    native["fields"][0].update(type=integer(), offset=4)
+    assert {"LAYOUT", "LAYOUT_TYPE"} <= codes(guest, native)

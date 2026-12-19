@@ -314,8 +314,10 @@ def test_promoted_anonymous_union_records_and_following_field(tmp_path, compiler
     reordered["fields"][1:3] = reversed(reordered["fields"][1:3])
     assert compare_record(root, reordered, guest_records=actual, native_records=actual) == []
     reordered["fields"][1]["member_align"] = 1
+    assert compare_record(root, reordered, guest_records=actual, native_records=actual) == []
+    reordered["fields"][1]["offset"] += 1
     assert any(
-        f["code"] == "LAYOUT_ALIGNMENT"
+        f["code"] == "LAYOUT"
         for f in compare_record(root, reordered, guest_records=actual, native_records=actual)
     )
     changed = copy.deepcopy(root)

@@ -237,6 +237,10 @@ def test_private_copy_compares_resolved_source_positions(tmp_path, suffix, priva
     issues, checked = memory(reg, guest, native, records)
     assert checked
     assert any(f["code"] == "PRIVATE_RECORD_COPY" for f in issues) is private
+    native["host:1"]["fields"][0]["name"] = "other"
+    issues, _ = memory(reg, guest, native, records)
+    expected = ("unverified", "LAYOUT_PRIVATE_FIELD") if private else ("mismatch", "LAYOUT_FIELD")
+    assert expected in [(f["status"], f["code"]) for f in issues]
 
 
 @pytest.mark.parametrize(

@@ -47,7 +47,11 @@ def measure_records(unit, ids, command):
     Discovery supplies type names, field paths and enumerator names. The
     compiler supplies offsets, widths, alignments, signedness and values.
     """
-    records = {r["id"]: r for r in unit["records"]}
+    records, ambiguous = {}, set()
+    for rec in unit["records"]:
+        if rec["id"] in records:
+            ambiguous.add(rec["id"])
+        records[rec["id"]] = rec
     measured, scalars, shapes, bitfields = {}, [], [], []
     batch = ConstantBatch()
     read = batch.read
@@ -89,6 +93,8 @@ def measure_records(unit, ids, command):
                 batch.enum_values(typ, wide=wide)
 
     def record(key, member=None):
+        if key in ambiguous:
+            raise ValueError(f"ambiguous record identity for probe {key}")
         if key in measured:
             return
         if key not in records:

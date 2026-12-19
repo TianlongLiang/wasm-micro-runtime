@@ -369,5 +369,9 @@ static int wrap(wasm_exec_env_t env, struct Message *p) {{ return !!{action}; }}
 """
     build_api(tmp_path, guest, wrapper, "(*)i")
     report = invoke(tmp_path)
-    assert report["exit_code"] == (0 if translate else 1), report
-    assert report["imports"][0]["records"][0]["union_layout_only"]
+    expected = 0 if translate else (2 if native_name == "addr" else 1)
+    assert report["exit_code"] == expected, report
+    if translate:
+        assert report["imports"][0]["records"][0]["union_layout_only"]
+    else:
+        assert any(f["code"] == "LAYOUT_POINTER" for f in report["findings"])
