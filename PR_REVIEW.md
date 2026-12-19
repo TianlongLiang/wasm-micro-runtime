@@ -286,7 +286,7 @@ The same members in a struct verify, because the checker accepts a guest pointer
 
 Plain `char` is signed on wasm32 and x86, and unsigned by default on Arm, AArch64 and ARC. A `char` array in a shared record therefore gives `LAYOUT_SIGNEDNESS` on those native targets, although both sides compile the same declaration. The finding is correct, because values above 127 differ. But it appears on every text field, gives no cause, and a waiver cannot accept a mismatch. On the firmware, it affected two name fields in five apps.
 
-**Fix.** When both sides declare plain `char`, report a dedicated code such as `CHAR_SIGNEDNESS`. Name the remedies in the message: build the guest with `-funsigned-char` to match the native target, or use `unsigned char` or `uint8_t` in shared records. Report it once per record, not once per import. Consider an unverified status for `char` arrays, which usually hold text or bytes, while scalar `char` fields stay mismatches.
+**Implemented.** `CHAR_SIGNEDNESS` reports plain `char` differences once per record definition pair in each app. Both scalars and arrays remain mismatches because values above 127 differ. For unsigned native `char`, use `-funsigned-char` in the guest, or share `unsigned char` or `uint8_t` fields. JSON lists additional imports under `also_affects`.
 
 #### P2. The same header reached through different paths
 

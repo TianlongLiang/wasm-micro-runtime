@@ -163,3 +163,43 @@ def test_private_enum_value_changes_and_unpaired_names():
     native = enum_record({"SVC_SLOW": 0, "SVC_FAST": 1})
     native["fields"][0]["type"]["signed"] = True
     assert "LAYOUT_SIGNEDNESS" in codes(guest, native)
+
+
+def test_plain_char_signedness_has_actionable_record_diagnostic():
+    byte = dict(integer(1, True), canonical="char", spelling="char")
+    guest = record([{"name": name, "offset": index * 3,
+                     "type": {"kind": "array", "size": 3, "count": 3, "element": byte.copy()}}
+                    for index, name in enumerate(("label", "name"))])
+    native = copy.deepcopy(guest)
+    for field in native["fields"]:
+        field["type"]["element"]["signed"] = False
+    results = compare_record(guest, native)
+    assert len(results) == 1
+    assert results[0]["code"] == "CHAR_SIGNEDNESS"
+    assert results[0]["status"] == "mismatch"
+    assert "-funsigned-char" in results[0]["message"]
+    assert "uint8_t" in results[0]["message"]
+    native["fields"][0]["type"]["element"]["canonical"] = "unsigned char"
+    assert "LAYOUT_SIGNEDNESS" in codes(guest, native)
+
+
+def test_scalar_plain_char_stays_mismatch():
+    guest = record([{"name": "value", "offset": 0,
+                     "type": dict(integer(1, True), canonical="char")}])
+    native = copy.deepcopy(guest)
+    native["fields"][0]["type"]["signed"] = False
+    assert any(f["status"] == "mismatch" and f["code"] == "CHAR_SIGNEDNESS"
+               for f in compare_record(guest, native))
+
+
+def test_plain_char_repeated_imports_retain_mismatch_status():
+    from utils.report import finding, summarize
+    findings = [finding("mismatch", "CHAR_SIGNEDNESS", "plain char", path="param[0].name",
+                        guest_location="types.h:1:1", native_location=location,
+                        module="port", field=field)
+                for field, location in (("read", "one.h:2:1"), ("write", "one.h:2:1"),
+                                        ("status", "two.h:2:1"))]
+    report = summarize(findings, {})
+    assert report["exit_code"] == 1
+    assert [item["field"] for item in report["findings"]] == ["read", "status"]
+    assert report["findings"][0]["also_affects"] == ["port.write"]

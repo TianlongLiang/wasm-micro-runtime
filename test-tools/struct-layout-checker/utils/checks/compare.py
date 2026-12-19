@@ -11,6 +11,7 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
     current_locations = {}
     union_layout = False
     union_schema = False
+    char_reported = set()
 
     def issue(status, code, path, expected=None, actual=None, message=None):
         findings.append(finding(status, code, message or
@@ -61,7 +62,19 @@ def compare_record(guest, native, path="", *, guest_records=None, native_records
             issue("mismatch", "LAYOUT_TYPE", path, gk, nk)
             return
         if gk in ("int", "enum"):
-            equal("LAYOUT_SIGNEDNESS", path, g.get("signed"), n.get("signed"))
+            plain_char = all(t.get("canonical", t.get("spelling", "")).replace(
+                "const", "").replace("volatile", "").strip() == "char" for t in (g, n))
+            if (plain_char and g.get("signed") is not None and n.get("signed") is not None
+                    and g["signed"] != n["signed"]):
+                key = tuple(current_locations.values())
+                if key not in char_reported:
+                    issue("mismatch", "CHAR_SIGNEDNESS", path, g["signed"], n["signed"],
+                          "Plain char has different signedness. Build the guest with "
+                          "-funsigned-char to match an unsigned-char native target, or "
+                          "use unsigned char or uint8_t in shared records")
+                    char_reported.add(key)
+            else:
+                equal("LAYOUT_SIGNEDNESS", path, g.get("signed"), n.get("signed"))
             if gk == "enum":
                 enum(g, n, path)
         elif gk == "bool":

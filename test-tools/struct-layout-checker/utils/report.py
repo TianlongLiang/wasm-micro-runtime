@@ -22,8 +22,22 @@ def exit_code(findings, modules=()):
 
 
 def summarize(findings, coverage, **details):
+    # Classify each import before grouping repeated plain-char mismatches.
+    grouped, records = [], {}
+    for item in findings:
+        key = item.get("guest_location"), item.get("native_location")
+        if item["code"] == "CHAR_SIGNEDNESS" and all(key):
+            if key in records:
+                if item.get("field"):
+                    name = f"{item['module']}.{item['field']}"
+                    others = records[key].setdefault("also_affects", [])
+                    if name not in others:
+                        others.append(name)
+                continue
+            records[key] = item = dict(item)
+        grouped.append(item)
     return {"version": 1, "exit_code": exit_code(findings, details.get("modules", [])),
-            "coverage": coverage, "findings": findings, **details}
+            "coverage": coverage, "findings": grouped, **details}
 
 
 def render(report, output):
@@ -51,6 +65,8 @@ def render(report, output):
         name = ".".join(item[k] for k in ("module", "field") if item.get(k))
         print(" ".join(filter(None, (item["code"], name, item["path"],
                                      item["message"], item.get("location")))))
+        if item.get("also_affects"):
+            print("  Also affects", ", ".join(item["also_affects"]))
     for item in report.get("waived", []):
         print("WAIVED", item["code"], f"{item['module']}.{item['field']}", item["path"], item["reason"])
     print(("PASS", "MISMATCH", "INCOMPLETE")[report["exit_code"]],

@@ -230,6 +230,8 @@ member names. Flexible arrays and promoted anonymous unions remain unverified.
 
 The checker rejects nonstandard Boolean bitfield widths. Conversion diagnostics are relaxed only inside generated bitfield initializers, preserving `-Werror` on application code.
 
+`CHAR_SIGNEDNESS` reports plain `char` differences once per record definition pair in each app. Both scalars and arrays remain mismatches because values above 127 differ. For unsigned native `char`, use `-funsigned-char` in the guest, or share `unsigned char` or `uint8_t` fields. JSON lists additional imports under `also_affects`.
+
 Enum comparisons first match exact names. For separately named definitions, each side drops its longest common prefix ending in `_`. Equal suffix sets, values, widths and signedness verify. Different values still fail. Equal values with unpaired suffixes stay unverified.
 
 A union member can represent a guest pointer as an unsigned 32-bit native offset when the wrapper explicitly converts that member. Active member selection remains unchecked.
