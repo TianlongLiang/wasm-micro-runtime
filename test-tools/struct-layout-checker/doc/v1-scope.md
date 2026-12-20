@@ -174,7 +174,7 @@ The distinction is **why** the checker reads a body. A getter or setup function 
 
 ### What is MEMORY_ROLE?
 
-The Wasm slot `i32` can carry a number or an application address. A `*` tells WAMR to convert an address. It cannot describe the bytes at that address. Both scopes use [`_pointer_issue`](../utils/checks/contracts.py#L55) for conversion rules. The default uses [`check_declared_memory`](../utils/checks/contracts.py#L101) and the optional pass uses [`check_memory`](../utils/checks/implementation.py#L83) to incorporate body evidence. `MEMORY_ROLE` is a finding code. Read the status, parameter path and message together.
+The Wasm slot `i32` can carry a number or a guest address. A `*` tells WAMR to convert an address. It cannot describe the bytes at that address. Both scopes use [the conversion and address rules](../utils/checks/contracts.py). The optional pass uses [implementation evidence](../utils/checks/implementation.py). `MEMORY_ROLE` concerns the Data Layout check. `ADDRESS_ABI` concerns the declared address representation. Read the level, status, path and message together.
 
 | Example | What today's result means |
 | --- | --- |
@@ -282,12 +282,16 @@ If the registration instead says `(*i)i`, the second slot is just an integer. A 
 
 ## 5. What does v1 verify?
 
-A declaration-focused check reports whether the linked call types, registration, native declaration and declared shared-memory layouts agree. It distinguishes an unresolved declared contract from an implementation the tool did not review.
+Each import reports two independent results. `call_abi` covers call slots and the declared representation of a guest address. `data_layout` covers pointee evidence, with `not_applicable` when no object comparison applies. A verified Call ABI alone cannot clear a missing memory contract. Both results describe the evidence before policy. Only the optional pass uses native implementation evidence.
 
 | Situation | Default interface verdict |
 | --- | --- |
+| A wasm32 data pointer is returned through `i` | The result must be a native unsigned 32-bit integer. Equivalent typedefs pass. The checker does not infer the validity of the returned address. |
+| A guest `Packet *` is passed as an explicit integer offset | Native `uint32_t` satisfies the call rule. The memory contract stays unverified without a native pointee. A signed offset fails the call rule. |
+| A raw guest `i32` carries a converted address | The ABI can verify while the missing pointee stays unverified. |
 | Both sides declare `Packet *` and the measured layouts agree | Verified for the declared interface |
 | Both declare `Packet *` with incompatible measured layouts | Mismatch |
+| Different struct nesting or union arms happen to give identical sample bytes | The structural rules remain strict. The API owner should align the shared definitions. |
 | Guest declares `Packet *` while the native side declares `void *` | Unverified memory contract |
 | Both declare byte buffers with a valid `*~` contract | Verified byte-buffer contract |
 | Declarations agree but the wrapper casts to `LegacyPacket *` | Declared interface verified, implementation usage unchecked |
@@ -317,7 +321,7 @@ Wrapper bodies and helpers --> Inferred uses --> Implementation diagnostics
 
 ### Comparison with the previous checker
 
-I replayed the four [review sets](../../../samples/wasm-api-check-review/README.md) on Linux with GCC 13, LLVM 18 and wasi-sdk 29. The optional check preserved the previous import and provider verdicts, diagnostic codes and paths, measured comparisons, coverage and exit statuses across all 76 configurations, including the unchanged lint runs. The table counts **217 import occurrences** across configurations. Some fixtures appear more than once.
+At the initial scope split in `7ac53933`, I replayed the four [review sets](../../../samples/wasm-api-check-review/README.md) on Linux with GCC 13, LLVM 18 and wasi-sdk 29. The optional check preserved the previous import and provider verdicts, diagnostic codes and paths, measured comparisons, coverage and exit statuses across all 76 configurations, including the unchanged lint runs. The table counts **217 import occurrences** across configurations. Some fixtures appear more than once.
 
 | Previous verdict | Default verified | Default unverified | Default mismatch | Default stated |
 | --- | ---: | ---: | ---: | ---: |
@@ -330,7 +334,7 @@ Of the 71 previously verified occurrences that now need review, 69 lack a declar
 
 All ten mismatch-to-verified changes came from repeated V12 and V20 scenarios. The declared types agree, but `port_push` and `more_pull` copy between incompatible private records. The optional check retains those diagnostics. Seventeen other mismatches became unverified because the default could no longer infer the types needed to prove a difference. The six unverified-to-verified changes concern internal copies and integer-address uses. The API code stayed the same throughout the comparison.
 
-The [Linux rerun at `45617f96`](implementation.md#what-the-linux-runs-showed) exercised 68 distinct imports from six wasm32 modules on x86-64 hosts. The default verified 41 and the optional pass verified 46. Neither reported an interface mismatch. Of the [27 unverified by default](implementation.md#why-27-imports-remain-unverified), 13 need guest SDK declarations and nine have unresolved socket contracts. Only `fd_read` and four builtin libc imports gained enough evidence from the optional pass to verify. These public fixtures cannot establish the exact impact on the private embedded project, whose sources and licensed compiler were unavailable.
+The [full Linux audit](wamr-native-api-audit.html) tested every registration in the 262-name pthread inventory. The [six-module sample](implementation.md#what-the-linux-runs-showed) checked 68 distinct imports on x86-64. The default verified 43 and the optional pass verified 46 in that sample. The [25 unverified by default](implementation.md#why-25-imports-remain-unverified) comprise 13 missing guest SDK declarations, nine socket contracts, `fd_read`, `free` and `memcpy`. The full audit supplies the missing SDK forwarding source and covers additional interfaces. The private embedded project and its licensed compiler were unavailable.
 
 ### Adopting the default
 

@@ -45,17 +45,23 @@ The [signature decoder](../utils/checks/signatures.py) supplies the call shape a
 | Case | Behavior |
 | --- | --- |
 | Old-style C parameter | A declared `float` receives a promoted `double` and requires `F`. A prototyped `float` requires `f`. |
-| Narrow integer | Prefer 32-bit types for `i`. Narrow parameters require the supported Linux x86-64 trampoline and matching guest width. Differences in signedness or Boolean interpretation remain unverified. |
+| Narrow integer | On supported Linux x86-64, compare a native one- or two-byte parameter with its typed guest counterpart. A width or category conflict fails. Signedness or Boolean uncertainty remains unverified. The raw-slot exception below leaves target checks in place. |
 | 32-bit x86 | A nonzero `regparm` or `-mregparm` setting gives `WRAPPER_ABI`. An explicit `regparm(0)` restores stack arguments. |
 | References | Unknown feature settings and unsupported GC representations leave `r` unverified. Syntax and numeric positions still receive checks. |
 | Variadic guest | The wasm32 argument buffer requires a converted byte pointer. Format strings and individual variadic values are outside the model. |
 | Other ABIs | Multiple results leave parameter checks active. Raw argument unpacking, native variadic calls and the calling convention of `_BitInt` values remain unverified. |
 
+**Erased argument slots.** A low-level C declaration can expose only 32- or 64-bit integer parameters. For an explicitly named import with no selected typed forwarder or known facade bypass, a converted `*` or `$` parameter carried in a four-byte integer is evidence of erasure. In this case the checker treats plain four-byte integer arguments in `i` slots as lowered slots when checking a narrow native parameter. It still checks the linked types, parameter count, target and registration. The missing pointer type independently yields `MEMORY_ROLE` unverified. Scalar-only imports, mixed typed parameters and bypassed forwarders retain the stricter checks. This rule concerns a guest declaration. A WAMR raw native registration still has unverified argument unpacking.
+
 ## Pointer evidence
 
 [Declaration checks](../utils/checks/contracts.py) compare the parameters and result without wrapper memory observations. `*` requires pointer declarations and `$` requires byte-compatible pointers. A `*~` pair on byte or void pointers establishes a byte buffer when the next argument is a four-byte integer or enum on both sides. A separate `i` slot carries no length contract. A typed record against an erased native pointer stays unverified. Declared scalar pointees and record layouts are checked even if a wrapper never uses the argument.
 
-A bare `void *`, a pointer returned as an integer, a manual offset conversion, a double pointer or an unsupported pointee can leave `MEMORY_ROLE` unverified. An incompatible conversion such as a string marker on a record pointer remains a mismatch. Embedded addresses can give `LAYOUT_POINTER` even when their storage widths agree. Independently provable differences in widths, offsets and alignment remain active.
+**Guest addresses.** Both scopes require a native unsigned four-byte integer for a wasm32 data pointer result or an explicit guest pointer argument using `i` or a direct call with a missing or empty signature. A signed integer, enum, native pointer or wrong width gives an `ADDRESS_ABI` mismatch. Missing type evidence stays unverified. Typedef spelling is immaterial. A function pointer is not evidence of a linear-memory address. Ordinary integer declarations do not imply an address role.
+
+A valid data pointer result satisfies the default representation rule without examining the returned value. An explicit integer offset parameter has no native pointee declaration. This leaves a separate `MEMORY_ROLE` finding. Bare `void *`, double pointers and unsupported pointees can also lack a contract. An incompatible conversion such as a string marker on a record pointer remains a mismatch. Embedded addresses can give `LAYOUT_POINTER` even when their widths agree. Independently provable differences in widths, offsets and alignment remain active.
+
+**Reading results.** The [audit](../utils/audit.py) records `call_abi` and `data_layout` for each import and each candidate branch. Each import finding has a `level`. The levels use `verified`, `unverified` and `mismatch`. Data Layout uses `not_applicable` when no memory comparison applies. Absent or incomplete providers cannot establish a memory pass. Waiving a finding changes policy status and preserves both evidence fields. A baseline comparison ignores the new diagnostic label when matching old findings.
 
 ### Optional wrapper-use analysis
 

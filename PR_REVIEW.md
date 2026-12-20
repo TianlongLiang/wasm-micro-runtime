@@ -8,7 +8,7 @@ The [checker](test-tools/struct-layout-checker/README.md) tests whether a linked
 
 ## Scope of the current checker
 
-The default `check` verdict covers registration lookup, typed guest declarations, linked calls and declared shared layouts. It leaves implementation-dependent pointer roles unverified. `check --implementation` selects the earlier wrapper-use analysis in a separate invocation. Keep the two reports and their baselines separate. The [scope note](test-tools/struct-layout-checker/doc/v1-scope.md) explains the boundary, production tradeoffs and regression results. Earlier review scenarios use the optional check for their linked imports.
+The default `check` reports Call ABI (`call_abi`) and Data Layout (`data_layout`) for each import. It covers registration lookup, typed guest declarations, linked calls and declared layouts. It leaves implementation-dependent pointer roles unverified. `check --implementation` selects the earlier wrapper-use analysis in a separate invocation. Keep the two reports and their baselines separate. The [scope note](test-tools/struct-layout-checker/doc/v1-scope.md) explains the boundary, production tradeoffs and regression results. Earlier review scenarios use the optional check for their linked imports.
 
 ## Build pipeline
 
@@ -25,7 +25,7 @@ flowchart TD
     D --> B
     P --> B
     B --> A[Check Wasm types, signatures and C calling conventions]
-    B --> M[Identify shared memory and reachable records]
+    B --> M[Identify pointees and reachable records]
     M --> GP[Compile guest probes]
     M --> NP[Compile native probes]
     GP --> L[Compare layouts and field representations]
@@ -52,7 +52,7 @@ The [native extractor](test-tools/struct-layout-checker/utils/extractor/native.c
 
 A const table lookup with a selected, nonescaping definition preserves static evidence. A recognized `bsearch` reads its array, and writes through its result invalidate that array. Calls through a getter column of a constant global row array resolve to the selected getter definitions. Mutable escapes use conservative pointer-type checks. Table and count operands require one unambiguous reaching value from a constant, named table or automatic local. An earlier exit may report failure through a Boolean false result, a negative constant, a tested nonzero status or a proved cleanup path. A break or continue whose own loop or switch ends before registration does not make it conditional. A successful early return makes discovery incomplete unless a private flag proves this is a repeated setup. See the [evidence rules](test-tools/struct-layout-checker/doc/evidence.md#registration-and-lookup) for supported getters, forwarders and loops.
 
-### 3. Check the call and identify shared memory
+### 3. Check the Call ABI and identify Data Layout requirements
 
 [Signature checks](test-tools/struct-layout-checker/utils/checks/signatures.py) compare the lowered guest declaration, linked Wasm type, registration signature and native wrapper. The native execution environment occupies the first wrapper parameter. For example, `(*~)i` describes a converted pointer, a following byte length and a 32-bit integer result. A missing or empty signature permits direct scalar checks using the linked type. An unresolved signature leaves independent numeric and environment checks active.
 

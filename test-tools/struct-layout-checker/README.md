@@ -4,7 +4,11 @@ Check a linked wasm32 module against the C sources for its guest and WAMR host. 
 
 **Default scope.** `check` compares the declared interface. It still resolves WAMR registrations and typed guest facades. Native wrapper casts, copies, validation calls, unused arguments and helpers do not change that verdict. Run `check --implementation` separately for the previous implementation-aware behavior. See the [scope decision and comparison](doc/v1-scope.md).
 
-The [illustrated implementation guide](doc/implementation.md) follows a linked import from both builds through provider lookup and compiler measurements. It includes [argument and result types](doc/implementation.md#arguments-and-results), [pointer cases](doc/implementation.md#pointer-cases) and a [breakdown of unverified Linux imports](doc/implementation.md#why-27-imports-remain-unverified). Open the offline guide in [English](doc/wamr-checker-guide.html) or [简体中文](doc/wamr-checker-guide.zh-CN.html) to view the diagrams without a Markdown renderer.
+The [illustrated implementation guide](doc/implementation.md) covers [design decisions](doc/implementation.md#how-the-checker-evolved), [arguments and results](doc/implementation.md#arguments-and-results), [pointer cases](doc/implementation.md#pointer-cases) and the [six-module Linux sample](doc/implementation.md#why-25-imports-remain-unverified). The offline guides include diagrams in [English](doc/wamr-checker-guide.html) and [简体中文](doc/wamr-checker-guide.zh-CN.html).
+
+Use the [component diagrams](doc/wamr-checker-guide.html#component-diagrams) to follow a linked import through provider lookup and compiler measurements. The [figure index](doc/diagrams/prompts.md) includes all eleven PNGs, their prompts and technical review notes. For offline use, keep the [diagrams](doc/diagrams/) folder beside the HTML files. Both languages use the same English figures.
+
+**Native API audit** · [English](doc/wamr-native-api-audit.html) · [简体中文](doc/wamr-native-api-audit.zh-CN.html). Inspect the guest source, Call ABI, Data Layout, loader status and diagnostics for each of the 262 Linux pthread registrations. Additional build configurations have separate results.
 
 Use [the CMake targets](#cmake-integration) in a build, run the [CLI](#check-a-build) on existing artifacts or consult the [evidence rules](doc/evidence.md) for a diagnostic. The only Python entry point is `main.py`. It uses the standard library and can run from any directory.
 
@@ -48,6 +52,12 @@ Each invocation produces one report and one exit code. JSON marks the root and e
 `lint --format json` includes a `providers` array. Each entry names the module, symbol, table, mode, wrapper, signature, source location and native check status. `provider_index` connects each wrapper finding to its entry. The coverage totals refer to these registrations. An empty `imports` array is expected because lint has no guest. Registration-wide findings can still make the whole selection incomplete.
 
 By default, exit code `1` means at least one confirmed mismatch, even if other findings are incomplete. Exit code `2` means invalid input or incomplete evidence without a confirmed mismatch. Exit code `0` means the selected scope passed. Both CMake targets fail on either nonzero status. When registration discovery is incomplete, an unresolved lookup cannot prove that a provider is missing.
+
+Every `check` import and provider alternative has two evidence fields. **Call ABI** (`call_abi`) covers the linked slots, declarations, registration and native address representation. **Data Layout** (`data_layout`) covers the types and layout of data accessed through those arguments. Each can be `verified`, `mismatch` or `unverified`. Data Layout can also be `not_applicable` for a scalar-only call or a returned guest address with no object to compare. Each per-import finding carries the corresponding `level`. The two fields preserve the evidence before statements, waivers and baseline policy. Continue to use the overall status and exit code for gating.
+
+Report consumers should read `data_layout` on imports and alternatives and use the same value for a finding’s `level`. Existing baselines remain usable. The WebAssembly threads option `--shared-memory` is unrelated to this check.
+
+A raw guest import can match the Call ABI while a pointer hidden behind an integer leaves Data Layout unverified. The checker still exits 2 in that case. An incompatible declared layout still causes exit 1 even when the Call ABI is verified.
 
 In a check report, the per-import `provider_complete` flag states whether lookup is complete for that module. A discovery finding with a known `registration_module` affects only imports from that module. An unknown module or an opaque table consumer can affect every import. The run can still exit 2 when some individual imports verify. Incomplete imports retain comparisons against the known provider as unverified findings with `candidate_provider` and `candidate_status`. They identify the table, wrapper and original result without establishing which provider is used. Independent guest lowering findings retain their status.
 
@@ -147,7 +157,9 @@ When optimization introduces a libc call such as `env.calloc`, `check` can use a
 
 ### Pointer and facade evidence
 
-A typed guest forwarder can supply the memory type behind a raw `i32` import. In both scopes the checker verifies signature conversion markers, declared types and available compiler layouts. Manual offset conversion, indirect pointers and pointer results need evidence beyond the declaration and stay unverified by default. Private field and enum differences can also require review. Neither scope proves runtime bounds or lifetime. See [pointer evidence](doc/evidence.md#pointer-evidence).
+In both scopes, v1 requires a native **unsigned 32-bit integer** for a wasm32 data pointer returned to the guest or carried in an explicit integer argument. The compiler's underlying type decides whether `uint32_t`, `uint32` or another typedef qualifies. A signed `int32_t` is a mismatch (`ADDRESS_ABI`), even though both fit an `i32` slot. A `*` or `$` parameter instead requires a converted native pointer. Function-table indices are separate.
+
+For `void *malloc(size_t)` with `(i)i`, an unsigned 32-bit native result satisfies the default representation check. The checker leaves allocation behavior unchecked. For an argument such as `Packet *` passed as `i`, a native `uint32_t` satisfies the address rule but supplies no native record for comparison. The memory contract stays unverified. A typed guest forwarder can recover a pointee erased by a raw import. The checker does not infer types from arbitrary SDK code. See [pointer evidence](doc/evidence.md#pointer-evidence).
 
 #### Optional implementation evidence
 

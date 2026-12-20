@@ -2,13 +2,100 @@
 
 A Wasm function signature can tell you that an argument is an `i32`. It cannot tell you whether the caller passed a number, an address of a four-byte result, or the first element of an array. The default `check` compares the **declared interface** using C declarations, WAMR registrations and compiler measurements. A second invocation with `--implementation` also examines how the selected native code uses those values. Each run produces an independent report and exit code. See [the scope decision](v1-scope.md) for migration examples.
 
-**Linux x86-64 results at `45617f96`.** Native lint verified all 262 pthread-enabled registrations. Six guest modules exercised 68 distinct imports. The default verified 41, found zero mismatches and left 27 unverified. The optional pass verified five more. [See the classification by cause](#why-27-imports-remain-unverified).
+**The full Linux pthread audit tested all 262 registered names.** On x86-64 the default verified 174, reported 15 mismatches and left 73 unverified. The loader resolved 260. See the per-registration report in [English](wamr-native-api-audit.html) or [简体中文](wamr-native-api-audit.zh-CN.html). The [six-module sample](#what-the-linux-runs-showed) is a separate, smaller check.
 
-This guide describes the split between declaration and implementation checks introduced after `fb29997d`. It covers a C guest targeting wasm32 and a C host. Use the [command guide](../README.md) for setup, the [evidence reference](evidence.md) for detailed rules and the [review history](../../../PR_REVIEW.md) for the original reproductions.
+This guide describes the v1 declaration rules and the optional implementation check. It covers a C guest targeting wasm32 and a C host. Use the [command guide](../README.md) for setup, the [evidence reference](evidence.md) for detailed rules and the [review history](../../../PR_REVIEW.md) for the original reproductions.
 
-[Build overview](#build-overview) · [From commands to C facts](#from-commands-to-c-facts) · [Guest imports](#guest-imports) · [Native registrations](#native-registrations) · [Arguments and results](#arguments-and-results) · [Pointer cases](#pointer-cases) · [Layout measurement](#layout-measurement) · [Reports and gates](#reports-and-gates) · [Linux results](#what-the-linux-runs-showed) · [Past failures](#why-the-reviews-kept-finding-problems) · [Reproduction](#reproduce-the-linux-checks)
+[Build overview](#build-overview) · [Design history](#how-the-checker-evolved) · [From commands to C facts](#from-commands-to-c-facts) · [Guest imports](#guest-imports) · [Native registrations](#native-registrations) · [Arguments and results](#arguments-and-results) · [Pointer cases](#pointer-cases) · [Layout measurement](#layout-measurement) · [Reports and gates](#reports-and-gates) · [Linux results](#what-the-linux-runs-showed) · [Past failures](#why-the-reviews-kept-finding-problems) · [Reproduction](#reproduce-the-linux-checks)
 
 ## Build overview
+
+![The checker reads port.send, matches send_native and measures two eight-byte Packet declarations. Swapped field offsets pass Call ABI and fail Data Layout.](diagrams/checker-overview.png)
+
+The example import `port.send` takes a `Packet *` and returns an `int32_t`. Both compilers measure eight bytes for `Packet`, but the two declarations put `id` at different offsets. This example is separate from the audited Linux registrations.
+
+<details>
+<summary>Inspect the C code, Wasm import and layout probe for port.send</summary>
+
+**Guest C** · The guest puts `id` first. Its import attributes select the module and field.
+
+```c
+#include <stdint.h>
+
+typedef struct { uint32_t id, length; } Packet;
+
+__attribute__((import_module("port"), import_name("send")))
+extern int32_t send(Packet *p);
+
+int32_t run(void)
+{
+    Packet pkt = { .id = 42, .length = 8 };
+    int32_t rc = send(&pkt);
+    return rc;
+}
+```
+
+**Linked Wasm** · The import has one parameter slot. Its type alone cannot describe the two fields.
+
+```wat
+(import "port" "send"
+  (func (param i32) (result i32)))
+```
+
+**Native C** · The wrapper validates the full range. The reversed declaration still makes `p->id` read the guest's `length`.
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include "wasm_export.h"
+
+typedef struct { uint32_t length, id; } Packet;
+
+int32_t send_native(wasm_exec_env_t env, Packet *p)
+{
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(env);
+    if (!wasm_runtime_validate_native_addr(inst, p, sizeof(*p)))
+        return -1;
+    return (int32_t)p->id;
+}
+
+static NativeSymbol entries[] = {
+    { "send", send_native, "(*)i", NULL }
+};
+
+bool install(void)
+{
+    return wasm_runtime_register_natives("port", entries, 1);
+}
+```
+
+**Compiler probes** · Compile these expressions after each declaration in separate translation units. This simplified probe shows the three measurements in the diagram.
+
+```c
+#include <stddef.h>
+
+const size_t layout[] = {
+    sizeof(Packet),
+    offsetof(Packet, id),
+    offsetof(Packet, length)
+};
+```
+
+**Measured values** · The guest produces `{8, 0, 4}` and the host produces `{8, 4, 0}`. The checker reports `LAYOUT_FIELD` for both fields. When we ran this example on Linux x86-64 with GCC and Clang hosts, both returned 8 for the ID. Changing the native declaration to `uint32_t id, length;` made both checks pass and both hosts returned 42.
+
+</details>
+
+**Follow the three checker steps** · [Read a linked import](#guest-imports) · [Resolve a native provider](#native-registrations) · [Measure declared types](#layout-measurement). The [diagram index](diagrams/prompts.md) links all eleven PNGs and their generation prompts.
+
+### How the checker evolved
+
+The first Python prototype compiled C probes for both targets and compared field offsets from DWARF. Its regex matched literal `NativeSymbol` entries but missed registrations generated by `REG_NATIVE_FUNC`. Entire libraries went unchecked.
+
+**Why keep C++?** The [extractor](../utils/extractor/main.cpp) uses Clang’s AST to resolve declarations after macro expansion and LLVM’s Wasm reader to inspect linked imports. A Python-only tool would need bindings or its own parsers for those details. The C++ executable sends versioned JSON to [Python](../utils/audit.py), which replays build commands, compares evidence and applies reporting policy. Each build’s compiler measures its own layout in temporary objects, so packing and target flags take effect without running target code.
+
+**What the embedded reviews taught us.** In the [first embedded review](../../../PR_REVIEW.md#evaluation-on-an-embedded-project), a read-only table lookup and a logging macro hid all providers. Fixes to registration discovery and compiler replay recovered [160 providers across 19 apps](../../../PR_REVIEW.md#third-evaluation-on-the-embedded-project). A [later review](../../../PR_REVIEW.md#fourth-evaluation-on-the-embedded-project) showed how a private copy could obscure a valid byte-buffer contract. V1 now reports Call ABI and Data Layout separately and keeps wrapper-use analysis optional.
+
+### Build and runtime inputs
 
 ```mermaid
 flowchart TB
@@ -48,6 +135,10 @@ The solid arrows show build and analysis inputs. The checker stages are green. T
 A **translation unit** is one source file with its included headers and active preprocessor branches. Two files can include the same header with different packing, enum or feature settings. Each file keeps its own compiler context.
 
 **Select the deployment target.** Use a separate native database or `--native-target` selection for each supported host configuration. The recorded compiler, target flags, headers and feature defines determine which providers exist and what their declarations mean. The machine running the checker can differ from that target. An API compiled out of one host needs no wrapper check on that host, but a guest that still imports it needs a provider. A clean result for one target makes no claim about another.
+
+![Clang resolves C declarations, LLVM reads Wasm imports and Python compares the two compilers’ measurements of Packet.id.](diagrams/extractor-boundary.png)
+
+For `port.send`, the C++ extractor supplies the declared types and linked slots. Python asks each build compiler to evaluate `offsetof(Packet, id)`. The two results, 0 and 4, are byte offsets. Both records have size 8.
 
 ```mermaid
 flowchart TB
@@ -90,6 +181,10 @@ flowchart TB
 ```
 
 [`wasm.cpp`](../utils/extractor/wasm.cpp) uses LLVM to read the linked core module. The checker selects function imports, excluding imported memories, tables, globals and tags. It rejects relocatable objects and memory64. Dead code elimination can remove a declaration's import, and optimization can introduce one such as `env.calloc`. The checker starts from the imports that survived linking.
+
+![In the port.send probe, the import uses type 0, a function from i32 to i32. The local run function uses type 1 and is excluded.](diagrams/linked-imports.png)
+
+In the compiled `port.send` example, LLVM follows the import’s type index to `type[0]`. The import ordinal is also zero here. It identifies an entry in a different list. The local `run` function uses `type[1]` and contributes no import.
 
 [`guest.py`](../utils/checks/guest.py) uses the explicit Wasm import name, then an assembly label, then the C name. The default module is `env`. A matching WAMR libc-builtin provider permits a system-header declaration for an optimizer-introduced import. Missing library sources can still leave a linked import with no matching C declaration.
 
@@ -154,6 +249,10 @@ flowchart TB
     class H,I check
 ```
 
+![The port.read import selects read_native in the first registered row. A missing provider and incomplete lookup have different verdicts.](diagrams/provider-lookup.png)
+
+For `port.read`, the registration call supplies the module name and the count. Only the first row of `entries` participates. A complete search can establish `MISSING_PROVIDER`. If registration is uncertain, the checker reports `PROVIDER_UNRESOLVED`.
+
 [`bindings.py`](../utils/checks/bindings.py) resolves file-local definitions in their own translation unit and looks for unique external definitions. It mirrors [WAMR symbol lookup](../../../core/iwasm/common/wasm_native.c) for the supported cases.
 
 | Registration shape | Required evidence and failure cases |
@@ -172,7 +271,7 @@ With incomplete discovery, `provider_complete` is false for affected imports. A 
 
 ## Arguments and results
 
-The **application binary interface (ABI)** specifies how a call is represented. The checker compares four views. A declaration or registration alone cannot supply all four.
+The **Call ABI** describes how arguments and results cross the function boundary. ABI stands for application binary interface. The checker compares four views. A declaration or registration alone cannot supply all four.
 
 ```mermaid
 flowchart TB
@@ -187,6 +286,10 @@ flowchart TB
 ```
 
 [`signatures.py`](../utils/checks/signatures.py) checks the guest against the linked vectors, the signature against those vectors, and the wrapper against the decoded signature or available linked shape. The first native argument must be recognizable as `wasm_exec_env_t`. It has no Wasm slot. A generic `void *` without that identity fails `WRAPPER_ENV`. Parameter paths in findings are zero-based and exclude this environment argument.
+
+![send takes a Packet pointer. The linked import has one i32 argument and one i32 result. WAMR supplies env and translates the guest offset for send_native.](diagrams/call-abi.png)
+
+For [`port.send`](#build-overview), `*` converts the guest offset to a native pointer and `i` describes the integer result. WAMR supplies `env` outside the Wasm parameter list. The addresses are illustrative. Adding offset `0x20` to a linear-memory base of `0x10000000` gives `0x10000020`. Address conversion leaves the [field order](#layout-measurement) unchanged.
 
 ### Signature grammar
 
@@ -207,15 +310,15 @@ A null, omitted or empty signature provides no automatic pointer conversions. `c
 
 | C input or result | Current check | Limit or diagnostic |
 | --- | --- | --- |
-| `int32_t`, `uint32_t`, `int64_t`, `uint64_t` | Four- and eight-byte integers map to `i` and `I`. | At the ordinary call boundary, equal-width signed and unsigned values share a slot. Signedness in shared memory is checked separately. |
+| `int32_t`, `uint32_t`, `int64_t`, `uint64_t` | Four- and eight-byte integers map to `i` and `I`. | At the ordinary call boundary, equal-width signed and unsigned values share a slot. Data Layout checks the signedness of fields and scalar pointees separately. |
 | `int`, `long`, `size_t`, `uintptr_t` and aliases | Classify by the type and width for that target. | An LP64 host's `size_t` may require eight bytes while wasm32 uses four. Spelling equality is insufficient. |
-| `char`, `short`, `_Bool` and narrow enums | One- and two-byte guest integer-like values lower to `i32`. Narrow native parameters are modeled only on the supported Linux x86-64 targets with eight-byte environment pointers. | A conflicting guest width or category gives `WRAPPER_NARROW` mismatch. Conflicting signedness or Boolean interpretation, or an unsupported host ABI, remains unverified. Native narrow results lack this parameter exception. Prefer an explicit `int32_t` wrapper result for `i32`. |
+| `char`, `short`, `_Bool` and narrow enums | One- and two-byte guest integer-like values lower to `i32`. Narrow native parameters are modeled only on the supported Linux x86-64 targets with eight-byte environment pointers. | A conflicting typed guest width or category gives `WRAPPER_NARROW` mismatch. An [erased import](#pointer-arguments-and-returns) can expose only a widened slot. Conflicting signedness or Boolean interpretation, or an unsupported host ABI, remains unverified. Native narrow results lack this parameter exception. Prefer an explicit `int32_t` wrapper result for `i32`. |
 | `enum` | Four- and eight-byte storage uses integer slots. `--check-scalar-enums` compares enumerators at positions declared as enums on both sides, including the result. | A scalar enum versus a plain integer gets no enumerator comparison. Enum fields in records are checked without this option. |
 | `float`, `double` | Four- and eight-byte real floating types map to `f` and `F`. An old-style promoted `float` parameter can require `F`. | Extended formats outside these widths lack a general lowering model. |
 | `void` | A result with no Wasm result slot. `f(void)` declares zero parameters. | `void *` has separate memory rules. |
 | Pointers, adjusted array parameters, pointer results | A wasm32 pointer occupies `i32`. The registration signature specifies argument conversion. Only the optional check examines how the wrapper uses the address. | A native C pointer return has no automatic return translation. See [pointer cases](#pointer-cases). |
 | Struct or union by value, including aggregate returns | No general model for splitting, indirect passing or hidden result pointers. | Expect incomplete ABI evidence. A record behind a pointer can be compared independently. |
-| `_BitInt`, 128-bit integers, complex numbers and vectors | Outside the ordinary scalar call model. | Storage size alone cannot establish the call ABI. A linked `v128`, `funcref` or unsupported value type gives `IMPORT_ABI`. |
+| `_BitInt`, 128-bit integers, complex numbers and vectors | Outside the ordinary scalar call model. | Storage size alone cannot establish the Call ABI. A linked `v128`, `funcref` or unsupported value type gives `IMPORT_ABI`. |
 | Reference types | `r` checks the native representation and linked slot under the feature conditions above. | Guest C lowering has no general `externref` mapping. Unknown feature macros or GC leave reference evidence incomplete. With reference types disabled, `r` is invalid. |
 | Guest variadic import | On the modeled wasm32 C ABI the fixed parameters are followed by a packed argument buffer. Its native counterpart needs a converted byte buffer. | Individual values inside that buffer are outside the model. A registered native variadic function instead gives `WRAPPER_VARIADIC`. |
 | Raw registration | Signature syntax, linked vectors, definition and execution environment remain checkable. | `RAW_ARGUMENTS` leaves unpacking unverified. The checker skips the normal native argument count, parameter and result comparisons. |
@@ -239,7 +342,11 @@ With a matching definition and registration call, the example passes. Changing t
 
 Start with **which address space the value belongs to**, then ask **what type the declarations establish**. A wasm32 offset is four bytes. After WAMR translates it, an x86-64 native pointer is eight bytes. Both widths can coexist in a correct call. An eight-byte native address stored inside a four-byte guest pointer field would be a different contract.
 
-The [default memory check](../utils/checks/contracts.py) compares declared scalar and record pointees even if the wrapper ignores them. A recognized guest facade can supply the declared pointee. An erased native declaration, manual address translation, pointer return or double pointer can leave the contract unverified. A declared byte buffer with a valid `*~` needs no inferred layout. The comparison never follows a wrapper's private copies.
+The [default memory check](../utils/checks/contracts.py) compares declared scalar and record pointees even if the wrapper ignores them. A recognized guest facade can supply the declared pointee. An erased native declaration, manual address translation or double pointer can leave the memory contract unverified. A declared byte buffer with a valid `*~` needs no inferred layout. The comparison never follows a wrapper's private copies.
+
+![Converted matching Packet pointers verify. An integer offset argument lacks a native pointee. An unsigned guest address result alone needs no object comparison.](diagrams/guest-addresses.png)
+
+The two `(i)i` examples have different contracts. For an offset argument the guest expects a `Packet`, and `uint32_t` supplies no native pointee. For the `malloc` result, v1 checks the unsigned address representation and Data Layout is `not_applicable`.
 
 **Optional implementation path.** This diagram covers the extra decisions made with `check --implementation`.
 
@@ -277,10 +384,30 @@ flowchart TB
 | Plain `void *` | `void *data` with `(*)i` | Unverified without a declared memory role. The optional pass may infer a typed use, opaque handle or unused parameter. |
 | Erased pointer with a typed guest | `const Packet *p = data; return p->id;` | Unverified by default. A unique retained type can supply a comparison in the optional pass. A null test or `sizeof` alone is insufficient. |
 | Guest declares bytes, host observes a record | `(Packet *)bytes` | The default considers the declared bytes. The optional pass can flag missing record evidence or an incompatible in-place alignment requirement. |
-| Explicit offset | Guest `Packet *`, native `uint32_t offset` with `(i)i` | Unverified by default. The optional pass can recognize preserved offset bits and an explicit application-to-native conversion to typed storage. |
+| Explicit offset | Guest `Packet *`, native `uint32_t offset` with `(i)i` | The declared address passes the Call ABI check. The missing native pointee leaves Data Layout unverified. The optional pass can follow a supported conversion to typed storage. |
 | Opaque or unused | `(void)handle;` or an ignored argument | The default checks the declaration. Only the optional pass can establish an opaque role or skip a proved unused pointee with an `UNUSED_POINTER` note. |
-| Pointer returned by the guest-facing API | `void *allocate(uint32_t n)` with `(i)i` | Unverified by default. The optional pass can recognize an integer result carrying a guest byte or void pointer through supported address conversion or allocation. A record-pointer result stays unverified. |
+| Pointer returned by the guest-facing API | Guest `void *allocate(uint32_t n)`, native result `uint32_t` with `(i)i` | The default verifies the address representation. Returning a record address alone establishes no layout. The optional pass also looks for supported conversions or allocations and can leave use unverified. |
 | Callback or pointer to an array | `int (*cb)(int)`, `T (*p)[4]` | No general function-pointer or pointer-to-array contract. A converted pointer alone cannot verify the callback convention or a whole matrix. |
+
+**Unsigned addresses in v1.** A wasm32 data pointer returned to the guest or passed to native code as an explicit integer offset requires a native unsigned 32-bit integer. The compiler's type information decides this, so `uint32` and `uint32_t` can both pass. Signed `int32_t`, an enum, an eight-byte integer and a native pointer fail this rule. `ADDRESS_ABI` reports the position and measured type. This rule also applies to direct integer calls with a null or empty signature. The `*` and `$` argument markers request a converted native pointer. A function-table index has a separate representation.
+
+```c
+/* Guest */
+void *allocate(uint32_t bytes);
+int submit(const Packet *packet);
+
+/* Native wrappers, registered as "(i)i" for each function */
+uint32_t allocate_native(wasm_exec_env_t env, uint32_t bytes);
+int submit_native(wasm_exec_env_t env, uint32_t offset);
+```
+
+Both address representations satisfy the call rule. For `allocate`, Data Layout is `not_applicable` in the default check. The checker has no object to compare and makes no claim about the allocation. For `submit`, the guest expects a `Packet`. An integer offset supplies no native definition, so Data Layout stays unverified. Declaring `const Packet *` on both sides with `(*)i` would expose the object to layout comparison.
+
+**Erased imports.** The SDK's low-level `path_open` declares nine integers. Its registration [`(ii*~iIIi*)i`](../../../core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c#L2412) marks the path and output address. The linked call agrees. The guest types behind those two slots are unavailable in the raw declaration. The checker reports `MEMORY_ROLE` at `param[2]` and `param[8]`. It does not infer type or length semantics from the SDK's `strlen` calls. On supported x86-64 targets, the widened integer slots for flags no longer cause a false width mismatch. The [evidence rules](evidence.md#guest-and-native-calling-conventions) explain the limited exception.
+
+![In path_open, parameters 2 and 8 are addresses, 3 is a byte count, and 5 and 6 are i64. The raw declaration lacks the two pointee types.](diagrams/path-open-evidence.png)
+
+On Linux x86-64, the raw SDK call matches all nine Wasm slots. Neither `param[2]` nor `param[8]` identifies its pointee in the raw C declaration. Both yield `MEMORY_ROLE`. The typed control verifies with the same Wasm slots.
 
 ### Arrays, pointer lists and offsets inside records
 
@@ -327,6 +454,10 @@ flowchart LR
     classDef review fill:#fff2d9,stroke:#b5751a,color:#633c0d
     class C,E check
 ```
+
+![The outer pointer selects an eight-byte descriptor. The wrapper validates buf_offset and buf_len before translating the inner address into a separate vector.](diagrams/fd-read-descriptor.png)
+
+The `*` at `param[1]` converts the array address. The wrapper must validate and translate each `buf_offset` separately. The code shown abbreviates the successful path. Both checks verify Call ABI. Only `check --implementation` follows this translation.
 
 The [wrapper](../../../core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c#L477-L531) validates the descriptor array, reads each offset and length, checks the guest range, then constructs a host-side vector. Both scopes measured the two eight-byte descriptors. The default reports `LAYOUT_PRIVATE_FIELD` and `LAYOUT_POINTER` at `param[1].buf`. The optional pass follows the translation and verifies the import. The separately allocated host vector can have a different layout. This example illustrates why checking the outer pointer is only the first step.
 
@@ -390,6 +521,10 @@ Passing a pointer through `...` needs separate evidence. A printf-style attribut
 
 ## Layout measurement
 
+![The guest stores id 42 at byte 0 and length 8 at byte 4. The native order is reversed and the wrapper reads 8 for id.](diagrams/data-layout.png)
+
+In the `port.send` example the bytes stay in place. Both records are eight bytes long. The guest writes `id = 42`, but the wrapper reads `p->id` at offset 4 and returns 8. The checker reports `call_abi=verified` and `data_layout=mismatch`.
+
 [`layouts.py`](../utils/compiler/layouts.py) collects root records from declared pointees. Only the optional pass adds roots from recovered offsets, casts, copies and helpers. [`batches.py`](../utils/compiler/batches.py) groups them by translation unit. Guest measurements belong to one app. The native batch can serve multiple apps, including all required registration alternatives. A helper in another file can need its own measurement even if both files include the same header.
 
 ```mermaid
@@ -433,6 +568,12 @@ The checker uses discovery facts for ordinary call types and direct scalar point
 | Private definitions | Compatible renamed fields, extra unpaired enum constants or an enum fitting integer storage can be unverified under `LAYOUT_PRIVATE_FIELD`, `LAYOUT_PRIVATE_ENUM` or `LAYOUT_PRIVATE_TYPE`. Exchanged field names, changed paired values and measured byte differences still fail. A separate inferred definition can also produce a `PRIVATE_RECORD_COPY` warning. |
 | Unsupported fields | Missing definitions, unsupported atomics, complex values or vectors can leave a comparison incomplete. Independent size and offset differences can still produce a mismatch. |
 
+![Two structs have identical sizes and field offsets. The packed guest guarantees one-byte alignment while direct native access requires four.](diagrams/alignment-probe.png)
+
+This separate packing example keeps fields `a` and `b` at offsets 0 and 4. Direct access fails `LAYOUT_ALIGNMENT` at `param[0].align` because the native requirement exceeds the guest guarantee. Reversing the alignment requirements would pass this particular check.
+
+**Strict structural comparison.** Matching sample bytes do not establish the same declared contract. For example, `poll_oneoff` uses separate guest union members for read and write but a common native member. `fd_prestat_get` uses different nesting. Both remain mismatches. API owners should align the shared declarations or expose a common boundary type and explicitly convert it to private storage.
+
 **Why `layout` and `check` can disagree.** I ran both on the six-import guest. With [`libc_wasi_wrapper.c`](../../../core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c) as the selected native source, `layout` measured the guest type name `__wasi_iovec_t` in both builds. It reported 8 versus 16 bytes and skipped the five imports without record roots. The [host type of that name](../../../core/shared/platform/include/platform_wasi_types.h#L422-L435) contains a native pointer and `size_t`. Provider resolution in both checks found the actual `fd_read` parameter, `iovec_app_t`. The measurements agree at eight bytes. The default leaves the embedded address unverified, while `--implementation` establishes the conversion. Use `layout` when the shared type names describe the objects that actually cross the boundary. Its guest-selected schema can miss additional host-only members hidden in padding.
 
 ## Reports and gates
@@ -458,6 +599,7 @@ Read [`findings.py`](../utils/reporting/findings.py), [`waivers.py`](../utils/re
 
 | Question | Where to look |
 | --- | --- |
+| Which part failed? | Read Call ABI (`call_abi`) and Data Layout (`data_layout`) on each import and alternative. The first covers call shape and address representation. The second covers pointees and layouts. Each per-import finding has a `level`. A result of `not_applicable` means no memory comparison applies. These fields preserve evidence before waivers and baseline policy. |
 | Was lookup complete? | Inspect `provider_complete`, registration-wide findings and any `candidate_provider` or `alternatives` before trusting a row. |
 | How much was checked? | Distinguish `providers`, `imports`, `guest_records_probed`, `native_records_probed` and `records_checked`. The last counts complete root comparisons, including proved differences. Partial comparisons can find a mismatch while contributing zero. Finding counts and affected-import counts differ. |
 | What did a person approve? | A reviewed registration can yield `stated`. An exact waiver can accept a warning or unverified finding on a named import. The original finding and reason stay in `waived`. Neither mechanism can waive a confirmed mismatch. |
@@ -467,13 +609,17 @@ Read [`findings.py`](../utils/reporting/findings.py), [`waivers.py`](../utils/re
 
 The baseline matches apps by the supplied Wasm path and guest target, including transitions between single and multiple apps. Added apps contribute new findings and removed apps contribute resolved ones. Diagnostic locations are excluded from the signature and embedded source positions reduce to file names. Import names, member paths, measured values and duplicate counts still matter. Lint also checks for lost registrations by module and symbol.
 
+![Of 262 x86-64 registrations, 256 pass Call ABI. The overall result is 174 verified, 15 mismatched and 73 unverified. The loader links 260.](diagrams/audit-verdicts.png)
+
+**Fixed snapshot · Linux x86-64, Declaration Verification.** These counts stay fixed when you change the audit filters. Four of the 77 unresolved Data Layout results also fail Call ABI. Mismatch takes priority, leaving 73 imports unverified overall. The loader checks linkage independently.
+
 For a release run, keep the unmodified report before applying policy. Check unexpected drops in providers or imports and investigate each mismatch. Review incomplete findings against the selected sources. A passing comparison against a baseline only answers whether the selected findings regressed.
 
 ## What the Linux runs showed
 
-**The default check verified 41 of 68 distinct linked imports on x86-64. It found zero mismatches and left 27 unverified.** Every import resolved to a native provider. The optional pass verified five more imports. A strict interface gate still returns 2 for a module with incomplete evidence.
+**The six-module sample verified 43 of 68 distinct linked imports on x86-64.** It found zero mismatches and left 25 unverified. The optional pass verified three more. Every import resolved to a native provider. A strict interface gate still returns 2 for incomplete evidence. This sample leaves the SDK library prebuilt. The [full registration audit](wamr-native-api-audit.html) supplies matching SDK source and probes additional imports.
 
-On **20 December 2026** I rebuilt the checker, hosts and guests from `45617f96`. The runs used Python 3.12.3, LLVM/Clang 18.1.3 for the extractor, host Clang 18.1.3 and GCC 13.3.0, and wasi-sdk 29.0 with Clang 21.1.4. Each host came from [the Linux port](../../../product-mini/platforms/linux/CMakeLists.txt) with exported compilation commands and `WAMR_BUILD_SIMD=0`. Both checks received the same artifacts without waivers, registration statements or baselines. The [reproduction steps](#reproduce-the-linux-checks) build all six guest modules.
+On **20 December 2026** I reran both checks with freshly built Linux hosts and guests. The runs used Python 3.12.3, LLVM/Clang 18.1.3 for the extractor, host Clang 18.1.3 and GCC 13.3.0, and wasi-sdk 29.0 with Clang 21.1.4. Each host came from [the Linux port](../../../product-mini/platforms/linux/CMakeLists.txt) with exported compilation commands and `WAMR_BUILD_SIMD=0`. Both checks received the same artifacts without waivers, registration statements or baselines. The [reproduction steps](#reproduce-the-linux-checks) build all six guest modules.
 
 ### Native registration inventory
 
@@ -499,7 +645,7 @@ Each result shows **verified / mismatch / unverified**. The first six rows targe
 | --- | ---: | ---: | ---: | ---: |
 | [Linux fixture](../tests/fixtures/linux_guest.c), pthreads, each compiler | 6 | 5 / 0 / 1 | 6 / 0 / 0 | 2 / 0 |
 | Same source with `TEST_SOCKET_BUFFER_SIZE`, each compiler | 8 | 7 / 0 / 1 | 8 / 0 / 0 | 2 / 0 |
-| Builtin allocation and copy probe, pthreads, each compiler | 4 | 0 / 0 / 4 | 4 / 0 / 0 | 2 / 0 |
+| Builtin allocation and copy probe, pthreads, each compiler | 4 | 2 / 0 / 2 | 4 / 0 / 0 | 2 / 0 |
 | All active inline socket extensions, pthreads, each compiler | 48 | 39 / 0 / 9 | 39 / 0 / 9 | 2 / 2 |
 | [`tcp_udp.c`](../../../core/iwasm/libraries/lib-socket/test/tcp_udp.c), Clang with WASI threads | 40 | 20 / 0 / 20 | 20 / 0 / 20 | 2 / 2 |
 | [`nslookup.c`](../../../core/iwasm/libraries/lib-socket/test/nslookup.c), same host | 9 | 0 / 0 / 9 | 0 / 0 / 9 | 2 / 2 |
@@ -507,7 +653,7 @@ Each result shows **verified / mismatch / unverified**. The first six rows targe
 
 The six wasm32 modules checked against x86-64 hosts contain **115 import occurrences** when each module is counted once. Collapsing repeated `(module, field)` pairs gives **68 distinct imports**. All repeats agreed within each scope. The optional total is **46 verified, zero mismatches and 22 unverified**. This sample covers part of the native inventory. Its different host configurations also expose different tables.
 
-### Why 27 imports remain unverified
+### Why 25 imports remain unverified
 
 Each unverified x86-64 import appears in exactly one row below. The first three rows account for the nine incomplete socket extensions. A single import can have several findings.
 
@@ -517,10 +663,10 @@ Each unverified x86-64 import appears in exactly one row below. The first three 
 | 1 | `sock_addr_resolve` has four enum comparisons and `LAYOUT_PADDING` on `param[2]._pad`. | Accepts the padding convention. All four enum comparisons remain open. |
 | 2 | `sock_send_to` and `sock_recv_from` have the enum issue plus `LAYOUT_PRIVATE_FIELD` and `LAYOUT_POINTER` on `param[1].buf`. | Cannot trace the offset through a descriptor copy and helpers. |
 | 1 | `fd_read` has the same two descriptor findings without an enum issue. | Verifies the conversion directly in the wrapper. |
-| 4 | `env.malloc`, `env.calloc`, `env.free` and `env.memcpy` need pointer roles absent from the declarations, reported as `MEMORY_ROLE`. | Verifies all four from allocation, conversion and validation calls. |
+| 2 | `env.free` and `env.memcpy` need pointer roles absent from the declarations, reported as `MEMORY_ROLE`. | Verifies both using the wrapper evidence. |
 | 13 | `GUEST_DECLARATION` for imports introduced by the prebuilt SDK. | Still unresolved. Native body evidence cannot supply the missing guest declarations. |
 
-**Which results need a fix?** No linked comparison established an incompatible interface in this run. The SDK cases need matching guest source evidence. The socket declarations need explicit agreement on enum values, member roles and address representation for automatic verification. The other five cases rely on wrapper behavior outside the default scope. Keep the interface and implementation results separate when deciding whether to accept any of these cases.
+**Which results need a fix?** No linked comparison established an incompatible interface in this run. The SDK cases need matching guest source evidence. The socket declarations need explicit agreement on enum values, member roles and address representation for automatic verification. The other three cases rely on wrapper behavior outside the default scope. Keep the interface and implementation results separate when deciding whether to accept any of these cases.
 
 **Why a standalone mismatch still appears.** Running `layout` on the six-import fixture returned 1 for `fd_read`. The guest and host types named `__wasi_iovec_t` really do measure 8 and 16 bytes, with alignments 4 and 8. The registered wrapper takes the eight-byte `iovec_app_t`. The name-based comparison selected a different native type. The [actual call](#worked-example-from-wamrs-fd_read) needs address translation evidence, which explains its default unverified result. A [negative test](../tests/integration/test_linux.py) deliberately declares a 64-bit guest socket result and still produces a genuine width mismatch. Neither comparison contributes to the 68-import totals.
 
@@ -568,7 +714,7 @@ I matched all **21 occurrences** to the exact module, name and Wasm parameter an
 
 The other seven incomplete imports in `tcp_udp` are the six address-kind cases except `sock_addr_local`, plus `sock_send_to` and `sock_recv_from`. Thus 13 missing declarations and seven socket contracts account for all 20. In `nslookup`, the eight missing declarations and `sock_addr_resolve` account for all nine.
 
-**Builtin probe.** The [allocator wrappers](../../../core/iwasm/libraries/libc-builtin/libc_builtin_wrapper.c#L658-L711) return guest offsets as `uint32`. A guest pointer result and the integer result slot alone cannot prove the conversion. `free` takes a `void *` without a declared byte length. For [`memcpy`](../../../core/iwasm/libraries/libc-builtin/libc_builtin_wrapper.c#L532-L547), `(**~)i` links the length to the source only. The destination and returned address need separate evidence. These four imports yield five `MEMORY_ROLE` findings. The optional pass can follow the allocations, address conversions and validation calls.
+**Builtin probe.** The [allocator wrappers](../../../core/iwasm/libraries/libc-builtin/libc_builtin_wrapper.c#L658-L711) return guest offsets as `uint32`. Both `malloc` and `calloc` now pass the default check. `free` takes a `void *` without a declared byte length. For [`memcpy`](../../../core/iwasm/libraries/libc-builtin/libc_builtin_wrapper.c#L532-L547), `(**~)i` links the length to the source only. Its return representation passes and its destination stays unverified. This leaves two `MEMORY_ROLE` findings, both resolved by the optional pass.
 
 The [Linux](../tests/integration/test_linux.py), [libc](../tests/integration/test_libc_allocations.py), [review sample](../tests/integration/test_review_sample.py), [padding](../tests/integration/test_explicit_padding.py) and [layout](../tests/integration/test_layout_scope.py) tests exercise these boundaries. The private embedded project, Windows build and licensed MetaWare compiler were outside this run. Neither scope proves runtime bounds, lifetime or concurrency safety.
 
