@@ -22,6 +22,7 @@ _ALWAYS_ACTIVE = {
 }
 _IGNORED = {
     "baseline_status",
+    "level",  # Presentation metadata added to existing version 1 findings.
     "provider_index",
     "order",
     "location",

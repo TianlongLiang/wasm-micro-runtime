@@ -7,6 +7,66 @@ from .signatures import registration_signature
 SCALAR_KINDS = {"int", "float", "enum", "bool"}
 
 
+def _data_address(typ):
+    """Recognize a wasm32 linear-memory address without claiming a pointee contract."""
+    return (
+        typ.get("kind") == "pointer"
+        and typ.get("size") == 4
+        and not typ.get("variadic_buffer")
+        and typ.get("pointee", {}).get("kind")
+        in {"void", "int", "float", "bool", "enum", "record", "array", "pointer"}
+    )
+
+
+def _unsigned_address(typ):
+    return typ.get("kind") == "int" and typ.get("size") == 4 and typ.get("signed") is False
+
+
+def check_address_abi(registration, guest_function, signature=None):
+    """Check the native integer representation of explicit wasm32 data addresses."""
+    function = registration.get("function")
+    if (
+        not function
+        or not guest_function
+        or guest_function.get("variadic")
+        or registration.get("mode") == "raw"
+        or registration.get("signature_state") == "unresolved"
+    ):
+        return []
+    signature = signature or registration_signature(registration)
+    if signature.shape is None:
+        return []
+    native = function.get("params", [])[1:]
+    codes = signature.codes
+    present = signature.shape["state"] == "present"
+    pairs = []
+    for index, (guest, typ) in enumerate(zip(guest_function.get("params", []), native)):
+        code = codes[index] if index < len(codes) else None
+        if _data_address(guest) and (code == "i" or not present):
+            pairs.append((f"param[{index}]", typ))
+    result = guest_function.get("result", {})
+    if _data_address(result):
+        pairs.append(("result", function.get("result", {})))
+    findings = []
+    for path, typ in pairs:
+        if _unsigned_address(typ):
+            continue
+        incomplete = typ.get("kind") in (None, "unknown", "unsupported") or (
+            typ.get("kind") == "int" and (typ.get("size") is None or typ.get("signed") is None)
+        )
+        findings.append(
+            finding(
+                "unverified" if incomplete else "mismatch",
+                "ADDRESS_ABI",
+                "A wasm32 guest data address requires an unsigned 32-bit native integer",
+                path,
+                expected={"kind": "int", "size": 4, "signed": False},
+                actual={key: typ.get(key) for key in ("kind", "size", "signed")},
+            )
+        )
+    return findings
+
+
 def _scalar_record(typ, endian):
     """Give a scalar pointee the same comparison rules as a record field."""
     return {
@@ -103,14 +163,24 @@ def check_declared_memory(registration, guest_function, native_unit, guest_unit,
     findings, checked = [], []
     native = registration["function"]["params"][1:]
     guest = guest_function["params"]
-    codes = (signature or registration_signature(registration)).codes
+    signature = signature or registration_signature(registration)
+    codes = signature.codes
     native_records = {r["id"]: r for r in native_unit.get("records", [])}
     guest_records = {r["id"]: r for r in guest_unit.get("records", [])}
 
     def add(status, code, path, message, **details):
         findings.append(finding(status, code, message, path=path, **details))
 
-    if guest_function.get("result", {}).get("kind") == "pointer":
+    result = guest_function.get("result", {})
+    result_shape = signature.shape
+    declared_result = (
+        _data_address(result)
+        and result_shape is not None
+        and (result_shape["state"] != "present" or result_shape["result_code"] == "i")
+        and registration.get("signature_state") != "unresolved"
+        and result.get("pointee", {}).get("kind") != "pointer"
+    )
+    if result.get("kind") == "pointer" and not declared_result:
         add(
             "unverified",
             "MEMORY_ROLE",

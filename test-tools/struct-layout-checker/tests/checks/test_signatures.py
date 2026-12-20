@@ -143,6 +143,89 @@ def test_narrow_integer_target_rule(target, size, status):
     assert [f["status"] for f in issues] == ([status] if status else [])
 
 
+def raw_narrow_import(target="x86_64-pc-linux-gnu"):
+    reg = registration("(*i)i", [pointer("wasm_exec_env_t"), pointer(), integer(2)])
+    reg["target"] = target
+    imp = {
+        "params": ["i32", "i32"],
+        "results": ["i32"],
+        "guest": {"raw_import": True, "params": [integer(), integer()]},
+    }
+    return reg, imp
+
+
+def test_raw_integer_slots_do_not_claim_a_narrow_guest_c_type():
+    reg, imp = raw_narrow_import()
+    assert check_wrapper(reg, imp) == []
+
+
+@pytest.mark.parametrize("target", ["i386-unknown-linux-gnu", "arm-unknown-linux-gnueabi"])
+def test_raw_narrow_slot_still_requires_a_supported_native_target(target):
+    reg, imp = raw_narrow_import(target)
+    assert [(f["status"], f["code"], f["path"]) for f in check_wrapper(reg, imp)] == [
+        ("unverified", "WRAPPER_NARROW", "param[1]")
+    ]
+
+
+@pytest.mark.parametrize(
+    "declaration", [{}, {"facade_bypassed": True}, {"forwarding_import": {"field": "foo"}}]
+)
+def test_raw_slot_exception_does_not_hide_a_typed_or_bypassed_contract(declaration):
+    reg, imp = raw_narrow_import()
+    imp["guest"].update(declaration)
+    if not declaration:
+        imp["guest"].pop("raw_import")
+    assert [(f["status"], f["code"]) for f in check_wrapper(reg, imp)] == [
+        ("mismatch", "WRAPPER_NARROW")
+    ]
+
+
+def test_explicit_typed_import_keeps_the_narrow_width_check():
+    reg, imp = raw_narrow_import()
+    imp["guest"]["params"][0] = pointer()
+    assert [(f["status"], f["code"]) for f in check_wrapper(reg, imp)] == [
+        ("mismatch", "WRAPPER_NARROW")
+    ]
+
+
+@pytest.mark.parametrize("kind", ["enum", "bool", "float", "pointer"])
+def test_raw_import_does_not_erase_noninteger_declarations(kind):
+    reg, imp = raw_narrow_import()
+    imp["guest"]["params"][1]["kind"] = kind
+    assert "WRAPPER_NARROW" in codes(check_wrapper(reg, imp))
+
+
+def test_raw_narrow_slot_preserves_linked_type_mismatch():
+    reg, imp = raw_narrow_import()
+    imp["params"][1] = "i64"
+    issues = check_wrapper(reg, imp)
+    assert any(f["code"] == "IMPORT_TYPE" and f["status"] == "mismatch" for f in issues)
+
+
+def test_raw_scalar_only_declaration_keeps_the_c_width_check():
+    reg = registration(params=[pointer("wasm_exec_env_t"), integer(2)])
+    reg["target"] = "x86_64-pc-linux-gnu"
+    imp = {
+        "params": ["i32"],
+        "results": ["i32"],
+        "guest": {"raw_import": True, "params": [integer()]},
+    }
+    assert [(f["status"], f["code"]) for f in check_wrapper(reg, imp)] == [
+        ("mismatch", "WRAPPER_NARROW")
+    ]
+
+
+def test_raw_mixed_pointer_declaration_keeps_the_c_width_check():
+    reg, imp = raw_narrow_import()
+    reg["signature"] = "(*i*)i"
+    reg["function"]["params"].append(pointer())
+    imp["params"].append("i32")
+    imp["guest"]["params"].append(pointer())
+    assert [(f["status"], f["code"]) for f in check_wrapper(reg, imp)] == [
+        ("mismatch", "WRAPPER_NARROW")
+    ]
+
+
 def test_unknown_signature_is_not_a_null_signature():
     reg = registration(None)
     reg["signature_state"] = "unresolved"

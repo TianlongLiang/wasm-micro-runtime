@@ -226,6 +226,12 @@ static NativeSymbol more[] = {{"api", older, "(*)i", 0}};
     assert report["exit_code"] == (0 if same_layout else 1), report
     assert entry["status"] == ("stated" if same_layout else "mismatch")
     assert {p["wrapper"] for p in entry["alternatives"]} == {"older", "wrap"}
+    assert entry["call_abi"] == "verified"
+    assert entry["shared_memory"] == ("verified" if same_layout else "mismatch")
+    assert {p["wrapper"]: p["shared_memory"] for p in entry["alternatives"]} == {
+        "older": "verified" if same_layout else "mismatch",
+        "wrap": "verified",
+    }
     assert report["coverage"]["native_records_probed"] == 2
     assert all(p["records"] for p in entry["alternatives"])
     if not same_layout:
@@ -236,6 +242,8 @@ static NativeSymbol more[] = {{"api", older, "(*)i", 0}};
     incomplete = reviewed(tmp_path, RULE)
     assert incomplete["exit_code"] == 2
     assert not incomplete["imports"][0]["provider_complete"]
+    assert incomplete["imports"][0]["call_abi"] == "unverified"
+    assert incomplete["imports"][0]["shared_memory"] == "unverified"
 
 
 def test_stated_alternative_without_the_import_is_not_a_pass(tmp_path):

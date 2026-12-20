@@ -53,6 +53,11 @@ def render(report, output):
                         f"{imp['module']}.{imp['field']}",
                         imp.get("wrapper"),
                         imp.get("signature"),
+                        (
+                            f"call_abi={imp['call_abi']} shared_memory={imp['shared_memory']}"
+                            if "call_abi" in imp
+                            else None
+                        ),
                     ),
                 )
             )
@@ -66,6 +71,8 @@ def render(report, output):
     for item in report["findings"]:
         if state := item.get("baseline_status"):
             print(state.upper(), end=" ")
+        if level := item.get("level"):
+            print(f"[{level}]", end=" ")
         name = ".".join(item[k] for k in ("module", "field") if item.get(k))
         print(
             " ".join(

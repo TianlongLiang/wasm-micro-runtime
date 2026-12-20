@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 from .checks.bindings import independent_paths, providers, resolve_alternatives
 from .checks.compare import compare_scalar_enums
-from .checks.contracts import check_declared_memory
+from .checks.contracts import check_address_abi, check_declared_memory
 from .checks.guest import declaration_message, find_candidates, resolve_declaration
 from .checks.layout_only import check_layout
 from .checks.registration_statements import read_statements
@@ -72,14 +72,25 @@ def _check_import(
     memory_check=check_declared_memory,
 ):
     issues = _check_guest(imp, declaration, registrations_complete)
-    if not row:
-        if not registrations_complete:
-            return issues
-        return issues + [finding("mismatch", "MISSING_PROVIDER", "no matching registration")]
-    issues.extend(
-        _check_provider(imp, row, declaration, registrations_complete, scalar_enums, memory_check)
-    )
+    if row:
+        issues.extend(
+            _check_provider(
+                imp, row, declaration, registrations_complete, scalar_enums, memory_check
+            )
+        )
+    elif registrations_complete:
+        issues.append(finding("mismatch", "MISSING_PROVIDER", "no matching registration"))
+    _levels(imp, issues)
     return issues
+
+
+def _levels(imp, issues):
+    """Keep the evidence verdicts before statements, waivers or baselines apply."""
+    for item in issues:
+        item.setdefault("level", "call_abi")
+    imp["call_abi"] = status(f for f in issues if f["level"] == "call_abi")
+    # Missing or ambiguous providers cannot establish a memory contract.
+    imp.setdefault("shared_memory", "unverified")
 
 
 def _check_provider(imp, row, declaration, registrations_complete, scalar_enums, memory_check):
@@ -90,6 +101,7 @@ def _check_provider(imp, row, declaration, registrations_complete, scalar_enums,
     imp["signature"] = row["signature"]
     if fn and row["function"] and row["mode"] != "raw" and not row["function"].get("probe_error"):
         imp["wrapper"] = row["function"]["name"]
+        issues.extend(check_address_abi(row, fn, signature))
         if scalar_enums:
             imp["scalar_enums"], differences = compare_scalar_enums(fn, row["function"])
             issues.extend(differences)
@@ -97,7 +109,21 @@ def _check_provider(imp, row, declaration, registrations_complete, scalar_enums,
         notes = [item for item in memory if item["code"] == "UNUSED_POINTER"]
         if notes:
             imp["notes"] = [dict(path=item["path"], message=item["message"]) for item in notes]
-        issues.extend(item for item in memory if item["code"] != "UNUSED_POINTER")
+        issues.extend(
+            dict(item, level="shared_memory") for item in memory if item["code"] != "UNUSED_POINTER"
+        )
+        if registrations_complete:
+            # A scalar-only call or a declared offset result has no object to compare.
+            has_memory = (
+                memory
+                or any(t["kind"] == "pointer" for t in fn["params"])
+                or any(code in ("*", "$") for code in signature.codes)
+                or (
+                    memory_check is not check_declared_memory
+                    and fn.get("result", {}).get("kind") == "pointer"
+                )
+            )
+            imp["shared_memory"] = status(memory) if has_memory else "not_applicable"
     if not registrations_complete:
         provider = {
             "module": row.get("module", imp["module"]),
@@ -161,19 +187,27 @@ def _check_alternatives(imp, options, declaration, complete, scalar_enums, memor
     """Check guest lowering once and preserve every provider's measured evidence."""
     complete = complete and all(options) and independent_paths(options)
     # Missing on one path is not proof of absence on every path.
-    issues = _check_guest(imp, declaration, complete)
+    guest_issues = _check_guest(imp, declaration, complete)
+    issues = list(guest_issues)
     alternatives = []
     for row in options:
         if not row:
             continue
         detail = dict(imp, table=row["table"], location=row["location"])
         found = _check_provider(detail, row, declaration, complete, scalar_enums, memory_check)
+        _levels(detail, guest_issues + found)
         detail.update(_verdict(row, found))
         alternatives.append(detail)
         issues.extend(
             dict(f, alternative_table=row["table"], location=row["location"]) for f in found
         )
     imp["alternatives"] = alternatives
+    _levels(imp, issues)
+    if complete and alternatives:
+        states = {option["shared_memory"] for option in alternatives}
+        imp["shared_memory"] = next(
+            (s for s in reversed(STATUSES) if s in states), "not_applicable"
+        )
     for key in ("records", "scalar_enums"):
         if any(key in option for option in alternatives):
             imp[key] = [item for option in alternatives for item in option.get(key, [])]

@@ -187,7 +187,19 @@ def _narrow_issue(native, guest, path, target, pointer_size):
     return None
 
 
-def _parameter_issue(native, wasm_type, code, pointer_size, target, index, guest):
+def _erased_import(guest, codes):
+    """Identify integer-only imports whose converted pointer types were erased."""
+    params = guest.get("params", [])
+    return (
+        guest.get("raw_import", False)
+        and not guest.get("facade_bypassed")
+        and "forwarding_import" not in guest
+        and all(t.get("kind") == "int" and t.get("size") in (4, 8) for t in params)
+        and any(code in ("*", "$") and typ.get("size") == 4 for typ, code in zip(params, codes))
+    )
+
+
+def _parameter_issue(native, wasm_type, code, pointer_size, target, index, guest, erased):
     path = f"param[{index}]"
 
     def mismatch(message, **details):
@@ -213,6 +225,10 @@ def _parameter_issue(native, wasm_type, code, pointer_size, target, index, guest
         and wasm_type == "i32"
     ):
         arg = guest[index] if index < len(guest) else None
+        if erased and code == "i" and arg and arg.get("kind") == "int" and arg.get("size") == 4:
+            # A raw i32 is a lowered slot, not the original narrow C type.
+            # Native target support still decides whether the slot is usable.
+            arg = None
         return _narrow_issue(native, arg, path, target, pointer_size)
     if actual is None:
         return finding(
@@ -374,14 +390,16 @@ def check_wrapper(reg, import_=None, signature=None):
         )
     pointer_size = params[0].get("size") if params else None
     codes = shape["codes"] if present else [None] * len(expected["params"])
-    guest = ((import_ or {}).get("guest") or {}).get("params", [])
+    guest_function = (import_ or {}).get("guest") or {}
+    guest = guest_function.get("params", [])
+    erased = _erased_import(guest_function, codes)
     for index, (type_, wasm_type, code) in enumerate(zip(native_params, expected["params"], codes)):
         if (uncertain_refs and code == "r") or (unresolved and wasm_type == "externref"):
             continue
         if unresolved and wasm_type == "i32" and type_.get("kind") == "pointer":
             continue  # A conversion might apply. Its signature is unknown.
         issue = _parameter_issue(
-            type_, wasm_type, code, pointer_size, reg.get("target"), index, guest
+            type_, wasm_type, code, pointer_size, reg.get("target"), index, guest, erased
         )
         if issue:
             rows.append(issue)

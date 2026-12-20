@@ -31,7 +31,11 @@ __attribute__((export_name("run"))) void run(void) {
     assert {i["field"] for i in report["imports"]} == {"malloc", "calloc", "free"}
 
     if not implementation:
-        assert all(i["status"] == "unverified" for i in report["imports"]), report
+        assert {i["field"]: i["status"] for i in report["imports"]} == {
+            "malloc": "verified",
+            "calloc": "verified",
+            "free": "unverified",
+        }, report
         assert all(f["code"] == "MEMORY_ROLE" for f in report["findings"])
 
 
@@ -139,7 +143,7 @@ void *run(size_t n) {
         guest_db=tmp_path / "guest_commands.json",
     )
     assert [i["field"] for i in result["imports"]] == ["calloc"]
-    assert result["exit_code"] == (0 if implementation else 2), result["findings"]
+    assert result["exit_code"] == 0, result["findings"]
 
 
 def test_unused_system_declaration_requires_builtin_provider(tmp_path):
