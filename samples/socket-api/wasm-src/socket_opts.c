@@ -62,6 +62,8 @@ main(int argc, char *argv[])
     struct timeval tv;
     socklen_t opt_len;
     int buf_len;
+    /* A native size_t can be wider than the guest's one-int result. */
+    int buf_result[2] = { 0, -1 };
     int result;
     struct linger linger_opt;
     uint32_t time_s;
@@ -120,12 +122,12 @@ main(int argc, char *argv[])
                         sizeof(buf_len));
     OPTION_ASSERT(result, 0, "setsockopt SO_SNDBUF result")
 
-    buf_len = 0;
-    opt_len = sizeof(buf_len);
+    opt_len = sizeof(buf_result[0]);
     result =
-        getsockopt(tcp_socket_fd, SOL_SOCKET, SO_SNDBUF, &buf_len, &opt_len);
+        getsockopt(tcp_socket_fd, SOL_SOCKET, SO_SNDBUF, buf_result, &opt_len);
     OPTION_ASSERT(result, 0, "getsockopt SO_SNDBUF result")
-    OPTION_ASSERT((buf_len == 16384 || buf_len == 8192), 1,
+    OPTION_ASSERT(buf_result[1], -1, "SO_SNDBUF preserves adjacent bytes");
+    OPTION_ASSERT((buf_result[0] == 16384 || buf_result[0] == 8192), 1,
                   "SO_SNDBUF buf_len");
 
     // SO_RCVBUF
@@ -134,12 +136,14 @@ main(int argc, char *argv[])
                         sizeof(buf_len));
     OPTION_ASSERT(result, 0, "setsockopt SO_RCVBUF result")
 
-    buf_len = 0;
-    opt_len = sizeof(buf_len);
+    buf_result[0] = 0;
+    opt_len = sizeof(buf_result[0]);
     result =
-        getsockopt(tcp_socket_fd, SOL_SOCKET, SO_RCVBUF, &buf_len, &opt_len);
+        getsockopt(tcp_socket_fd, SOL_SOCKET, SO_RCVBUF, buf_result, &opt_len);
     OPTION_ASSERT(result, 0, "getsockopt SO_RCVBUF result")
-    OPTION_ASSERT((buf_len == 8192 || buf_len == 4096), 1, "SO_SNDBUF buf_len");
+    OPTION_ASSERT(buf_result[1], -1, "SO_RCVBUF preserves adjacent bytes");
+    OPTION_ASSERT((buf_result[0] == 8192 || buf_result[0] == 4096), 1,
+                  "SO_RCVBUF buf_len");
 
     // SO_KEEPALIVE
     OPTION_ASSERT(

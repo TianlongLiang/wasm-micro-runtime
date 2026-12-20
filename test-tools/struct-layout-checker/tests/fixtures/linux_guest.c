@@ -36,6 +36,7 @@ __attribute__((export_name("check_buffer_size"))) int
 check_buffer_size(void)
 {
     __wasi_size_t size = 0;
-    return __wasi_sock_get_recv_buf_size(0, &size);
+    return __wasi_sock_get_recv_buf_size(0, &size)
+           + __wasi_sock_get_send_buf_size(0, &size);
 }
 #endif

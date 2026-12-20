@@ -51,8 +51,28 @@ def test_linux_lint_from_another_wamr_tree(linux_build, tmp_path):
     assert report["coverage"]["providers"] == 262
 
 
-def test_linux_socket_output_size_mismatch(linux_build, tmp_path):
+def test_linux_socket_getters_match_wasi_output_width(linux_build, tmp_path):
     build_guest(GUEST, tmp_path, "wasm32-wasi", "-O1", INCLUDE, "-DTEST_SOCKET_BUFFER_SIZE")
+    report = invoke(tmp_path, native_db=linux_build, guest_db=tmp_path / "guest_commands.json")
+    assert report["exit_code"] == 0, report["findings"]
+    assert report["coverage"]["imports"] == report["coverage"]["verified"] == 8
+    assert {item["field"] for item in report["imports"] if "get_" in item["field"]} == {
+        "sock_get_recv_buf_size",
+        "sock_get_send_buf_size",
+        "sock_get_reuse_addr",
+    }
+
+
+def test_linux_socket_wrong_guest_output_width_is_a_mismatch(linux_build, tmp_path):
+    source = tmp_path / "guest.c"
+    source.write_text("""
+#include <stdint.h>
+__attribute__((import_module("wasi_snapshot_preview1"),
+               import_name("sock_get_recv_buf_size")))
+extern int getter(int fd, uint64_t *out);
+int run(void) { uint64_t size = 0; return getter(0, &size); }
+""")
+    build_guest(source, tmp_path, "wasm32-wasi", "-O1")
     report = invoke(tmp_path, native_db=linux_build, guest_db=tmp_path / "guest_commands.json")
     assert report["exit_code"] == 1, report["findings"]
     assert any(
