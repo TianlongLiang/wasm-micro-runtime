@@ -4,6 +4,7 @@
  */
 
 #include "facts.h"
+#include <algorithm>
 #include "clang/AST/ParentMapContext.h"
 #include "clang/Basic/SourceManager.h"
 
@@ -41,6 +42,9 @@ enclosingLoop(ASTContext &ctx, const Stmt *stmt, std::string *rejection)
 {
     for (;;) {
         auto parents = ctx.getParents(*stmt);
+        if (parents.size() == 1)
+            if (auto *var = parents[0].get<VarDecl>())
+                parents = ctx.getParents(*var);
         if (parents.size() != 1 || !(stmt = parents[0].get<Stmt>()))
             return nullptr;
         if (auto *loop = dyn_cast<ForStmt>(stmt))
@@ -86,6 +90,25 @@ loopIndex(ASTContext &ctx, RegistrationLoop &match)
     return zero && *zero == 0 ? index : nullptr;
 }
 
+// A count is nonnegative and bounded by the selected table length.
+// Widening and same-width signedness conversions preserve that range.
+const Expr *
+countOperand(ASTContext &ctx, const Expr *value)
+{
+    unsigned minimum = ~0u;
+    value = value->IgnoreParens();
+    while (auto *cast = dyn_cast<CastExpr>(value)) {
+        auto from = cast->getSubExpr()->getType(), to = cast->getType();
+        if (!from->isIntegerType() || !to->isIntegerType())
+            return nullptr;
+        minimum = std::min(minimum, ctx.getIntWidth(to));
+        value = cast->getSubExpr()->IgnoreParens();
+    }
+    // readRows also checks the getter expression width before binding
+    // the local. An intermediate wider local can retain that value.
+    return value->getType()->isIntegerType() && minimum >= 32 ? value : nullptr;
+}
+
 struct Operand {
     const VarDecl *local;
     const Expr *value;
@@ -110,6 +133,9 @@ struct Operands {
     std::map<const VarDecl *, const Expr *> rows;
     std::vector<const Stmt *> other;
     const Stmt *rejected = nullptr;
+    const VarDecl *status = nullptr;
+    const CallExpr *registration = nullptr;
+    bool skipNull = false;
 
     bool collect(ASTContext &ctx, const CompoundStmt *body,
                  const VarDecl *index)
@@ -134,6 +160,10 @@ struct Operands {
                             || init->isNullPointerConstant(
                                 ctx, Expr::NPC_ValueDependentIsNotNull)))
                         continue;
+                    if (var == status
+                        && (!init
+                            || init->IgnoreParenImpCasts() == registration))
+                        continue;
                     if (var == count.local && !init)
                         continue;
                     if (!assign(var, init)) {
@@ -155,6 +185,10 @@ struct Operands {
             }
             else {
                 auto *op = dyn_cast<BinaryOperator>(*it);
+                if (status && op && op->getOpcode() == BO_Assign
+                    && direct(op->getLHS()) == status
+                    && op->getRHS()->IgnoreParenImpCasts() == registration)
+                    continue;
                 if (!op || op->getOpcode() != BO_Assign
                     || !assign(direct(op->getLHS()), op->getRHS()))
                     other.push_back(*it);
@@ -314,8 +348,10 @@ struct FailurePath {
         return true;
     }
 
-    bool testsFailure(const Expr *condition, const CallExpr *call) const
+    bool testsFailure(const Expr *condition, const Expr *call) const
     {
+        if (!call)
+            return false;
         condition = condition->IgnoreParens();
         if (auto *both = dyn_cast<BinaryOperator>(condition);
             both && both->getOpcode() == BO_LAnd) {
@@ -333,13 +369,29 @@ struct FailurePath {
                && negation->getSubExpr()->IgnoreParenImpCasts() == call;
     }
 
+    const Expr *failureValue(const Expr *condition) const
+    {
+        auto *value = condition->IgnoreParens();
+        if (auto *op = dyn_cast<UnaryOperator>(value))
+            if (op->getOpcode() == UO_LNot
+                && direct(op->getSubExpr()) == inputs.status)
+                return op->getSubExpr()->IgnoreParenImpCasts();
+        if (auto *op = dyn_cast<BinaryOperator>(value))
+            if (op->getOpcode() == BO_EQ
+                && direct(op->getLHS()) == inputs.status)
+                return op->getLHS()->IgnoreParenImpCasts();
+        return nullptr;
+    }
+
     bool accepts(const Stmt *last, const CallExpr *call)
     {
         if (last == call)
             return true;
         auto *branch = dyn_cast<IfStmt>(last);
         if (!branch || branch->getElse()
-            || !testsFailure(branch->getCond(), call))
+            || !testsFailure(branch->getCond(),
+                             inputs.status ? failureValue(branch->getCond())
+                                           : call))
             return false;
         auto *exit = branch->getThen();
         if (auto *block = dyn_cast<CompoundStmt>(exit)) {
@@ -351,8 +403,17 @@ struct FailurePath {
                     return false;
             exit = block->body_back();
         }
-        if (auto *ret = dyn_cast<ReturnStmt>(exit))
+        if (auto *ret = dyn_cast<ReturnStmt>(exit)) {
+            if (inputs.status && ret->getRetValue()) {
+                auto *value = ret->getRetValue();
+                auto result = constant(ctx, value).getAsInteger();
+                if (!result || *result > 0
+                    || (*result != 0
+                        && !value->getType()->isSignedIntegerType()))
+                    return false;
+            }
             return harmless(ret->getRetValue());
+        }
         if (auto *jump = dyn_cast<GotoStmt>(exit)) {
             auto *target = jump->getLabel()->getStmt();
             const Stmt *parent = target;
@@ -400,6 +461,67 @@ column(const Expr *expr, const VarDecl *index, const VarDecl *&array,
     return dyn_cast<FieldDecl>(member->getMemberDecl());
 }
 
+// A private mutable array retains its initializer only while all selected
+// references read fields by value. Reject pointers escaping its rows.
+bool
+readOnlyArray(ASTContext &ctx, const VarDecl *array)
+{
+    if (array->getFormalLinkage() == Linkage::External
+        || hasStorageAlias(ctx, array))
+        return false;
+    std::vector<const Decl *> declarations{ ctx.getTranslationUnitDecl() };
+    while (!declarations.empty()) {
+        auto *decl = declarations.back();
+        declarations.pop_back();
+        if (auto *dc = dyn_cast<DeclContext>(decl))
+            for (auto *child : dc->decls())
+                declarations.push_back(child);
+        auto *fn = dyn_cast<FunctionDecl>(decl);
+        auto *var = dyn_cast<VarDecl>(decl);
+        const Stmt *root = fn && fn->doesThisDeclarationHaveABody()
+                               ? fn->getBody()
+                           : var ? var->getInit()
+                                 : nullptr;
+        if (!root)
+            continue;
+        std::vector<const Stmt *> pending{ root };
+        while (!pending.empty()) {
+            auto *stmt = evaluatedPart(ctx, pending.back());
+            pending.pop_back();
+            if (!stmt)
+                continue;
+            if (auto *ref = dyn_cast<DeclRefExpr>(stmt))
+                if (ref->getDecl()->getCanonicalDecl()
+                    == array->getCanonicalDecl()) {
+                    const Stmt *use = ref;
+                    auto next = [&]() -> const Stmt * {
+                        do {
+                            auto parents = ctx.getParents(*use);
+                            if (parents.size() != 1
+                                || !(use = parents[0].get<Stmt>()))
+                                return nullptr;
+                        } while (isa<ImplicitCastExpr, ParenExpr>(use));
+                        return use;
+                    };
+                    auto *sub = dyn_cast_or_null<ArraySubscriptExpr>(next());
+                    if (!sub || direct(sub->getBase()) != array)
+                        return false;
+                    if (!isa_and_nonnull<MemberExpr>(next()))
+                        return false;
+                    auto parents = ctx.getParents(*use);
+                    auto *read = parents.size() == 1
+                                     ? parents[0].get<ImplicitCastExpr>()
+                                     : nullptr;
+                    if (!read || read->getCastKind() != CK_LValueToRValue)
+                        return false;
+                }
+            for (auto *child : stmt->children())
+                pending.push_back(child);
+        }
+    }
+    return true;
+}
+
 // Require a complete immutable array, including every designated row.
 // A partially initialized column can contain an unknown or null getter.
 const InitListExpr *
@@ -411,7 +533,9 @@ constantRows(ASTContext &ctx, const VarDecl *array, const FieldDecl *field)
     auto *record = type ? type->getElementType()->getAs<RecordType>() : nullptr;
     auto *values =
         dyn_cast_or_null<InitListExpr>(strip(array->getAnyInitializer()));
-    if (!record || !values || !type->getElementType().isConstQualified()
+    if (!record || !values
+        || (!type->getElementType().isConstQualified()
+            && !readOnlyArray(ctx, array))
         || type->getElementType().isVolatileQualified()
         || field->getParent() != record->getDecl()->getDefinition())
         return nullptr;
@@ -426,6 +550,11 @@ readRows(ASTContext &ctx, RegistrationLoop &match, const Operands &inputs,
          const VarDecl *index, QualType countType)
 {
     auto *count = inputs.count.value->IgnoreParenImpCasts();
+    if (inputs.count.local
+        && (!inputs.count.local->getType()->isIntegerType()
+            || ctx.getIntWidth(inputs.count.local->getType())
+                   < ctx.getIntWidth(count->getType())))
+        return false;
     if (!countType->isUnsignedIntegerType()
         || !count->getType()->isUnsignedIntegerType()
         || ctx.getIntWidth(countType) < ctx.getIntWidth(count->getType()))
@@ -474,6 +603,10 @@ readRows(ASTContext &ctx, RegistrationLoop &match, const Operands &inputs,
             return false;
         auto *module = row->getInit(name->getFieldIndex());
         auto *entry = row->getInit(source->getFieldIndex());
+        if (getter && inputs.skipNull
+            && entry->isNullPointerConstant(ctx,
+                                            Expr::NPC_ValueDependentIsNotNull))
+            continue;
         if (getter)
             match.rows.push_back({ module, entry, nullptr, nullptr });
         else
@@ -602,12 +735,99 @@ registrationLoop(ASTContext &ctx, const CallExpr *call, std::string *rejection)
     if (!body || body->body_empty() || !index || !pointer->isPointerType()
         || !isNativeSymbol(pointer->getPointeeType()))
         return reject(match.loop);
+    auto *count = countOperand(ctx, call->getArg(2));
+    if (!count)
+        return reject(call);
     Operands inputs{ Operand(call->getArg(0)), Operand(call->getArg(1)),
-                     Operand(call->getArg(2)) };
+                     Operand(count) };
+    auto parents = ctx.getParents(*call);
+    const Stmt *parent = parents.size() == 1 ? parents[0].get<Stmt>() : nullptr;
+    while (parent && isa<ImplicitCastExpr, ParenExpr>(parent)) {
+        parents = ctx.getParents(*parent);
+        parent = parents.size() == 1 ? parents[0].get<Stmt>() : nullptr;
+    }
+    auto *assignment = dyn_cast_or_null<BinaryOperator>(parent);
+    auto *initializer =
+        parents.size() == 1 ? parents[0].get<VarDecl>() : nullptr;
+    if (initializer || (assignment && assignment->isAssignmentOp())) {
+        auto *status =
+            initializer
+                ? initializer
+                : dyn_cast_or_null<VarDecl>(direct(assignment->getLHS()));
+        if (!status || !status->hasLocalStorage() || status->isStaticLocal()
+            || status->getType().isVolatileQualified()
+            || !status->getType()->isBooleanType()
+            || (initializer
+                && initializer->getInit()->IgnoreParenImpCasts() != call)
+            || (assignment
+                && (assignment->getOpcode() != BO_Assign || status->hasInit())))
+            return reject(call);
+        // The slot may have escaped before the loop even when its sole
+        // visible assignment occurs in the loop.
+        auto *owner = dyn_cast<FunctionDecl>(status->getDeclContext());
+        if (!owner || !owner->hasBody())
+            return reject(call);
+        unsigned writes = initializer ? 1 : 0;
+        std::vector<const Stmt *> pending{ owner->getBody() };
+        while (!pending.empty()) {
+            auto *stmt = pending.back();
+            pending.pop_back();
+            if (!stmt)
+                continue;
+            if (auto *op = dyn_cast<BinaryOperator>(stmt))
+                if (op->isAssignmentOp() && direct(op->getLHS()) == status)
+                    ++writes;
+            if (auto *op = dyn_cast<UnaryOperator>(stmt))
+                if (direct(op->getSubExpr()) == status
+                    && (op->isIncrementDecrementOp()
+                        || op->getOpcode() == UO_AddrOf))
+                    return reject(op);
+            for (auto *child : stmt->children())
+                pending.push_back(child);
+        }
+        if (writes != 1)
+            return reject(call);
+        inputs.status = status;
+        inputs.registration = call;
+    }
     FailurePath failure{ ctx, match, index, inputs };
     if (!inputs.collect(ctx, body, index))
         return reject(inputs.rejected ? inputs.rejected : body);
+    if (inputs.status)
+        for (auto *operand : { &inputs.module, &inputs.count, &inputs.table })
+            if (operand->local && operand->value
+                && !ctx.getSourceManager().isBeforeInTranslationUnit(
+                    operand->value->getEndLoc(), call->getBeginLoc()))
+                return reject(operand->value);
+
     for (auto *stmt : inputs.other) {
+        auto *branch = dyn_cast<IfStmt>(stmt);
+        if (branch && !branch->getElse()) {
+            auto *neg =
+                dyn_cast<UnaryOperator>(branch->getCond()->IgnoreParens());
+            const VarDecl *array = nullptr;
+            auto *getter = dyn_cast_or_null<CallExpr>(
+                inputs.count.value->IgnoreParenImpCasts());
+            auto *guard = neg && neg->getOpcode() == UO_LNot
+                              ? column(neg->getSubExpr()->IgnoreParenImpCasts(),
+                                       index, array, inputs)
+                              : nullptr;
+            const VarDecl *other = nullptr;
+            auto *entry = getter ? column(strip(getter->getCallee()), index,
+                                          other, inputs)
+                                 : nullptr;
+            auto *skip = branch->getThen();
+            if (auto *block = dyn_cast<CompoundStmt>(skip))
+                if (block->size() == 1)
+                    skip = block->body_front();
+            if (guard && guard == entry && array == other
+                && isa<ContinueStmt>(skip)
+                && ctx.getSourceManager().isBeforeInTranslationUnit(
+                    branch->getEndLoc(), inputs.count.value->getBeginLoc())) {
+                inputs.skipNull = true;
+                continue;
+            }
+        }
         if (!inputs.skipsEmpty(ctx, stmt) && !failure.harmless(stmt, true))
             return reject(isa<CallExpr>(stmt) || !failure.rejected
                               ? stmt

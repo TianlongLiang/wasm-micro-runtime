@@ -59,6 +59,8 @@ def test_const_function_column_tracks_every_possible_origin(tmp_path, use, valid
 )
 def test_incomplete_or_mutable_column_cannot_supply_a_getter(tmp_path, old, new):
     source = REGISTRATION + COLUMN.replace("USE", "").replace(old, new)
+    if old == "static const struct Entry":
+        source += "\nvoid alter(void) { entries[0].fetch = 0; }"
     _, errors = providers([extract(tmp_path, source)])
     assert errors
 

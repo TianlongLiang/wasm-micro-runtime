@@ -40,6 +40,8 @@ std::set<std::string>
 getterColumn(clang::ASTContext &, const clang::CallExpr *, const clang::Expr *);
 bool isNativeSymbol(clang::QualType);
 bool
+hasStorageAlias(clang::ASTContext &, const clang::VarDecl *);
+bool
 isByteClear(const clang::CallExpr *);
 
 std::string

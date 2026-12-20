@@ -10,17 +10,31 @@ from .compare import type_shape
 def _registrations(units, functions, tables, getters, findings):
     """Resolve direct calls to proved forwarding functions in source order."""
     calls = []
-    escaped = set()
+    escaped, unknown = set(), set()
 
     def mark_dynamic(unit, name=None, getter=None):
+        owner = unit
         if getter:
-            unit, definition = _lookup(getters, unit, getter)
-            if not definition:
+            owner, definition = _lookup(getters, unit, getter)
+            name = definition["table"] if definition and not definition["unresolved"] else None
+        if name:
+            _, table = _lookup(tables, owner, name)
+            if table:
+                escaped.add(id(table))
                 return
-            name = definition["table"]
-        _, table = _lookup(tables, unit, name)
-        if table:
-            escaped.add(id(table))
+        # A helper can return an interior row without being a table getter.
+        # A write through it can affect any registration in the selection.
+        if getter and (unit["source"], getter) not in unknown:
+            unknown.add((unit["source"], getter))
+            _, function = _lookup(functions, unit, getter)
+            findings.append(
+                finding(
+                    "unverified",
+                    "PROVIDER_UNRESOLVED",
+                    f"cannot identify the modified table behind {getter}",
+                    location=(function or {}).get("location", unit["source"]),
+                )
+            )
 
     for unit in units:
         for site in unit.get("symbol_consumers", []):
@@ -67,13 +81,14 @@ def _registrations(units, functions, tables, getters, findings):
                         or fn.get("registration_forwarder_target")
                         or fn.get("registration_forwarder")
                     ):
+                        # The first argument can be a label. Only a proved
+                        # forwarder establishes that it names a module.
                         findings.append(
                             finding(
                                 "unverified",
                                 "PROVIDER_UNRESOLVED",
                                 f"unresolved helper {call['function']}",
                                 location=call["location"],
-                                registration_module=call.get("module"),
                             )
                         )
                     continue

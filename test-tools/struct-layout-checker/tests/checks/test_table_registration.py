@@ -63,7 +63,10 @@ def test_static_module_getter_table_registers_in_order(tmp_path):
 )
 def test_unsupported_table_loop_stays_unverified(tmp_path, old, new):
     assert old in SOURCE
-    rows, errors = providers([extract(tmp_path, SOURCE.replace(old, new))])
+    text = SOURCE.replace(old, new)
+    if old == "static const struct Module":
+        text += "\nvoid alter(void) { modules[0].get = 0; }"
+    rows, errors = providers([extract(tmp_path, text)])
     assert errors
     assert not rows
 
@@ -119,7 +122,10 @@ def test_assigned_getter_count_and_failure_exit(tmp_path, guard, exit):
     ],
 )
 def test_real_loop_near_misses_stay_unverified(tmp_path, old, new):
-    unit = extract(tmp_path, REAL.replace(old, new))
+    text = REAL.replace(old, new)
+    if old == "const struct Module":
+        text += "\nvoid alter(void) { modules[0].get = 0; }"
+    unit = extract(tmp_path, text)
     rows, errors = providers([unit])
     assert errors and not rows
 

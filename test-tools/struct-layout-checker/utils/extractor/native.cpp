@@ -6,6 +6,7 @@
 #include "facts.h"
 #include <functional>
 #include "clang/AST/Attr.h"
+#include "clang/Basic/Version.h"
 #include "clang/AST/ParentMapContext.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendAction.h"
@@ -243,6 +244,44 @@ isNativeSymbol(QualType q)
            == std::vector<std::string>{ "symbol", "func_ptr", "signature",
                                         "attachment" };
 }
+// A different declaration can name private storage through an assembler
+// label or GNU alias. Such storage needs alias analysis before a local-use
+// proof can establish that its initializer or repeat guard is unchanged.
+bool
+hasStorageAlias(ASTContext &ctx, const VarDecl *storage)
+{
+    if (storage->hasAttr<AliasAttr>() || storage->hasAttr<AsmLabelAttr>())
+        return true;
+    auto name = storage->getName();
+    std::vector<const Decl *> pending{ ctx.getTranslationUnitDecl() };
+    while (!pending.empty()) {
+        auto *decl = pending.back();
+        pending.pop_back();
+        if (auto *scope = dyn_cast<DeclContext>(decl))
+            for (auto *child : scope->decls())
+                pending.push_back(child);
+        if (auto *named = dyn_cast<NamedDecl>(decl)) {
+            if (named->getCanonicalDecl() == storage->getCanonicalDecl())
+                continue;
+            if (auto *alias = named->getAttr<AliasAttr>())
+                if (alias->getAliasee() == name)
+                    return true;
+            if (auto *label = named->getAttr<AsmLabelAttr>())
+                if (label->getLabel() == name)
+                    return true;
+        }
+        if (auto *assembly = dyn_cast<FileScopeAsmDecl>(decl)) {
+#if CLANG_VERSION_MAJOR >= 21
+            if (llvm::StringRef(assembly->getAsmString()).contains(name))
+#else
+            if (assembly->getAsmString()->getString().contains(name))
+#endif
+                return true;
+        }
+    }
+    return false;
+}
+
 // Fortified headers may provide an inline memset. Require its entire body
 // to forward the original destination, byte and size to the builtin.
 bool
@@ -346,6 +385,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
     std::set<const CallExpr *> loopGetters;
     std::vector<const Stmt *> transfers;
     llvm::json::Array statusGuards;
+    std::set<const IfStmt *> guardedSteps;
 
     // Follow the parameter up to the read, not past it. The value of
     // list[i].symbol can be passed on, the address of that slot cannot.
@@ -678,7 +718,19 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                         const Stmt *exit, bool immediate)
     {
         auto *value = ret->getRetValue();
-        if (!value || !value->getType()->isIntegerType())
+        if (!value) {
+            bool status = false;
+            auto *call = failureTest(guard->getCond(), status);
+            auto *fn = call ? call->getDirectCallee() : nullptr;
+            return caller->getReturnType()->isVoidType() && !guard->getElse()
+                   && fn && !status
+                   && (isRegistration(fn->getNameAsString())
+                       || fn->getName() == "wasm_runtime_init");
+        }
+        if (value->getType()->isPointerType())
+            return value->isNullPointerConstant(
+                ctx, Expr::NPC_ValueDependentIsNotNull);
+        if (!value->getType()->isIntegerType())
             return false;
         if (value->isIntegerConstantExpr(ctx)) {
             auto result = constant(ctx, value).getAsInteger();
@@ -720,9 +772,61 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         return ref && ref->getDecl() == var;
     }
 
+    // A shared exit may return a local result. Require false initially and
+    // exactly one unconditional success assignment after the registration.
+    bool falseUntilAfter(const Expr *value, const Stmt *site)
+    {
+        auto *ref = dyn_cast_or_null<DeclRefExpr>(
+            value ? value->IgnoreParenImpCasts() : nullptr);
+        auto *var = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+        if (!var || !var->hasLocalStorage() || !var->getType()->isBooleanType()
+            || var->getType().isVolatileQualified() || !var->hasInit()
+            || !var->getInit()->isIntegerConstantExpr(ctx)
+            || constant(ctx, var->getInit()).getAsInteger() != 0)
+            return false;
+        bool set = false;
+        std::vector<const Stmt *> pending{ caller->getBody() };
+        while (!pending.empty()) {
+            auto *node = evaluatedPart(ctx, pending.back());
+            pending.pop_back();
+            if (!node)
+                continue;
+            if (auto *use = dyn_cast<DeclRefExpr>(node)) {
+                if (use->getDecl() == var) {
+                    auto *next = nextUse(use);
+                    if (auto *op = dyn_cast_or_null<BinaryOperator>(next)) {
+                        if (op->isAssignmentOp()
+                            && strip(op->getLHS()) == use) {
+                            if (set || op->getOpcode() != BO_Assign
+                                || nextUse(op) != caller->getBody()
+                                || constant(ctx, op->getRHS())
+                                           .getAsInteger()
+                                           .value_or(0)
+                                       == 0
+                                || !ctx.getSourceManager()
+                                        .isBeforeInTranslationUnit(
+                                            site->getEndLoc(),
+                                            op->getBeginLoc()))
+                                return false;
+                            set = true;
+                        }
+                    }
+                    if (auto *op = dyn_cast_or_null<UnaryOperator>(next))
+                        if (op->getOpcode() == UO_AddrOf
+                            || op->isIncrementDecrementOp())
+                            return false;
+                }
+            }
+            for (auto *child : node->children())
+                pending.push_back(child);
+        }
+        return set;
+    }
+
     // Only straight-line cleanup ending in a failure return can establish
     // that a forward jump cannot skip registration and still succeed.
-    bool failureTail(const GotoStmt *jump, const IfStmt *guard)
+    bool failureTail(const GotoStmt *jump, const IfStmt *guard,
+                     const Stmt *site)
     {
         auto *body = dyn_cast<CompoundStmt>(caller->getBody());
         if (!body)
@@ -737,7 +841,8 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
             if (!reached)
                 continue;
             if (auto *ret = dyn_cast<ReturnStmt>(stmt))
-                return reportsFailure(ret, guard, jump, immediate);
+                return reportsFailure(ret, guard, jump, immediate)
+                       || falseUntilAfter(ret->getRetValue(), site);
             if (!isa<CallExpr, NullStmt>(stmt))
                 return false;
             immediate = false;
@@ -764,12 +869,37 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         auto *test =
             dyn_cast<DeclRefExpr>(guard->getCond()->IgnoreParenImpCasts());
         auto *flag = test ? dyn_cast<VarDecl>(test->getDecl()) : nullptr;
-        if (!result || !result->getType()->isBooleanType()
+        bool statusReturn = result && !result->getType()->isBooleanType()
+                            && caller->getReturnType()->isSignedIntegerType();
+        if (statusReturn) {
+            auto *body = dyn_cast<CompoundStmt>(caller->getBody());
+            bool negativeExit = false;
+            std::vector<const Stmt *> pending{ body };
+            while (!pending.empty()) {
+                auto *stmt = pending.back();
+                pending.pop_back();
+                if (!stmt)
+                    continue;
+                if (auto *ret = dyn_cast<ReturnStmt>(stmt)) {
+                    auto value =
+                        constant(ctx, ret->getRetValue()).getAsInteger();
+                    if (!value || *value > 0)
+                        return false;
+                    negativeExit |= *value < 0;
+                }
+                for (auto *child : stmt->children())
+                    pending.push_back(child);
+            }
+            if (!negativeExit || constant(ctx, result).getAsInteger() != 0)
+                return false;
+        }
+        if (!result || (!result->getType()->isBooleanType() && !statusReturn)
             || !result->isIntegerConstantExpr(ctx)
-            || constant(ctx, result).getAsInteger().value_or(0) == 0 || !flag
-            || !flag->hasGlobalStorage()
+            || (!statusReturn
+                && constant(ctx, result).getAsInteger().value_or(0) == 0)
+            || !flag || !flag->hasGlobalStorage()
             || flag->getFormalLinkage() == Linkage::External
-            || !flag->getType()->isIntegerType()
+            || hasStorageAlias(ctx, flag) || !flag->getType()->isIntegerType()
             || flag->getType().isVolatileQualified()
             || nextUse(guard) != caller->getBody())
             return false;
@@ -800,6 +930,95 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         return set;
     }
 
+    // A chain guarded by its previous Boolean result runs each registration
+    // whenever it returns true. Accept only direct steps and a final return
+    // of that same local, with every reference accounted for.
+    void recognizeGuardedSteps(const FunctionDecl *fn)
+    {
+        guardedSteps.clear();
+        auto *body = dyn_cast_or_null<CompoundStmt>(fn->getBody());
+        if (!body || body->body_empty()
+            || !fn->getReturnType()->isBooleanType())
+            return;
+        auto *ret = dyn_cast<ReturnStmt>(body->body_back());
+        auto *ref = ret && ret->getRetValue()
+                        ? dyn_cast<DeclRefExpr>(
+                              ret->getRetValue()->IgnoreParenImpCasts())
+                        : nullptr;
+        auto *flag = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+        if (!flag || !flag->hasLocalStorage()
+            || !flag->getType()->isBooleanType()
+            || flag->getType().isVolatileQualified()
+            || !isa_and_nonnull<CallExpr>(strip(flag->getInit())))
+            return;
+        std::set<const DeclRefExpr *> uses{ ref };
+        std::set<const IfStmt *> steps;
+        bool declared = false;
+        for (auto *stmt : body->body()) {
+            if (stmt == ret)
+                break;
+            if (auto *decl = dyn_cast<DeclStmt>(stmt)) {
+                if (declared)
+                    return;
+                for (auto *d : decl->decls())
+                    if (d == flag)
+                        declared = true;
+                continue;
+            }
+            auto *branch = dyn_cast<IfStmt>(stmt);
+            auto *test = branch ? dyn_cast<DeclRefExpr>(
+                                      branch->getCond()->IgnoreParenImpCasts())
+                                : nullptr;
+            auto *block =
+                branch ? dyn_cast<CompoundStmt>(branch->getThen()) : nullptr;
+            if (!declared || !branch || branch->getElse() || !test
+                || test->getDecl() != flag || !block || block->body_empty())
+                return;
+            auto *assign = dyn_cast<BinaryOperator>(block->body_back());
+            auto *target =
+                assign ? dyn_cast<DeclRefExpr>(assign->getLHS()->IgnoreParens())
+                       : nullptr;
+            auto *call = assign ? dyn_cast<CallExpr>(
+                                      assign->getRHS()->IgnoreParenImpCasts())
+                                : nullptr;
+            if (!assign || assign->getOpcode() != BO_Assign || !target
+                || target->getDecl() != flag || !call
+                || !call->getDirectCallee()
+                || !isRegistration(call->getDirectCallee()->getNameAsString()))
+                return;
+            uses.insert(test);
+            uses.insert(target);
+            std::vector<const Stmt *> pending{ block };
+            while (!pending.empty()) {
+                auto *part = pending.back();
+                pending.pop_back();
+                if (!part)
+                    continue;
+                if (isa<IfStmt, ForStmt, WhileStmt, DoStmt, SwitchStmt,
+                        ReturnStmt, GotoStmt, LabelStmt>(part))
+                    return;
+                for (auto *child : part->children())
+                    pending.push_back(child);
+            }
+            steps.insert(branch);
+        }
+        if (steps.empty())
+            return;
+        std::vector<const Stmt *> pending{ body };
+        while (!pending.empty()) {
+            auto *part = pending.back();
+            pending.pop_back();
+            if (!part)
+                continue;
+            if (auto *use = dyn_cast<DeclRefExpr>(part))
+                if (use->getDecl() == flag && !uses.count(use))
+                    return;
+            for (auto *child : part->children())
+                pending.push_back(child);
+        }
+        guardedSteps = std::move(steps);
+    }
+
     bool priorTransfer(const Stmt *site)
     {
         auto &sm = ctx.getSourceManager();
@@ -823,7 +1042,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                 if (!sm.isBeforeInTranslationUnit(
                         site->getEndLoc(), jump->getLabel()->getLocation()))
                     return true;
-                if (failureTail(jump, guard))
+                if (failureTail(jump, guard, site))
                     continue;
             }
             else if (auto *ret = dyn_cast<ReturnStmt>(exit)) {
@@ -895,7 +1114,8 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
             auto *parent = parents[0].get<Stmt>();
             if (!parent)
                 break;
-            if (auto *branch = dyn_cast<IfStmt>(parent)) {
+            if (auto *branch = dyn_cast<IfStmt>(parent);
+                branch && !guardedSteps.count(branch)) {
                 if (child != branch->getCond()) {
                     conditional = true;
                     countOnly &=
@@ -1010,6 +1230,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
     {
         if (!var->hasGlobalStorage() || !initArgs(var->getType())
             || var->getFormalLinkage() == Linkage::External
+            || hasStorageAlias(ctx, var)
             || var->getType().isVolatileQualified())
             return false;
         if (auto *init = var->getAnyInitializer()) {
@@ -1054,6 +1275,38 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                     && !configuresOnly(call, i, clears))
                     return false;
             }
+        }
+        return true;
+    }
+
+    // Static storage can carry registrations when this caller alone assigns
+    // its fields before the call and the object never escapes elsewhere.
+    bool staticInitializerInCaller(const VarDecl *var, const CallExpr *site)
+    {
+        if (!var->hasGlobalStorage()
+            || var->getFormalLinkage() == Linkage::External
+            || hasStorageAlias(ctx, var) || var->getType().isVolatileQualified()
+            || !initFields[var].count("n_native_symbols"))
+            return false;
+        auto &sm = ctx.getSourceManager();
+        for (auto *ref : storageUses.uses[var->getCanonicalDecl()]) {
+            auto *use = nextUse(ref);
+            if (auto *member = dyn_cast_or_null<MemberExpr>(use)) {
+                auto *op = dyn_cast_or_null<BinaryOperator>(nextUse(member));
+                if (!op || op->getOpcode() != BO_Assign
+                    || strip(op->getLHS()) != member
+                    || nextUse(op) != caller->getBody()
+                    || !sm.isBeforeInTranslationUnit(caller->getBeginLoc(),
+                                                     op->getBeginLoc())
+                    || !sm.isBeforeInTranslationUnit(op->getEndLoc(),
+                                                     site->getBeginLoc()))
+                    return false;
+                continue;
+            }
+            auto *address = dyn_cast_or_null<UnaryOperator>(use);
+            if (!address || address->getOpcode() != UO_AddrOf
+                || nextUse(address) != site)
+                return false;
         }
         return true;
     }
@@ -1677,6 +1930,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         transfers.clear();
         auto *previous = caller;
         caller = f;
+        recognizeGuardedSteps(f);
         auto previousGetter = std::move(currentGetter);
         currentGetter = {};
         bool ok = RecursiveASTVisitor::TraverseFunctionDecl(f);
@@ -2168,8 +2422,10 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
             auto *storage = dyn_cast_or_null<VarDecl>(v);
             if (storage && emptyStaticInitializer(storage))
                 return true;
-            if (!storage || !storage->hasLocalStorage() || unstable.count(v)
-                || v->getType().isVolatileQualified()) {
+            if (!storage
+                || (!storage->hasLocalStorage()
+                    && !staticInitializerInCaller(storage, c))
+                || unstable.count(v) || v->getType().isVolatileQualified()) {
                 emitCall(c, name, nullptr, nullptr, nullptr, "normal", true);
             }
             else {

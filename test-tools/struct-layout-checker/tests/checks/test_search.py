@@ -69,3 +69,49 @@ def test_rebinding_search_base_does_not_hide_a_later_write(tmp_path):
     code = code.replace("USE", "p = 0; if (row) row->symbol = 0;")
     rows, errors = providers([extract(tmp_path, REGISTRATION + code)])
     assert not rows and any(f["code"] == "TABLE_DYNAMIC" for f in errors)
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        "for (unsigned i=0;i<n;++i) if (p[i].symbol) return p+i; return 0;",
+        "return bsearch(&key,p,n,sizeof(*p),compare);",
+        "return n ? &p[n-1] : 0;",
+    ],
+)
+@pytest.mark.parametrize(
+    "qualifier,use,valid",
+    [
+        ("", "if (row) (void)row->func_ptr;", True),
+        ("const", "if (row) (void)row->symbol;", True),
+        ("", "if (row) row->func_ptr = 0;", False),
+        ("const", "if (row) ((NativeSymbol *)row)->signature = 0;", False),
+        ("", "if (row) *row = (NativeSymbol){0};", False),
+        ("const", "inspect(row);", False),
+    ],
+)
+def test_returned_row_must_not_hide_mutations(tmp_path, lookup, qualifier, use, valid):
+    code = REGISTRATION + SEARCH.split("void setup")[0] + f"""
+static {qualifier} NativeSymbol *select_one(void) {{
+    NativeSymbol key = {{0}}, *p;
+    unsigned n = fetch(&p);
+    {lookup}
+}}
+static void inspect(const NativeSymbol *r) {{ ((NativeSymbol *)r)->symbol = 0; }}
+void update(void) {{
+    {qualifier} NativeSymbol *row = select_one();
+    {use}
+}}
+void install(void) {{ wasm_runtime_register_natives("port", table, 1); }}
+"""
+    rows, errors = providers([extract(tmp_path, code)])
+    assert len(rows) == 1  # Keep the candidate for provisional checks.
+    if valid:
+        assert not errors
+    else:
+        assert any(
+            e["code"] == "PROVIDER_UNRESOLVED"
+            and not e.get("registration_module")
+            and "select_one" in e["message"]
+            for e in errors
+        )
