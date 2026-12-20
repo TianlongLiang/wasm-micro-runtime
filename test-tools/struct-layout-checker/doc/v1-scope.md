@@ -330,7 +330,7 @@ Of the 71 previously verified occurrences that now need review, 69 lack a declar
 
 All ten mismatch-to-verified changes came from repeated V12 and V20 scenarios. The declared types agree, but `port_push` and `more_pull` copy between incompatible private records. The optional check retains those diagnostics. Seventeen other mismatches became unverified because the default could no longer infer the types needed to prove a difference. The six unverified-to-verified changes concern internal copies and integer-address uses. The API code stayed the same throughout the comparison.
 
-The [Linux comparison](implementation.md#what-the-linux-runs-showed) also exercised stock WAMR. The 48 socket verdicts agreed in both scopes. In the six-import guest, `fd_read` needed implementation evidence to verify its embedded offsets. Both checks caught the two old x86-64 socket getter mismatches. These public fixtures cannot establish the exact impact on the private embedded project, whose sources and licensed compiler were unavailable.
+The [Linux rerun at `45617f96`](implementation.md#what-the-linux-runs-showed) exercised 68 distinct imports from six wasm32 modules on x86-64 hosts. The default verified 41 and the optional pass verified 46. Neither reported an interface mismatch. Of the [27 unverified by default](implementation.md#why-27-imports-remain-unverified), 13 need guest SDK declarations and nine have unresolved socket contracts. Only `fd_read` and four builtin libc imports gained enough evidence from the optional pass to verify. These public fixtures cannot establish the exact impact on the private embedded project, whose sources and licensed compiler were unavailable.
 
 ### Adopting the default
 
