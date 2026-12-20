@@ -6,6 +6,10 @@ The [checker](test-tools/struct-layout-checker/README.md) tests whether a linked
 
 [Build pipeline](#build-pipeline) · [Running the checker](#running-the-checker) · [Reading results](#reading-results) · [Scope and limits](#scope-and-limits) · [Potential enhancements](#potential-enhancements) · [Fourth review fixes](#fourth-review-fixes) · [Review of the third review fixes](#review-of-the-third-review-fixes) · [Third review fixes](#third-review-fixes) · [Review of the follow-up fixes](#review-of-the-follow-up-fixes) · [Follow-up fixes](#follow-up-fixes) · [Review of the fixes](#review-of-the-fixes) · [Fixes following the review](#fixes-following-the-review) · [Review of the squashed branch](#review-of-the-squashed-branch)
 
+## Scope of the current checker
+
+The default `check` verdict covers registration lookup, typed guest declarations, linked calls and declared shared layouts. It leaves implementation-dependent pointer roles unverified. `check --implementation` selects the earlier wrapper-use analysis in a separate invocation. Keep the two reports and their baselines separate. The [scope note](test-tools/struct-layout-checker/doc/v1-scope.md) explains the boundary, production tradeoffs and regression results. Earlier review scenarios use the optional check for their linked imports.
+
 ## Build pipeline
 
 The checker runs as a separate build step. It consumes the linked guest module, compilation databases and the source trees used for the build. Python coordinates the work. A standalone C++ executable uses LLVM and Clang to read linked imports and C declarations. The build compilers supply the object measurements. The checker needs neither debug information nor execution on the target.
@@ -52,7 +56,7 @@ A const table lookup with a selected, nonescaping definition preserves static ev
 
 [Signature checks](test-tools/struct-layout-checker/utils/checks/signatures.py) compare the lowered guest declaration, linked Wasm type, registration signature and native wrapper. The native execution environment occupies the first wrapper parameter. For example, `(*~)i` describes a converted pointer, a following byte length and a 32-bit integer result. A missing or empty signature permits direct scalar checks using the linked type. An unresolved signature leaves independent numeric and environment checks active.
 
-[Memory analysis](test-tools/struct-layout-checker/utils/extractor/memory.cpp) tracks pointer conversions, aliases and typed uses. The [contract checks](test-tools/struct-layout-checker/utils/checks/contracts.py) distinguish records, scalar pointees, byte buffers, unused parameters and application offsets. A wrapper using an erased pointer must establish a consistent type before the checker can infer a record. A narrower conversion or conflicting use leaves the relevant evidence incomplete. Directly mapped helper arguments can expose an incompatible access across translation units.
+[Declared memory contracts](test-tools/struct-layout-checker/utils/checks/contracts.py) distinguish supported scalar, record, string and byte-buffer declarations from unresolved roles. Only the optional pass runs [memory analysis](test-tools/struct-layout-checker/utils/extractor/memory.cpp), [helper propagation](test-tools/struct-layout-checker/utils/checks/implementation_helpers.py) and [inferred contract checks](test-tools/struct-layout-checker/utils/checks/implementation.py). It can recover additional types or expose conflicting uses without changing a separate interface result.
 
 ### 4. Measure and compare records
 
@@ -73,7 +77,8 @@ Follow the [build instructions](test-tools/struct-layout-checker/README.md#build
 | Command | Inputs | Coverage |
 | --- | --- | --- |
 | `lint` | Native compilation database | Check all discovered static registrations and wrappers. No linked guest is required. |
-| `check` | Native and guest databases plus linked Wasm | Resolve the linked function imports, check the ABI and compare reachable memory types. |
+| `check` | Native and guest databases plus linked Wasm | Resolve linked imports and compare the ABI and declared shared layouts. |
+| `check --implementation` | Same inputs | Run the separate implementation-aware assessment, including wrapper casts, offsets, copies and helpers. |
 | `layout` | Guest database, linked Wasm and selected native compile commands | Measure guest-selected records when native registration discovery is unavailable. |
 
 ```sh
@@ -161,7 +166,7 @@ The [implementation](test-tools/struct-layout-checker/) keeps `main.py` as its C
 
 The [WASI socket wrappers](core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c) use 32-bit WASI buffer sizes for both setters and getter outputs on 32-bit and 64-bit hosts. The [WASI-NN type header](core/iwasm/libraries/wasi-nn/include/wasi_nn_types.h) defines the prefixed error type as a type name usable in guest function declarations. The integration suite compiles the guest headers and checks the linked imports.
 
-The [Linux socket checks](test-tools/struct-layout-checker/doc/implementation.md#interpreting-the-48-socket-results) now verify both getters. The host's explicit three-byte padding in the address hints matches the guest's trailing gap. Enum and pointer evidence remains incomplete for nine of the 48 socket imports on x86-64. The historical results below describe earlier revisions.
+The [Linux socket checks](test-tools/struct-layout-checker/doc/implementation.md#interpreting-the-48-socket-results) now verify both getters. The host's explicit three-byte padding in the address hints matches the guest's trailing gap. This gives an unverified member in the interface report. The optional implementation check can recognize its padding convention. Enum and pointer evidence remains incomplete for nine of the 48 socket imports on x86-64. The historical results below describe earlier revisions.
 
 The [evidence reference](test-tools/struct-layout-checker/doc/evidence.md) describes which expressions can establish a registration, pointer role or field layout. The guest and native adapters use the same Clang AST action with the selected compiler’s preprocessing and target settings.
 

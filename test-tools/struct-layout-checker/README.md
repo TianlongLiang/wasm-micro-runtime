@@ -2,6 +2,8 @@
 
 Check a linked wasm32 module against the C sources for its guest and WAMR host. The checker matches function imports to static `NativeSymbol` registrations, checks the signature and C wrapper, then compares the types and layouts of shared data. Each build's C compiler measures its own record layouts. These checks need no annotations in application code, debug information, emulator or execution on target hardware.
 
+**Default scope.** `check` compares the declared interface. It still resolves WAMR registrations and typed guest facades. Native wrapper casts, copies, validation calls, unused arguments and helpers do not change that verdict. Run `check --implementation` separately for the previous implementation-aware behavior. See the [scope decision and comparison](doc/v1-scope.md).
+
 The [illustrated implementation guide](doc/implementation.md) follows a linked import from both builds through provider lookup and compiler measurements. It includes [argument and result types](doc/implementation.md#arguments-and-results), [pointer cases](doc/implementation.md#pointer-cases) and [results on WAMR's Linux native APIs](doc/implementation.md#what-the-linux-runs-showed).
 
 Use [the CMake targets](#cmake-integration) in a build, run the [CLI](#check-a-build) on existing artifacts or consult the [evidence rules](doc/evidence.md) for a diagnostic. The only Python entry point is `main.py`. It uses the standard library and can run from any directory.
@@ -19,7 +21,7 @@ export PATH="/usr/lib/llvm-18/bin:$PATH"
 
 The [record layout sample](../../samples/wasm-host-struct-consistent/README.md#check-the-api-during-the-build) shows how to build a matching guest and host, then introduce a layout mismatch.
 
-Set `WAMR_API_EXTRACTOR` to the absolute path of a matching `wamr-api-extract` binary to select a specific build. Otherwise the checker searches `PATH` before trying its local `build/wamr-api-extract`. Rebuild the helper after changing the extractor sources.
+Set `WAMR_API_EXTRACTOR` to the absolute path of a matching `wamr-api-extract` binary to select a specific build. Otherwise the checker searches `PATH` before trying its local `build/wamr-api-extract`. Rebuild the helper after changing the extractor sources. This release requires the extractor that distinguishes declaration discovery from wrapper-use analysis.
 
 ## Check a build
 
@@ -27,9 +29,19 @@ The CLI examples use paths relative to the checker directory. Use trusted compil
 
 ```sh
 python3 main.py check --native-db host --wasm host/app.wasm
-python3 main.py check --native-db host --guest-db guest --wasm guest/app.wasm --format json
+python3 main.py check --native-db host --guest-db guest --wasm guest/app.wasm --format json > interface.json
+python3 main.py check --implementation --native-db host --guest-db guest --wasm guest/app.wasm --format json > implementation.json
 python3 main.py lint --native-db host
 ```
+
+Each invocation produces one report and one exit code. JSON marks the root and every app with `scope` equal to `interface` or `implementation`. The text report labels the selected check. The implementation-aware pass can expose an incompatible private copy or establish a pointee hidden by `void *`. It can also skip a proved unused pointer. Keep the interface gate active and run a second CI step if both results are required. Use separate baseline and waiver files for the two steps.
+
+| Example | `check` | `check --implementation` |
+| --- | --- | --- |
+| Matching typed records, wrapper copies into a conflicting layout | Declared record verified | Can report a measured mismatch |
+| Typed guest, erased native pointer | Unverified memory role | May compare a uniquely inferred record |
+| Both declare bytes with a valid `*~` | Byte contract verified | Also examines the uses of those bytes |
+| Embedded guest pointer and unsigned 32-bit offset | Translation unverified | May establish conversion in the selected code |
 
 `check` covers the linked function imports. `lint` checks all static registrations against native wrappers without a guest. The recorded compiler preprocesses each C input so its headers, predefined macros and conditional declarations reach the Clang helper. The helper must understand the expanded C and target options. Guest discovery requires Clang 18–21. The checker accepts C sources, generated `.i` files and explicit `-x c` inputs. It reads already preprocessed inputs directly and avoids including expanded headers twice. A C++ command in the selection makes the check incomplete.
 
@@ -65,7 +77,7 @@ A loop can have several reviewed entries at one call when the checker recovers d
 
 A passing import or provider that relies on a statement has status `stated`. A single binding carries `registration_statement` detail. For mutually exclusive branches, the import's `alternatives` array shows the wrapper, statement and measurements for each branch. A mismatch on any proved alternative fails the check. Missing or ambiguous alternatives remain unverified. Its registration was reviewed by the statement's author. Confirmed wrapper and layout differences remain active. Statements and waivers cannot accept a confirmed mismatch.
 
-Pass `--baseline FILE` in any mode to compare the result after waivers with a stored version 1 JSON report. The scope must match. Apps are identified by the supplied `wasm` path and `guest_target`. Findings from added apps are new and those from removed apps are resolved, even when crossing between single-app and multi-app reports. Findings retain their complete detail and gain `baseline_status`. The report's `baseline` object counts new, changed, unchanged and resolved findings and retains the ordinary exit status as `original_exit_code`. Only new or changed active findings affect the comparison exit status, with 1 for mismatches and 2 for other findings, including warnings. Input and policy errors remain failures even when present in the baseline. Review and store an ordinary JSON report before using it as a gate.
+Pass `--baseline FILE` in any mode to compare the result after waivers with a stored version 1 JSON report. The scope must match. Earlier check reports without a scope belong to `implementation`. Generate and review a fresh interface baseline when migrating. Apps are identified by the supplied `wasm` path and `guest_target`. Findings from added apps are new and those from removed apps are resolved, even when crossing between single-app and multi-app reports. Findings retain their complete detail and gain `baseline_status`. The report's `baseline` object counts new, changed, unchanged and resolved findings and retains the ordinary exit status as `original_exit_code`. Only new or changed active findings affect the comparison exit status, with 1 for mismatches and 2 for other findings, including warnings. Input and policy errors remain failures even when present in the baseline. Review and store an ordinary JSON report before using it as a gate.
 
 For example, save an ordinary report, review its findings and use the approved report as the baseline on subsequent builds. Keep the baseline file separate from the new report.
 
@@ -78,11 +90,13 @@ Use consistent Wasm paths and target names across checkouts. Moving source files
 
 JSON reports include `compilers.native` and `compilers.guest` arrays. Each entry records `recorded_executable`, `executable`, `resolved_executable`, `version`, `mapped` and `targets`. A failed identity query includes `version_error`. Inspect these fields when path mapping replaces a compiler. A baseline permits known findings while they are repaired. It does not establish compatibility or replace the compiler release used by the build.
 
-The report identifies the checker sources in `toolchain.checker.version` and each executed extractor in `toolchain.extractors[].build` by SHA-256 digest. A change in checker, extractor, compiler version or target, or missing provenance in an older report, produces a single `NOTE` during comparison. Add `--strict-toolchain` with `--baseline FILE` to make this an active `TOOLCHAIN_CHANGED` finding. The comparison uses the full compiler version output. It ignores executable path fields. A new checker can also expose a previously unmeasured mismatch, as in the [V12 and V20 typed copies](../../PR_REVIEW.md#fourth-review-fixes). Such a mismatch remains active in either mode.
+The report identifies the checker sources in `toolchain.checker.version` and each executed extractor in `toolchain.extractors[].build` by SHA-256 digest. A change in checker, extractor, compiler version or target, or missing provenance in an older report, produces a single `NOTE` during comparison. Add `--strict-toolchain` with `--baseline FILE` to make this an active `TOOLCHAIN_CHANGED` finding. The comparison uses the full compiler version output. It ignores executable path fields. New mismatches within the selected scope fail the comparison regardless of `--strict-toolchain`. For example, the [V12 and V20 private copies](../../PR_REVIEW.md#fourth-review-fixes) are checked only with `--implementation`.
 
 ### CMake integration
 
 For CMake, enable `WAMR_CHECK_STRUCT_LAYOUT` to add the explicit `check_wamr_api` target. It runs lint unless `WAMR_API_WASM` names a linked module. Use `WAMR_API_GUEST_DB` for a separate guest database and `WAMR_API_DEPENDS` for build prerequisites. Setting both `WAMR_API_WASM` and `WAMR_API_LAYOUT_SOURCE` adds the separate `check_wamr_layout` target described below.
+
+For a linked guest, `check_wamr_api` uses the declared interface by default. To select the optional analysis in a separate CMake configuration, pass `-DWAMR_API_CHECK_ARGS=--implementation`. The option applies only to `check`.
 
 Both targets append `WAMR_API_ARGS` as a CMake list. Set `WAMR_API_CHECK_ARGS` for arguments specific to `check_wamr_api` and `WAMR_API_LAYOUT_ARGS` for `check_wamr_layout`. Each target appends its own arguments after the shared list. Supply options valid for `lint` when the API target has no linked module.
 
@@ -133,7 +147,11 @@ When optimization introduces a libc call such as `env.calloc`, `check` can use a
 
 ### Pointer and facade evidence
 
-A typed guest forwarder can supply the memory type behind a raw `i32` import. A native pointer conversion must reach a consistent typed use. The checker tracks aliases, direct helper calls and full-width offset conversions. It cannot prove runtime bounds, lifetime or arbitrary control flow. See [pointer evidence](doc/evidence.md#pointer-evidence) for the rules behind `MEMORY_ROLE`, `LAYOUT_POINTER` and `PRIVATE_RECORD_COPY`.
+A typed guest forwarder can supply the memory type behind a raw `i32` import. In both scopes the checker verifies signature conversion markers, declared types and available compiler layouts. Manual offset conversion, indirect pointers and pointer results need evidence beyond the declaration and stay unverified by default. Private field and enum differences can also require review. Neither scope proves runtime bounds or lifetime. See [pointer evidence](doc/evidence.md#pointer-evidence).
+
+#### Optional implementation evidence
+
+With `--implementation`, the checker also tracks aliases, direct helper calls and full-width offset conversions. A native pointer conversion must reach a consistent typed use to establish an inferred type.
 
 With byte or void declarations on both sides, copying into scalar storage contributes no record layout. An unchanged length paired with the pointer by `*~`, a whole-array `sizeof` or an exact element count times `sizeof` can establish a complete copy. The checker compares a typed parameter and a separately copied record independently. A prefix can match a unique leading member through nested records. A copy and a cast of the same record retain the alignment requirement of direct access. Equal-size, equally aligned float and integer storage in a byte copy gives `LAYOUT_COPY_REPRESENTATION` for review.
 
@@ -141,7 +159,9 @@ Pointer-value logging requires a printf format attribute, a literal `%p` convers
 
 A unique inferred record still gets a layout comparison when other evidence is incomplete. Root alignment fails when the native requirement exceeds the guest guarantee. Private copies with only renamed fields or compatible enum differences stay unverified. An unsigned 32-bit field representing an embedded guest pointer needs observed translation for verification. See the [measurement rules](doc/evidence.md#compiler-measurements).
 
-Use `check --check-scalar-enums` to compare values when both sides declare an enum at the same parameter or result position. For example, `DEMO_ON=1` versus `SVC_ON=2` gives `SCALAR_ENUM` and exit 1 even though both fit in an `i32` slot. JSON lists the compared paths in `scalar_enums` and counts them in `coverage.scalar_enums_checked`. In CMake add this flag to `WAMR_API_CHECK_ARGS`.
+### Scalar enums
+
+In either scope, use `check --check-scalar-enums` to compare values when both sides declare an enum at the same parameter or result position. For example, `DEMO_ON=1` versus `SVC_ON=2` gives `SCALAR_ENUM` and exit 1 even though both fit in an `i32` slot. JSON lists the compared paths in `scalar_enums` and counts them in `coverage.scalar_enums_checked`. In CMake add this flag to `WAMR_API_CHECK_ARGS`.
 
 ### Registration evidence
 
@@ -155,7 +175,7 @@ Registration helpers can log and clean up failures. Bare-count guards, calls in 
 
 An initialized local or static `RuntimeInitArgs` contributes no registrations when its registration fields are never written in the selection and helper uses are proved not to change or escape them. A private static initializer carrying a table requires all field writes to be confined to the one setup function before the call. A repeated-setup flag may justify a successful early return only when the same function checks it before and sets it after registration. A direct cast through an integer that preserves all pointer bits can retain a record type. Narrowing remains unresolved.
 
-The [review sample](../../samples/wasm-api-check-review/README.md) exercises V7–V18, C12–C19, P5 and P6. A complete run should print 32 `FIXED` and 10 `OK` lines, plus two `FIXED` lines with licensed `ccac`. The optional `-m32` configuration may be skipped. Add `--followup` for the 34 follow-up scenarios, which should report 21 `FIXED` and 13 `OK` on a supported host. P7 uses a stand-in driver unless `--ccac` selects the licensed compiler. Add `--third` for the 35 third-review scenarios, which should print 22 `FIXED` and 13 `OK` lines. Add `--fourth` for 16 `FIXED` and 13 `OK` lines. Integration tests exercise all four sets and reject `CHANGED`. The [review](../../PR_REVIEW.md#fourth-review-fixes) summarizes the regression tests and historical results.
+The [review sample](../../samples/wasm-api-check-review/README.md) uses `--implementation` for historical linked checks and exercises V7–V18, C12–C19, P5 and P6. A complete run should print 32 `FIXED` and 10 `OK` lines, plus two `FIXED` lines with licensed `ccac`. The optional `-m32` configuration may be skipped. Add `--followup` for the 34 follow-up scenarios, which should report 21 `FIXED` and 13 `OK` on a supported host. P7 uses a stand-in driver unless `--ccac` selects the licensed compiler. Add `--third` for the 35 third-review scenarios, which should print 22 `FIXED` and 13 `OK` lines. Add `--fourth` for 16 `FIXED` and 13 `OK` lines. Integration tests exercise all four sets and reject `CHANGED`. The [review](../../PR_REVIEW.md#fourth-review-fixes) summarizes the regression tests and historical results.
 
 ### Preprocessed sources and compiler options
 
@@ -216,7 +236,7 @@ The report covers the guest-selected fields. It cannot detect extra native field
 
 Use the compilation database for the host you deploy. An API built only for a 32-bit host can have different results in a 64-bit build. Check each supported configuration separately. The [socket getter comparison](doc/implementation.md#why-the-target-changes-the-answer) uses the same guest with two GCC targets.
 
-In `check`, an unreferenced padding byte or byte array such as `_pad[3]` can match an exact compiler-measured gap in the opposite struct. An extra data field, a partial gap or a referenced member still goes through ordinary comparison. See [explicit padding](doc/evidence.md#compiler-measurements) for the full conditions. Rebuild `wamr-api-extract` to include field reference evidence.
+A one-sided byte member filling an exact gap is `LAYOUT_PADDING` unverified in the default scope. Matching implicit gaps remain compatible. Only `check --implementation` can recognize conventional, unreferenced padding such as `_pad[3]` as equivalent to the gap. See [explicit padding](doc/evidence.md#compiler-measurements).
 
 For both `check` and `layout`, Python appends constant expressions to temporary copies of the relevant C sources. It runs the recorded compilers in their build directories with the original target flags, defines and include paths. The probes compile to temporary objects. Python reads sizes, alignments, offsets, array lengths, scalar types, enum values and byte order directly from the objects. The JSON coverage counts include nested records in `guest_records_probed` and `native_records_probed`. `records_checked` counts complete parameter layout comparisons, including comparisons that found mismatches. A partial comparison can establish a mismatch without adding to that count.
 
