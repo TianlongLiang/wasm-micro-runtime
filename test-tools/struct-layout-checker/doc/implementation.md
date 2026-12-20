@@ -2,9 +2,9 @@
 
 A Wasm function signature can tell you that an argument is an `i32`. It cannot tell you whether the caller passed a number, an address of a four-byte result, or the first element of an array. The checker recovers that distinction from C declarations, WAMR registrations, selected function bodies and compiler measurements.
 
-**Linux native lint verified all 262 registrations with pthreads enabled.** Checking a linked guest against the same host verified 37 of 48 socket extensions, reported three mismatches and left eight unverified. Two mismatches concern the size of an output object. The third concerns explicit padding and needs a different interpretation. [See the measurements](#what-the-linux-runs-showed).
+**Linux native lint verified all 262 registrations with pthreads enabled.** The linked guest with 48 socket extensions now has 39 verified imports, zero mismatches and nine unverified imports on both x86-64 host compilers. The two buffer-size getters now return four-byte results. The checker accepts the explicit padding in the address hints while retaining the unresolved enum comparisons. [See the measurements](#what-the-linux-runs-showed).
 
-This guide describes the checker at `2b585f64`. It covers a C guest targeting wasm32 and a C host. Use the [command guide](../README.md) for setup, the [evidence reference](evidence.md) for detailed rules and the [review history](../../../PR_REVIEW.md) for the original reproductions.
+This guide describes the checker at `ba6e7c7b`. It covers a C guest targeting wasm32 and a C host. Use the [command guide](../README.md) for setup, the [evidence reference](evidence.md) for detailed rules and the [review history](../../../PR_REVIEW.md) for the original reproductions.
 
 [Build overview](#build-overview) · [From commands to C facts](#from-commands-to-c-facts) · [Guest imports](#guest-imports) · [Native registrations](#native-registrations) · [Arguments and results](#arguments-and-results) · [Pointer cases](#pointer-cases) · [Layout measurement](#layout-measurement) · [Reports and gates](#reports-and-gates) · [Linux results](#what-the-linux-runs-showed) · [Past failures](#why-the-reviews-kept-finding-problems) · [Reproduction](#reproduce-the-linux-checks)
 
@@ -45,6 +45,8 @@ The solid arrows show build and analysis inputs. The checker stages are green. T
 ## From commands to C facts
 
 A **translation unit** is one source file with its included headers and active preprocessor branches. Two files can include the same header with different packing, enum or feature settings. Each file keeps its own compiler context.
+
+**Select the deployment target.** Use a separate native database or `--native-target` selection for each supported host configuration. The recorded compiler, target flags, headers and feature defines determine which providers exist and what their declarations mean. The machine running the checker can differ from that target. An API compiled out of one host needs no wrapper check on that host, but a guest that still imports it needs a provider. A clean result for one target makes no claim about another.
 
 ```mermaid
 flowchart TB
@@ -416,7 +418,8 @@ The checker uses discovery facts for ordinary call types and direct scalar point
 
 | Property | Rule in [`compare_record`](../utils/checks/compare.py) |
 | --- | --- |
-| Record shape | Compare total size, target byte order, field count, names, offsets, sizes and categories. Equal total sizes alone do not prove agreement. |
+| Record shape | Compare total size, target byte order, data field count, names, offsets, sizes and categories. Equal total sizes alone do not prove agreement. |
+| Explicit padding | In ordinary structs, an unreferenced byte or fixed byte array with a recognized padding name can correspond to a whole measured gap on the other side. The [exact rule](evidence.md#compiler-measurements) applies to interior and trailing gaps, in either direction. |
 | Alignment | For direct access, the native root requirement must fit the guest guarantee. Guest alignment 1 versus native 4 fails. Guest 4 versus native 1 can pass. Nested packing changes show up in sizes and offsets. |
 | Integers, enums, Boolean and float fields | Compare width and integer signedness. Plain `char` signedness differences get `CHAR_SIGNEDNESS`. Enum values pair by name or corresponding suffixes. The modeled Boolean occupies one byte and modeled real floats occupy four or eight. |
 | Arrays and nested records | Compare fixed element counts, element types and nested shapes recursively. Flexible tails retain fixed-header and element checks. |
@@ -461,7 +464,7 @@ For a release run, keep the unmodified report before applying policy. Check unex
 
 ## What the Linux runs showed
 
-These are fresh build-time results on **20 December 2026**, commit `2b585f64`, x86-64 Linux, Python 3.12.3, LLVM/Clang 18.1.3 for the extractor, host Clang 18.1.3 and GCC 13.3.0, and wasi-sdk 29.0 with Clang 21.1.4. Each host was built from [`product-mini/platforms/linux`](../../../product-mini/platforms/linux/CMakeLists.txt) with exported compilation commands and `WAMR_BUILD_SIMD=0`. No waivers, registration statements or baseline were used. The guest programs were compiled and linked without running them.
+These are fresh build-time results on **20 December 2026**, commit `ba6e7c7b`, x86-64 Linux, Python 3.12.3, LLVM/Clang 18.1.3 for the extractor, host Clang 18.1.3 and GCC 13.3.0, and wasi-sdk 29.0 with Clang 21.1.4. Each host was built from [`product-mini/platforms/linux`](../../../product-mini/platforms/linux/CMakeLists.txt) with exported compilation commands and `WAMR_BUILD_SIMD=0`. No waivers, registration statements or baseline were used. The static checks used linked guest modules. A separate runtime test exercised the socket getters.
 
 ### Native registration inventory
 
@@ -481,12 +484,12 @@ The [native setup](../../../core/iwasm/common/wasm_native.c#L493-L535) registers
 | Guest and host configuration | Imports | Verified | Mismatch | Unverified | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | [Linux fixture](../tests/fixtures/linux_guest.c), pthreads, each compiler | 6 | 6 | 0 | 0 | 0 |
-| Same source with `TEST_SOCKET_BUFFER_SIZE`, each compiler | 7 | 6 | 1 | 0 | 1 |
-| All active inline socket extensions, pthreads, each compiler | 48 | 37 | 3 | 8 | 1 |
+| Same source with `TEST_SOCKET_BUFFER_SIZE`, each compiler | 8 | 8 | 0 | 0 | 0 |
+| All active inline socket extensions, pthreads, each compiler | 48 | 39 | 0 | 9 | 2 |
 | [`tcp_udp.c`](../../../core/iwasm/libraries/lib-socket/test/tcp_udp.c), Clang host with WASI threads | 40 | 20 | 0 | 20 | 2 |
-| [`nslookup.c`](../../../core/iwasm/libraries/lib-socket/test/nslookup.c), same host | 9 | 0 | 1 | 8 | 1 |
+| [`nslookup.c`](../../../core/iwasm/libraries/lib-socket/test/nslookup.c), same host | 9 | 0 | 0 | 9 | 2 |
 
-Each row describes one module. Several rows exercise the same imports. Every lookup in this table had `provider_complete: true`. The six-import fixture covers `env.clock`, `env.pthread_self`, `fd_read`, `sock_get_reuse_addr` and both socket buffer-size setters. Its single completed record comparison is the descriptor in [the worked example](#worked-example-from-wamrs-fd_read). Adding the receive buffer-size getter changes only the guest selection. It exposes an existing difference between the guest and native declarations.
+Each row describes one module. Several rows exercise the same imports. Every lookup in this table had `provider_complete: true`. The six-import fixture covers `env.clock`, `env.pthread_self`, `fd_read`, `sock_get_reuse_addr` and both socket buffer-size setters. Its single completed record comparison is the descriptor in [the worked example](#worked-example-from-wamrs-fd_read). The eight-import variant adds both buffer-size getters. A [separate negative test](../tests/integration/test_linux.py) declares an incompatible 64-bit guest output and still gets a mismatch.
 
 ### Interpreting the 48 socket results
 
@@ -494,22 +497,41 @@ The [guest header](../../../core/iwasm/libraries/lib-socket/inc/wasi_socket_ext.
 
 | Import or group | Checker result | Interpretation after inspecting both sides |
 | --- | --- | --- |
-| `sock_get_recv_buf_size` and `sock_get_send_buf_size` | Two mismatches. Each gives `LAYOUT` at `param[1].size` and `param[1].value` and `LAYOUT_ALIGNMENT` at `param[1].align`. | The [guest](../../../core/iwasm/libraries/lib-socket/inc/wasi_socket_ext.h#L420-L488) accepts `__wasi_size_t *`. The [native wrappers](../../../core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c#L1380-L1472) declare `size_t *`. Width and alignment are 4 on the guest and 8 for the host declaration. The `(i*)i` signature and native lint both pass. |
-| `sock_addr_resolve` | One mismatch. `LAYOUT_FIELD` at `param[2]` reports three fields versus four. It also has private enum findings. | The [guest hints](../../../core/iwasm/libraries/lib-socket/inc/wasi_socket_ext.h#L96-L101) end with `hints_enabled`. The [native hints](../../../core/shared/platform/include/platform_wasi_types.h#L606-L619) make trailing padding explicit with `uint8_t _pad[3]`. The checker counts it as a field. This is a conservative structural rejection of the padding difference. |
+| `sock_get_recv_buf_size` and `sock_get_send_buf_size` | Both verified | The [guest](../../../core/iwasm/libraries/lib-socket/inc/wasi_socket_ext.h#L420-L488) and [native wrappers](../../../core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c#L1380-L1472) agree on four-byte WASI result storage. |
+| `sock_addr_resolve` | Unverified | The [guest hints](../../../core/iwasm/libraries/lib-socket/inc/wasi_socket_ext.h#L96-L101) end with `hints_enabled`. The [native hints](../../../core/shared/platform/include/platform_wasi_types.h#L606-L619) declare `uint8_t _pad[3]`. The padding now matches. Four enum-versus-integer comparisons still give `LAYOUT_PRIVATE_TYPE`. |
 | `sock_addr_local`, `sock_addr_remote`, `sock_bind`, `sock_connect`, `sock_set_ip_add_membership`, `sock_set_ip_drop_membership` | Six unverified imports | The address discriminator is an enum on the guest and a fixed-width integer on the host. The observed values fit. `LAYOUT_PRIVATE_TYPE` leaves semantic equivalence open. |
 | `sock_send_to` and `sock_recv_from` | Two unverified imports | In addition to the address kind, the descriptor has `buf` versus `buf_offset`. The checker cannot connect all uses to a translated address. The [helper code](../../../core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c#L2065-L2260) includes conversions. Missing evidence in the report does not establish a missing runtime conversion. |
 
-Independent compile-time assertions on the guest and both native builds confirmed the hints record's **size 12, alignment 4 and offsets 0, 4 and 8**. The host padding begins at byte 9. The checker currently treats the extra declared field as a mismatch even though those meaningful offsets agree. A waiver cannot suppress that mismatch. The enum-versus-integer questions remain separate.
+The two host builds probed 11 guest and 18 native records each. Every socket record comparison still had some unresolved evidence, giving zero completed record comparisons. The 39 verified calls include scalar and byte-pointer contracts that require no completed record comparison.
 
-For the getters, the same assertions confirmed four-byte WASI size storage and eight-byte host `size_t`. The [underlying receive implementation](../../../core/iwasm/libraries/libc-wasi/sandboxed-system-primitives/src/posix.c#L2623-L2644) and [send implementation](../../../core/iwasm/libraries/libc-wasi/sandboxed-system-primitives/src/posix.c#L2689-L2710) use a local `size_t` and assign a converted `__wasi_size_t`. The finding establishes a **wrapper declaration difference**. It does not establish an eight-byte runtime write.
+### Why the target changes the answer
 
-Each 48-import run probed 11 guest and 18 native records, with zero completed record comparisons. Every record comparison had some unresolved evidence. The scalar getter mismatches remain actionable and the other 37 imports still verify. This is why the count of completed records belongs beside the verdict totals.
+The same linked socket guest was compared with two GCC builds of the Linux host. Both had 262 providers. The x86-32 build used `WAMR_BUILD_TARGET=X86_32` and `-m32` for C, C++ and assembly. The x86-64 build used the default target.
+
+| GCC host | Before the fixes at `64cd5eb3` | After the fixes at `ba6e7c7b` |
+| --- | --- | --- |
+| x86-32 | 26 verified, 1 mismatch, 21 unverified | 26 verified, 0 mismatches, 22 unverified |
+| x86-64 | 37 verified, 3 mismatches, 8 unverified | 39 verified, 0 mismatches, 9 unverified |
+
+The old wrappers checked a four-byte destination and forwarded it to [`wasmtime_ssp_*`](../../../core/iwasm/libraries/libc-wasi/sandboxed-system-primitives/src/posix.c#L3273-L3301). The [POSIX getters](../../../core/shared/platform/common/posix/posix_socket.c#L481-L523) wrote a native `size_t` through that pointer. This occupied four bytes on x86-32 and eight on x86-64. Both builds used the same `(i*)i` registration signature. Lint could verify that the wrapper accepted a pointer without knowing the guest object's size.
+
+The wrappers now call the existing [receive](../../../core/iwasm/libraries/libc-wasi/sandboxed-system-primitives/src/posix.c#L2623-L2644) and [send](../../../core/iwasm/libraries/libc-wasi/sandboxed-system-primitives/src/posix.c#L2689-L2710) `wasi_ssp_*` helpers. They retrieve the OS result in a local `size_t` and store the converted four-byte WASI result on success. The [socket-options sample](../../../samples/socket-api/wasm-src/socket_opts.c) checked the result and the next word in guest memory. Both getters passed on 32-bit GCC, 64-bit GCC and 64-bit Clang hosts.
+
+The remaining difference in verified counts comes from narrow native parameters. The checker has a specific rule for the Linux x86-64 trampoline. On x86-32, 15 imports have `WRAPPER_NARROW` findings, including two that already have pointer or enum findings. That leaves 13 additional unverified imports.
 
 ### What the application builds add
 
-The two existing socket tests link SDK library code. Their guest databases contain the test and [`wasi_socket_ext.c`](../../../core/iwasm/libraries/lib-socket/src/wasi/wasi_socket_ext.c). They omit the compilation units inside prebuilt SDK archives. In `tcp_udp`, 13 imports lack a matching guest declaration, including `fd_write` and `wasi.thread-spawn`. Seven more have private-type or pointer evidence gaps. In `nslookup`, eight imports lack a guest declaration and `sock_addr_resolve` reproduces the hints finding. Supplying only the app's own commands limits how much the checker can prove.
+**1. Missing SDK declarations.** The guest databases for [`tcp_udp`](../../../core/iwasm/libraries/lib-socket/test/tcp_udp.c) and [`nslookup`](../../../core/iwasm/libraries/lib-socket/test/nslookup.c) include the app and [`wasi_socket_ext.c`](../../../core/iwasm/libraries/lib-socket/src/wasi/wasi_socket_ext.c). The linker also takes code from the SDK's prebuilt `libc.a`. For example, the app can reach `wasi_snapshot_preview1.fd_write` through libc. The linked module provides the import name and Wasm slots. The public header declares a C entry point such as `__wasi_fd_write`, while the mapping to the actual import resides in a library translation unit outside this database.
 
-A separate run of the [Linux](../tests/integration/test_linux.py), [libc](../tests/integration/test_libc_allocations.py), [review sample](../tests/integration/test_review_sample.py) and [layout](../tests/integration/test_layout_scope.py) integration tests passed **49 of 49**. Some tests require a mismatch or an incomplete result. A passing test suite means those expected outcomes were observed. The original embedded project, Windows build and licensed MetaWare compiler were outside this run.
+I found the corresponding import references for all 13 missing declarations in `tcp_udp` and all eight in `nslookup` in the SDK archive member `__wasilibc_real.o`. Every import in both applications had a resolved native provider. `GUEST_DECLARATION` identifies the missing guest evidence. Supplying matching SDK source and compilation commands would make those declarations available for analysis. A future SDK integration would need to tie that evidence to the exact library release, target and options. Guessing the declaration from an `i32` slot could invent a pointer contract.
+
+**2. Descriptor snapshots.** For `sock_send_to` and `sock_recv_from`, the guest's `buf` pointer and the host's `buf_offset` integer both occupy bytes 0–3 of an eight-byte descriptor. The length occupies bytes 4–7. The [wrapper](../../../core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c#L2036-L2266) copies the descriptors into a local snapshot. Separate helpers translate offsets from that copy. The checker sees a renamed field and cannot establish the full path from the original parameter through the snapshot to the conversion. It reports `LAYOUT_PRIVATE_FIELD` and `LAYOUT_POINTER`. A stronger rule would have to preserve the association through the copy and reject a changed offset, a different array or a different element. By contrast, [`fd_read`](#worked-example-from-wamrs-fd_read) translates the offset from the original descriptor in the wrapper itself.
+
+**3. Enum meaning.** The guest declares an enum for the address kind. The host uses `uint32_t` with separate macros. Compile-time assertions confirmed four-byte width and alignment and matching `IPv4 = 0` and `IPv6 = 1` on the tested x86-64 builds. The integer type itself carries no link to those macros. Knowing that the numbers fit cannot distinguish those definitions from a pair of accidentally reversed constants. This affects nine socket imports, including both descriptor cases. A richer check would need explicit evidence pairing the constants and their values. `--check-scalar-enums` applies to two enum declarations at the call boundary and cannot settle this field comparison.
+
+For `sock_addr_resolve`, both hints records measure 12 bytes with alignment 4 and meaningful offsets 0, 4 and 8. The host's `_pad` exactly fills bytes 9–11. The remaining uncertainty concerns `type` and `family` in the hints and `addr.kind` and `type` in the output. This explains why the earlier field-count mismatch became an unverified import. In total, `tcp_udp` has 13 missing declarations and seven other incomplete imports. `nslookup` has eight missing declarations and the unresolved enum evidence for `sock_addr_resolve`.
+
+The [Linux](../tests/integration/test_linux.py), [libc](../tests/integration/test_libc_allocations.py), [review sample](../tests/integration/test_review_sample.py), [explicit padding](../tests/integration/test_explicit_padding.py) and [layout](../tests/integration/test_layout_scope.py) integration tests cover these comparisons. Some tests require a mismatch or an incomplete result. A passing test suite means those expected outcomes were observed. The original embedded project, Windows build and licensed MetaWare compiler were outside this run.
 
 ## Why the reviews kept finding problems
 
@@ -536,7 +558,7 @@ Use Linux x86-64 and [build the extractor](../README.md#build-the-checker) first
 ```sh
 python3 -m pytest -q tests/integration/test_linux.py \
     tests/integration/test_libc_allocations.py tests/integration/test_review_sample.py \
-    tests/integration/test_layout_scope.py
+    tests/integration/test_layout_scope.py tests/integration/test_explicit_padding.py
 ```
 
 For the inventory and linked results, run the following blocks in the same Bash session from the repository root. All build artifacts and JSON files go under a fresh directory. The commands use the repository's guest build helper. It records each compile command, then uses `wasm-ld` with `--no-entry --allow-undefined --export=run` for the small probes.

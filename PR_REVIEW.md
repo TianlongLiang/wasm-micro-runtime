@@ -159,7 +159,9 @@ In a check report, the per-import `provider_complete` flag states whether lookup
 
 The [implementation](test-tools/struct-layout-checker/) keeps `main.py` as its CLI. [Audit orchestration](test-tools/struct-layout-checker/utils/audit.py), [compiler adapters](test-tools/struct-layout-checker/utils/compiler/), [extraction](test-tools/struct-layout-checker/utils/extractor/), [checks](test-tools/struct-layout-checker/utils/checks/) and [reporting](test-tools/struct-layout-checker/utils/reporting/) live under `utils/`. The [tests](test-tools/struct-layout-checker/tests/) contain the compiler, rule and integration suites and their fixtures.
 
-The [WASI socket setters](core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c) take 32-bit buffer sizes to match the registered Wasm arguments on both 32-bit and 64-bit hosts. The [WASI-NN type header](core/iwasm/libraries/wasi-nn/include/wasi_nn_types.h) defines the prefixed error type as a type name usable in guest function declarations. The integration suite compiles the guest headers and checks the linked imports.
+The [WASI socket wrappers](core/iwasm/libraries/libc-wasi/libc_wasi_wrapper.c) use 32-bit WASI buffer sizes for both setters and getter outputs on 32-bit and 64-bit hosts. The [WASI-NN type header](core/iwasm/libraries/wasi-nn/include/wasi_nn_types.h) defines the prefixed error type as a type name usable in guest function declarations. The integration suite compiles the guest headers and checks the linked imports.
+
+The [Linux socket checks](test-tools/struct-layout-checker/doc/implementation.md#interpreting-the-48-socket-results) now verify both getters. The host's explicit three-byte padding in the address hints matches the guest's trailing gap. Enum and pointer evidence remains incomplete for nine of the 48 socket imports on x86-64. The historical results below describe earlier revisions.
 
 The [evidence reference](test-tools/struct-layout-checker/doc/evidence.md) describes which expressions can establish a registration, pointer role or field layout. The guest and native adapters use the same Clang AST action with the selected compiler’s preprocessing and target settings.
 

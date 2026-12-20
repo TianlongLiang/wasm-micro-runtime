@@ -214,6 +214,10 @@ The report covers the guest-selected fields. It cannot detect extra native field
 
 ### How measurements work
 
+Use the compilation database for the host you deploy. An API built only for a 32-bit host can have different results in a 64-bit build. Check each supported configuration separately. The [socket getter comparison](doc/implementation.md#why-the-target-changes-the-answer) uses the same guest with two GCC targets.
+
+In `check`, an unreferenced padding byte or byte array such as `_pad[3]` can match an exact compiler-measured gap in the opposite struct. An extra data field, a partial gap or a referenced member still goes through ordinary comparison. See [explicit padding](doc/evidence.md#compiler-measurements) for the full conditions. Rebuild `wamr-api-extract` to include field reference evidence.
+
 For both `check` and `layout`, Python appends constant expressions to temporary copies of the relevant C sources. It runs the recorded compilers in their build directories with the original target flags, defines and include paths. The probes compile to temporary objects. Python reads sizes, alignments, offsets, array lengths, scalar types, enum values and byte order directly from the objects. The JSON coverage counts include nested records in `guest_records_probed` and `native_records_probed`. `records_checked` counts complete parameter layout comparisons, including comparisons that found mismatches. A partial comparison can establish a mismatch without adding to that count.
 
 A flexible array member has no fixed extent. The checker measures the record size and alignment, fixed fields, tail offset and element representation. If these agree, the unknown extent still leaves the comparison incomplete. A proven difference in the fixed part or element type takes precedence and gives exit 1.

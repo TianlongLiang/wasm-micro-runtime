@@ -65,6 +65,10 @@ The [signature decoder](../utils/checks/signatures.py) supplies the call shape a
 
 ## Compiler measurements
 
+**Explicit padding.** In `check`, the comparator can match a byte member present on one side to an entire implicit gap on the other side, including tail padding. It requires equal record sizes, known nonoverlapping field spans and an exact match of offset and byte count. The member must be a one-byte integer or a fixed array of one-byte integers. Recognized names are `pad` and `padding`, case insensitive, with optional leading underscores and an optional numeric suffix such as `_pad0` or `padding_1`. A shared name is compared normally. Names such as `reserved` and `status` do not qualify.
+
+The extractor must report that the member is unreferenced. A reference to the same field declaration in another selected translation unit also disqualifies it. Rebuild the extractor after upgrading. This convention cannot establish how code outside the selection uses the bytes. Unions, promoted anonymous union fields, bitfield-containing records, incomplete extents and guest-derived portable layouts do not use this exception. Nested records are compared individually. All other field, alignment and byte-order checks remain active.
+
 The [batch coordinator](../utils/compiler/batches.py) keeps measured record views separate from the original declarations. All requested apps contribute native roots before probing. A failed batch is divided to isolate unsupported types. Portable probes keep nested measurements tied to the command selected for each root.
 
 The [object probes](../utils/compiler/probe.py) read framed data from temporary compiler outputs. They add no system headers and undefine potentially shadowing field or enumerator macros after the original source. Probe declarations precede definitions to support strict warning settings. Local tags and typedefs that cannot be named at file scope stay unverified, including scalar names queried with `ccac`.
