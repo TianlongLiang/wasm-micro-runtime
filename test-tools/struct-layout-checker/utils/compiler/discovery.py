@@ -8,6 +8,7 @@ from pathlib import Path
 from . import ccac, clang, gcc
 from .commands import commands, has_line_markers, language
 from .llvm import extract
+from .identity import record_compiler
 from .process import run
 
 
@@ -21,7 +22,16 @@ def read_imports(path):
 def _read_unit(command, mode):
     compiler, source, cwd = command.compiler, command.source, command.cwd
     vendor = mode == "native" and Path(compiler).name.lower() in ("ccac", "ccac.exe")
-    version = "" if vendor else run([compiler, "--version"], cwd)
+    identity = record_compiler(command, mode)
+    version = (
+        ""
+        if vendor
+        else (
+            identity["version"]
+            if identity and not identity.get("version_error")
+            else run([compiler, "--version"], cwd)
+        )
+    )
     if vendor or (mode == "native" and re.search(r"\b(ccac|metaware)\b", version, re.I)):
         unit = ccac.discover(command)
     elif re.match(r".*\bclang version (18|19|20|21)\.", version):
@@ -39,6 +49,7 @@ def _read_unit(command, mode):
         or has_line_markers(source.read_bytes())
     ):
         unit["feature_macros_lost"] = True
+    record_compiler(command, mode, unit["target"])
     unit["_command"] = command
     return unit
 

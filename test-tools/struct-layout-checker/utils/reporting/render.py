@@ -7,6 +7,15 @@ def render(report, output):
     if output == "json":
         print(json.dumps(report, indent=2))
         return
+    for side, drivers in report.get("compilers", {}).items():
+        for driver in drivers:
+            name = driver["executable"]
+            if driver["mapped"]:
+                name = f"{driver['recorded_executable']} -> {name}"
+            release = (driver.get("version") or "version unavailable").splitlines()[0]
+            print("COMPILER", side, name, release)
+            if driver.get("version_error"):
+                print(" ", driver["version_error"])
     statements = report.get("stated_registrations", [])
     if report.get("scope") == "lint":
         statements = [

@@ -4,6 +4,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .commands import commands
+from .identity import record_compiler
 from .layouts import measure_records, roots
 
 
@@ -60,6 +61,7 @@ def native_sources(args):
         choices = commands(args.native_db, source or None, args.native_target, args.native_path_map)
         if len(choices) != 1:
             raise ValueError("select the source with the shared declarations using --native-source")
+        record_compiler(choices[0], "native")
         selected[name] = choices[0]
     return selected
 

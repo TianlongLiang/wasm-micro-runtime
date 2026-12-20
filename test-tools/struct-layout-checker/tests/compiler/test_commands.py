@@ -644,3 +644,98 @@ def test_additional_assembler_options_have_no_layout_effect(tmp_path, option):
     unsafe = _database(tmp_path, ["gcc", option + ",-al=listing", "-c", "api.c"])
     with pytest.raises(ValueError, match="cannot replay"):
         commands(unsafe)
+
+
+@pytest.mark.parametrize("option", ["-Hbatchnotmp", "-Hbatchnotmp=cmds.sh", "-Hnoobj", "-Hnoobj=1"])
+def test_vendor_noncompiling_options_stop_before_replay(tmp_path, option):
+    driver = tmp_path / "ccac"
+    driver.write_text("#!/bin/sh\necho invoked > unexpected\n")
+    driver.chmod(0o755)
+    db = _database(
+        tmp_path, [str(driver), "-HL", "-Hnosdata", option, "-c", "api.c", "-o", "api.o"]
+    )
+    with pytest.raises(ValueError, match="cannot replay.*replay-drop"):
+        commands(db)
+    assert not (tmp_path / "unexpected").exists()
+
+
+@pytest.mark.parametrize("option", ["-Hbatchnotmp_other", "-Hnoobj_variant", "-Hlto", "-Hmerge"])
+def test_vendor_output_rule_keeps_distinct_target_options(tmp_path, option):
+    db = _database(tmp_path, ["ccac", "-HL", option, "-c", "api.c"])
+    assert commands(db)[0].flags == ["-HL", option]
+
+
+def test_empty_vendor_macro_output_names_the_replay_problem(tmp_path, monkeypatch):
+    from utils.compiler import ccac
+
+    source = tmp_path / "api.c"
+    source.write_text("int api(void);\n")
+    db = _database(tmp_path, ["ccac", "-HL", "-c", "api.c"])
+    (command,) = commands(db)
+    monkeypatch.setattr(ccac, "preprocess", lambda *args: ("", ""))
+    with pytest.raises(ValueError, match="produced no output.*replay-drop"):
+        ccac.discover(command)
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["-o", "-oapi.o", "-o=api.o", "--output", "--output=api.o", "-c", "-S", "-E", "-fsyntax-only"],
+)
+def test_keep_cannot_override_checker_owned_output_or_compilation(tmp_path, option):
+    source = tmp_path / "api.c"
+    source.write_text("int api(void);\n")
+    obj = tmp_path / "api.o"
+    obj.write_bytes(b"existing object")
+    with pytest.raises(ValueError, match="checker-owned output or compilation"):
+        with replay_scope(keep=[option]):
+            pass
+    assert obj.read_bytes() == b"existing object"
+
+
+def test_drop_can_remove_a_build_output_option(tmp_path):
+    db = _database(tmp_path, ["gcc", "-o", "api.o", "-c", "api.c"])
+    with replay_scope(drop=["-o"]):
+        assert commands(db)[0].flags == []
+
+
+def test_keep_still_accepts_a_reviewed_nonoutput_switch(tmp_path):
+    db = _database(tmp_path, ["gcc", "-Wa,-I.", "-c", "api.c"])
+    with replay_scope(keep=["-Wa,-I."]):
+        assert commands(db)[0].flags == ["-Wa,-I."]
+
+
+@pytest.mark.parametrize("mode", ["lint", "check", "layout"])
+@pytest.mark.parametrize(
+    "option", ["-o", "-oapi.o", "--output=api.o", "-c", "-S", "-E", "-fsyntax-only"]
+)
+def test_cli_keep_rejects_output_before_any_driver_runs(tmp_path, mode, option):
+    import sys
+    from ..paths import TOOL_DIR
+
+    driver = tmp_path / "compiler"
+    driver.write_text("#!/bin/sh\necho invoked > invoked\necho corrupted > api.o\n")
+    driver.chmod(0o755)
+    source = tmp_path / "api.c"
+    source.write_text("int api(void);\n")
+    obj = tmp_path / "api.o"
+    obj.write_bytes(b"original object bytes")
+    db = _database(tmp_path, [str(driver), "-c", "api.c", "-o", "api.o"])
+    command = [
+        sys.executable,
+        str(TOOL_DIR / "main.py"),
+        mode,
+        "--native-db",
+        str(db),
+        "--format",
+        "json",
+        "--replay-keep=" + option,
+    ]
+    if mode != "lint":
+        command += ["--wasm", str(tmp_path / "api.wasm")]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 2
+    report = json.loads(result.stdout)
+    assert report["findings"][0]["code"] == "INPUT"
+    assert "checker-owned output or compilation" in report["findings"][0]["message"]
+    assert obj.read_bytes() == b"original object bytes"
+    assert not (tmp_path / "invoked").exists()

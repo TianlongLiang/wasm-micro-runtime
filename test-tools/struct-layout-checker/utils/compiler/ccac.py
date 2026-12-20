@@ -24,6 +24,11 @@ def discover(command):
     if "-Hnocopyr" not in flags:
         flags = ["-Hnocopyr", *flags]
     defines, text = preprocess(command.compiler, command.input_name, flags, command.cwd)
+    if not defines.strip():
+        raise ValueError(
+            f"{command.compiler} produced no output for the replayed macro query. "
+            "Review front-end and output options and use --replay-drop=OPTION"
+        )
     macros = dict(re.findall(r"^#define (\w+)(?:[ \t]+(.*))?$", defines, re.M))
     little = macros.get("__BYTE_ORDER__") in ("__ORDER_LITTLE_ENDIAN__", "1234") or (
         "__BYTE_ORDER__" not in macros

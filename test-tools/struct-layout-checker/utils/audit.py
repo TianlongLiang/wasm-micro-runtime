@@ -15,6 +15,7 @@ from .compiler.batches import Measurements, header_records
 from .compiler.commands import replay_scope
 from .compiler.ccac import measure_wrappers
 from .compiler.discovery import read_imports, read_units
+from .compiler.identity import compiler_identities, identity_scope
 from .compiler.process import timeout, timeout_scope
 from .reporting.baseline import apply_baseline
 from .reporting.findings import STATUSES, finding, status, summarize
@@ -259,7 +260,7 @@ def _audit(args):
 
 def run(args):
     """Run one CLI invocation with a scoped process time limit."""
-    with timeout_scope(getattr(args, "timeout", None)):
+    with timeout_scope(getattr(args, "timeout", None)), identity_scope():
         try:
             timeout()
             with replay_scope(getattr(args, "replay_keep", ()), getattr(args, "replay_drop", ())):
@@ -269,6 +270,7 @@ def run(args):
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             result = summarize([finding("unverified", "INTERNAL_ERROR", message)], {})
+        compilers = compiler_identities()
     if args.command == "check" and len(getattr(args, "wasm", [])) > 1 and "modules" not in result:
         targets = args.guest_target or []
         reports = []
@@ -284,6 +286,7 @@ def run(args):
     if args.command == "lint":
         result["scope"] = "lint"
         result.setdefault("providers", [])
+    result["compilers"] = compilers
     if args.waivers:
         apply_waivers(result, args.waivers)
     if path := getattr(args, "baseline", None):

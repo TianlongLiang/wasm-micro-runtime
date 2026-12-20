@@ -19,11 +19,22 @@ def replay_scope(keep=(), drop=()):
         raise ValueError("an option cannot occur in both --replay-keep and --replay-drop")
     if any(not value.startswith("-") or value == "-" for value in keep | drop):
         raise ValueError("--replay-keep and --replay-drop require complete compiler options")
+    for option in keep:
+        if _replay_owned(option):
+            raise ValueError(
+                f"--replay-keep cannot preserve checker-owned output or compilation option {option}"
+            )
     token = _REPLAY.set((keep, drop))
     try:
         yield
     finally:
         _REPLAY.reset(token)
+
+
+def _replay_owned(option):
+    return option in {"--output", "-c", "-S", "-E", "-fsyntax-only"} or option.startswith(
+        ("-o", "--output=")
+    )
 
 
 def _override(option):
@@ -46,6 +57,7 @@ class Command:
     cwd: Path
     input_name: str = ""
     replay_keep: tuple = ()
+    recorded_compiler: str = ""
 
     def __post_init__(self):
         # source is the canonical identity for selection and deduplication.
@@ -131,7 +143,7 @@ def ccac_flags(flags, keep=()):
             continue
         if any(
             flag == name or flag.startswith(name + "=")
-            for name in ("-Hkeepasm", "-Hkeeptmp", "-Hbatch")
+            for name in ("-Hkeepasm", "-Hkeeptmp", "-Hbatch", "-Hbatchnotmp", "-Hnoobj")
         ):
             raise _unsupported(flag)
         if flag == "-flto" or flag.startswith("-flto="):
@@ -363,7 +375,9 @@ def commands(database, selected=None, target=None, path_maps=()):
         flags, input_name = _flags(args, source, cwd, entry.get("output"), overrides)
         if Path(compiler).name.lower() in ("ccac", "ccac.exe"):
             flags = ccac_flags(flags, kept)
-        result[source] = Command(compiler, source, flags, cwd, input_name, kept)
+        result[source] = Command(
+            compiler, source, flags, cwd, input_name, kept, original_arguments[0]
+        )
     if not result:
         raise ValueError(f"no C command for {selected or target or path}")
     return list(result.values())
