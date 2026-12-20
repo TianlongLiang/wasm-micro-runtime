@@ -2,6 +2,8 @@
 
 Check a linked wasm32 module against the C sources for its guest and WAMR host. The checker matches function imports to static `NativeSymbol` registrations, checks the signature and C wrapper, then compares the types and layouts of shared data. Each build's C compiler measures its own record layouts. These checks need no annotations in application code, debug information, emulator or execution on target hardware.
 
+The [illustrated implementation guide](doc/implementation.md) follows a linked import from both builds through provider lookup and compiler measurements. It includes [argument and result types](doc/implementation.md#arguments-and-results), [pointer cases](doc/implementation.md#pointer-cases) and [results on WAMR's Linux native APIs](doc/implementation.md#what-the-linux-runs-showed).
+
 Use [the CMake targets](#cmake-integration) in a build, run the [CLI](#check-a-build) on existing artifacts or consult the [evidence rules](doc/evidence.md) for a diagnostic. The only Python entry point is `main.py`. It uses the standard library and can run from any directory.
 
 ## Build the checker
