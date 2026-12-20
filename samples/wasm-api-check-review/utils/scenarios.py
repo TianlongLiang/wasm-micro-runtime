@@ -2,10 +2,11 @@
 
 import json
 import shlex
+import shutil
 import subprocess
 import sys
 
-from .build import NATIVE_FILES, ROOT, guest_db, native_db
+from .build import HERE, NATIVE_FILES, ROOT, guest_db, native_db
 
 CHECKER = ROOT / "test-tools/struct-layout-checker/main.py"
 NAME = "demo_app_port_get_name"
@@ -460,6 +461,111 @@ THIRD_SCENARIOS = [
          field=None, current=_PASS),
 ]
 
+# The fourth review. Every configuration uses the host compiler. "statements"
+# lists reviewed registration statements for the registration file. "tree"
+# builds the native library from a copy of the sources in the build directory,
+# "shift" adds one comment line to a file of that copy first, and "baseline"
+# compares the run with the stored report of an earlier configuration.
+_NEXT = dict(reg="register_next.c", files=["port_next.c"], app="app_next.c")
+_STATED = [dict(module="port", table="port_natives"),
+           dict(module="status", table="status_natives")]
+_SHAPES = "register_shapes.c"
+FOURTH_CONFIGS = {
+    "next": dict(_NEXT),
+    "next-control": dict(_NEXT, flags=["-DDEMO_CONTROL"]),
+    "alt": dict(reg="register_alt.c", app="app_name.c",
+                statements=[dict(module="port", table="port_natives_v2"),
+                            dict(module="port", table="port_natives")]),
+    "alt-one": dict(reg="register_alt.c", app="app_name.c", flags=["-DDEMO_CONTROL"],
+                    statements=[dict(module="port", table="port_natives")]),
+    "shape": dict(reg=_SHAPES),
+    "shape-labels": dict(reg=_SHAPES, flags=["-DDEMO_SHAPE_LABELS"]),
+    "shape-int": dict(reg=_SHAPES, flags=["-DDEMO_SHAPE_INT"]),
+    "shape-chain": dict(reg=_SHAPES, flags=["-DDEMO_SHAPE_CHAIN"]),
+    "shape-clear": dict(reg=_SHAPES, flags=["-DDEMO_SHAPE_CLEAR"]),
+    "stated": dict(reg="register_stated.c", statements=_STATED),
+    "stated-loop": dict(reg="register_stated.c", flags=["-DDEMO_STATED_LOOP"],
+                        statements=_STATED),
+    "stated-helper": dict(reg="register_stated.c", flags=["-DDEMO_STATED_HELPER"],
+                          statements=_STATED),
+    # The copy is changed by the last configuration, so the order matters.
+    "tree-control": dict(app="app_port.c", tree=True, flags=["-DDEMO_CONTROL"]),
+    "tree": dict(app="app_port.c", tree=True),
+    "tree-again": dict(app="app_port.c", tree=True, baseline="tree"),
+    "tree-new": dict(app="app_port.c", tree=True, baseline="tree-control"),
+    "tree-moved": dict(app="app_port.c", tree=True, baseline="tree", shift="port.c"),
+}
+
+
+def _next(name):
+    return "demo_app_next_" + name
+
+
+def _extent(title, name):
+    return dict(id="C33", title=title, config="next", field=_next(name), current=_NO_ROLE,
+                fixed=_VERIFIED)
+
+
+def _extent_control(title, name):
+    return dict(id="C33 control", title=title, config="next-control", field=_next(name),
+                current=_VERIFIED)
+
+
+def _shape(title, config):
+    return dict(id="C35", title=title, config=config, field=None, current=dict(exit=2),
+                fixed=_PASS)
+
+
+_STATED_NAME = dict(status="stated", findings=[])
+FOURTH_SCENARIOS = [
+    dict(id="V29", title="address passed as an integer to a function that reads its list",
+         config="next", field=_next("ctl"), current=_VERIFIED,
+         fixed=dict(status="unverified")),
+    dict(id="V29 control", title="the same address passed as a pointer",
+         config="next-control", field=_next("ctl"), current=dict(status="unverified")),
+    dict(id="V29", title="address passed through an integer parameter of a helper",
+         config="next", field=_next("post"), current=_VERIFIED,
+         fixed=dict(status="unverified")),
+    dict(id="V29 control", title="the same address through a pointer parameter",
+         config="next-control", field=_next("post"), current=dict(status="unverified")),
+    dict(id="V30", title="two alternative registrations, both stated", config="alt",
+         field=NAME, current=_STATED_NAME, fixed=dict(status=("mismatch", "unverified"))),
+    dict(id="V30 control", title="one conditional registration, stated",
+         config="alt-one", field=NAME, current=_STATED_NAME),
+    _extent("bytes copied into 64-bit storage with the checked size", "hist"),
+    _extent_control("the same bytes copied into byte storage", "hist"),
+    _extent("bytes copied into 16-bit storage with a bounded length", "samples"),
+    _extent_control("the same bytes copied into byte storage", "samples"),
+    _extent("record copied with the size that was compared with it", "checked"),
+    _extent_control("the same record copied with sizeof", "checked"),
+    _extent("result record copied out with the checked size", "fill"),
+    _extent_control("the same result copied out with sizeof", "fill"),
+    _extent("words copied into an array with the size of the array", "words"),
+    _extent_control("the same words read through a typed pointer", "words"),
+    dict(id="C34", title="typed parameter copied whole into an identical private record",
+         config="next", field=_next("same"), current=_NO_ROLE, fixed=_VERIFIED),
+    dict(id="C34 control", title="the same fields assigned one by one",
+         config="next-control", field=_next("same"), current=_VERIFIED),
+    _shape("cleanup label before the result label", "shape-labels"),
+    _shape("one exit label with an integer result", "shape-int"),
+    _shape("guarded steps with a step that is no registration", "shape-chain"),
+    _shape("static initialization arguments cleared before use", "shape-clear"),
+    dict(id="C35 control", title="failure returns before two plain registrations",
+         config="shape", field=None, current=_PASS),
+    dict(id="G1", title="statements for a loop that registers two modules",
+         config="stated-loop", field=None, current=dict(exit=2), fixed=_PASS),
+    dict(id="G1", title="statements for a helper that registers two modules",
+         config="stated-helper", field=None, current=dict(exit=2), fixed=_PASS),
+    dict(id="G1 control", title="statements for two separate calls", config="stated",
+         field=None, current=_PASS),
+    dict(id="G2", title="stored report after one comment line was added to a source",
+         config="tree-moved", field=None, current=dict(exit=1), fixed=dict(exit=0)),
+    dict(id="G2 control", title="stored report with unchanged sources",
+         config="tree-again", field=None, current=dict(exit=0)),
+    dict(id="G2 control", title="stored report and one new finding", config="tree-new",
+         field=None, current=dict(exit=2)),
+]
+
 # Takes the ccac -H options and compiles for a 32-bit host, so that the replay
 # of ccac commands can be exercised without the licensed compiler.
 _STAND_IN = """#!/bin/sh
@@ -516,9 +622,31 @@ def _matches(observed, expected):
     return True
 
 
+def _statements(build, name, config):
+    """Write the reviewed statements of one configuration and return the option."""
+    rules = [dict(rule, source=str(HERE / "native" / config["reg"]),
+                  reason="Reviewed for the review sample")
+             for rule in config.get("statements", [])]
+    if not rules:
+        return []
+    path = build / ("statements-" + name + ".json")
+    path.write_text(json.dumps(rules, indent=1))
+    return ["--registration-statements", path]
+
+
+def _tree(build):
+    """Copy the native sources into the build directory, replacing earlier copies."""
+    tree = build / "tree"
+    for directory in ("native", "shared"):
+        shutil.copytree(HERE / directory, tree / directory, dirs_exist_ok=True)
+    return tree
+
+
 def run_scenarios(build, guest_compiler, native_compiler, ccac=None, followup=False,
-                  third=False):
-    if third:
+                  third=False, fourth=False):
+    if fourth:
+        configs, scenarios = dict(FOURTH_CONFIGS), list(FOURTH_SCENARIOS)
+    elif third:
         configs, scenarios = dict(THIRD_CONFIGS), list(THIRD_SCENARIOS)
     elif followup:
         configs, scenarios = dict(FOLLOWUP_CONFIGS), list(FOLLOWUP_SCENARIOS)
@@ -529,32 +657,43 @@ def run_scenarios(build, guest_compiler, native_compiler, ccac=None, followup=Fa
             configs.update(CCAC_CONFIGS)
             scenarios += CCAC_SCENARIOS
     guests, reports, written = {}, {}, {}
+    tree = _tree(build) if any(c.get("tree") for c in configs.values()) else None
     for name, config in configs.items():
         compiler = ccac if config.get("ccac") else native_compiler
+        if config.get("shift"):
+            source = tree / "native" / config["shift"]
+            source.write_text("/* One more comment line. */\n" + source.read_text())
         try:
             database = native_db(build / ("native-" + name), compiler,
                                  config.get("reg", "register_direct.c"),
                                  config.get("flags", []),
-                                 [*NATIVE_FILES, *config.get("files", [])])
+                                 [*NATIVE_FILES, *config.get("files", [])],
+                                 tree if config.get("tree") else HERE)
         except subprocess.CalledProcessError:
             if not config.get("optional"):
                 raise
             continue
         # The build directory can hold unrelated artifacts. Count new files only.
         existing = set(database.iterdir())
+        options = _statements(build, name, config)
+        if config.get("baseline"):
+            stored = build / ("report-" + config["baseline"] + ".json")
+            stored.write_text(json.dumps(reports[config["baseline"]]))
+            options += ["--baseline", stored]
         app = config.get("app")
         if app is None:
-            reports[name] = _checker(["lint", "--native-db", database])
+            reports[name] = _checker(["lint", "--native-db", database, *options])
         else:
             if app not in guests:
                 guests[app] = guest_db(build / ("guest-" + app), guest_compiler, app)
             guest, wasm = guests[app]
             reports[name] = _checker(["check", "--native-db", database, "--guest-db", guest,
-                                      "--wasm", wasm])
+                                      "--wasm", wasm, *options])
         written[name] = sorted(p.name for p in set(database.iterdir()) - existing)
     results = []
-    # Wrong verdicts first, then coverage, then replay. Controls keep their place.
-    scenarios.sort(key=lambda s: ("VCP".index(s["id"][0]), int(s["id"].split()[0][1:])))
+    # Wrong verdicts first, then coverage, replay and the gate options. Controls keep
+    # their place.
+    scenarios.sort(key=lambda s: ("VCPG".index(s["id"][0]), int(s["id"].split()[0][1:])))
     for scenario in scenarios:
         report = reports.get(scenario["config"])
         if report is None:

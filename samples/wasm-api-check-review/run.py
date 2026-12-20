@@ -26,13 +26,15 @@ def main(argv=None):
                       help="run the scenarios of the follow-up review")
     sets.add_argument("--third", action="store_true",
                       help="run the scenarios of the third review")
+    sets.add_argument("--fourth", action="store_true",
+                      help="run the scenarios of the fourth review")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="print the full checker reports")
     options = parser.parse_args(argv)
     try:
         results, reports = run_scenarios(options.build.resolve(), options.wasi_cc,
                                          options.native_cc, options.ccac, options.followup,
-                                         options.third)
+                                         options.third, options.fourth)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:

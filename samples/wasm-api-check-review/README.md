@@ -19,6 +19,8 @@ This dummy SDK exercises the items from the [checker review](../../PR_REVIEW.md#
 | [native/port_more.c](native/port_more.c) | Follow-up: the wrappers of a second module, "more". [register_more.c](native/register_more.c) registers it, [more_api.h](guest/include/more_api.h) declares its guest side and [app_more.c](guest/apps/app_more.c) calls all eight imports. |
 | [native/port_extra.c](native/port_extra.c) | Third review: the wrappers of a third module, "extra". [register_extra.c](native/register_extra.c) registers it, [extra_types.h](shared/extra_types.h) and [extra_api.h](guest/include/extra_api.h) declare its records and its guest side, and [app_extra.c](guest/apps/app_extra.c) calls all 11 imports. |
 | [native/register_rows.c](native/register_rows.c) | Third review: a lookup helper that returns a table row, and a registration helper without a definition. [register_setup.c](native/register_setup.c) holds further shapes of the setup function, with one selector per shape. |
+| [native/port_next.c](native/port_next.c) | Fourth review: the wrappers of a fourth module, "next". [register_next.c](native/register_next.c) registers it, [next_api.h](guest/include/next_api.h) declares its guest side and [app_next.c](guest/apps/app_next.c) calls all eight imports. |
+| [native/register_alt.c](native/register_alt.c) | Fourth review: two alternative registrations for reviewed statements. [register_shapes.c](native/register_shapes.c) holds four more shapes of the setup function, and [register_stated.c](native/register_stated.c) holds call sites that register two modules. |
 
 ## Run
 
@@ -31,7 +33,7 @@ python3 run.py --wasi-cc /opt/wasi-sdk/bin/clang --native-cc clang-18
 
 Add `--ccac /path/to/ccac` to include the two scenarios that need a licensed MetaWare compiler. Add `-v` to print every checker report. Use `--build DIR` to select another build directory. Set `WAMR_API_EXTRACTOR` to test another extractor build.
 
-Add `--followup` to run the scenarios of the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) in place of the default set. See [Follow-up items](#follow-up-items). Add `--third` to run the scenarios of the [review of the follow-up fixes](../../PR_REVIEW.md#review-of-the-follow-up-fixes) instead. See [Third review items](#third-review-items).
+Add `--followup` to run the scenarios of the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) in place of the default set. See [Follow-up items](#follow-up-items). Add `--third` to run the scenarios of the [review of the follow-up fixes](../../PR_REVIEW.md#review-of-the-follow-up-fixes) instead. See [Third review items](#third-review-items). Add `--fourth` to run the scenarios of the [review of the third review fixes](../../PR_REVIEW.md#review-of-the-third-review-fixes). See [Fourth review items](#fourth-review-items).
 
 Each line starts with a state from the table below.
 
@@ -133,3 +135,21 @@ The [historical review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) exp
 | C32 | Eight shapes of the setup function in [register_setup.c](native/register_setup.c): a repeat guard in a function that returns 0 for success (`-DDEMO_SETUP_ONCE_INT`), one exit label with the result in a variable (`_OUT_VAR`), one return statement after guarded steps (`_SINGLE`), a setup that returns a handle or `NULL` (`_NULL`), an entry function without a result (`_VOID`), a loop that stores the result before testing it (`_RESULT`), a module table that is not declared const (`_ROWS_MUTABLE`) and one with a row that has no getter (`_ROWS_OPTIONAL`). | `PROVIDER_DYNAMIC` or `PROVIDER_UNRESOLVED`, no providers. | Lint passes with 17 providers, as with the loop over a const table in the control. |
 
 The [third review fixes](../../PR_REVIEW.md#third-review-fixes) summarize current behavior. The historical review below that summary records each original cause and result. The checker also supports [reviewed registration statements, report baselines and compiler identity](../../test-tools/struct-layout-checker/README.md#reviewed-registrations-and-build-gates) for integration. Stand-in runs do not establish results for the licensed compiler or original embedded build.
+
+## Fourth review items
+
+`python3 run.py --fourth` runs the scenarios of the [review of the third review fixes](../../PR_REVIEW.md#review-of-the-third-review-fixes), which looked at commit `26aeb28b8`. The states are the same as above. At that commit a run prints 16 `REPRODUCED` and 13 `OK` lines with GCC 13 as the native compiler. Clang 18 and the licensed `ccac` were not tried with this set. Every configuration uses the compiler given with `--native-cc`. After the fixes, the fourth set should print 16 `FIXED` and 13 `OK` lines. The earlier runs keep their 42, 34 and 35 lines.
+
+Some configurations need more than a build. `alt`, `alt-one` and the `stated*` configurations write reviewed registration statements into the build directory and pass them with `--registration-statements`. The `tree*` configurations build the native library from a copy of the sources in the build directory. `tree-moved` adds one comment line at the top of the copy of `port.c` first. `tree-again`, `tree-new` and `tree-moved` pass the stored report of an earlier configuration with `--baseline`. The order of the `tree*` configurations matters, because `tree-moved` changes the copy.
+
+| ID | Configuration | Result at `26aeb28b8` | Required result |
+| --- | --- | --- | --- |
+| V29 | `next_ctl` in [port_next.c](native/port_next.c) passes the address of its typed parameter as `uintptr_t` to a variadic function whose visible body reads it back as another record. `next_post` passes it through a fixed `uintptr_t` parameter. | Verified. | Unverified, as with a pointer argument in the controls. |
+| V30 | [register_alt.c](native/register_alt.c) registers one of two tables for "port" in `if` / `else`. One reviewed statement names each call. | `demo_app_port_get_name` is `stated`, exit 0. The older table is never compared. | A mismatch or unverified. With one conditional registration and its statement, as in the control, `stated`. |
+| C33 | `next_hist` and `next_samples` copy bytes into 64-bit or 16-bit storage. `next_checked` and `next_fill` copy with the size parameter they compared with the record. `next_words` copies `sizeof(words)` into an array of `uint32_t`. | `MEMORY_ROLE` unverified. | Verified, as with byte storage, `sizeof` of the record or a typed pointer in the controls. |
+| C34 | `next_same` copies its typed parameter whole into the service's packed record with the same fields. | `MEMORY_ROLE` unverified. | Verified, as with field assignments in the control. |
+| C35 | Four shapes in [register_shapes.c](native/register_shapes.c): a cleanup label before the result label (`-DDEMO_SHAPE_LABELS`), one exit label with an integer result (`_INT`), guarded steps with a step that is no registration (`_CHAIN`) and static initialization arguments cleared before use (`_CLEAR`). | No providers, exit 2. | Lint passes, as with the plain form in the control. |
+| G1 | [register_stated.c](native/register_stated.c) with two statements, one for "port" and one for "status": one call in a reverse loop (`-DDEMO_STATED_LOOP`) or in a helper with a board step (`-DDEMO_STATED_HELPER`). | Exit 2. | Lint passes, as with one call per module in the control. |
+| G2 | `tree-moved`: one comment line added to a source, then compared with the stored report of the unchanged tree. | All findings `CHANGED`, exit 1. | Exit 0. The controls keep their results: an unchanged tree gives exit 0, and one new finding gives exit 2. |
+
+The [review](../../PR_REVIEW.md#review-of-the-third-review-fixes) explains the cause of each item, proposes a fix and lists the parts that it did not test.

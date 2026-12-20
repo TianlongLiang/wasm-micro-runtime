@@ -31,14 +31,17 @@ def guest_db(out, cc, app):
     return out, wasm
 
 
-def native_db(out, cc, registration, extra=(), files=NATIVE_FILES):
-    """Compile the native library with one registration file and record its commands."""
+def native_db(out, cc, registration, extra=(), files=NATIVE_FILES, sources=HERE):
+    """Compile the native library with one registration file and record its commands.
+
+    sources is the directory that holds the native and shared directories.
+    """
     out.mkdir(parents=True, exist_ok=True)
     entries = []
     for name in [*files, registration]:
-        src = HERE / "native" / name
+        src = sources / "native" / name
         args = [cc, *extra, "-I" + str(ROOT / "core/iwasm/include"),
-                "-I" + str(HERE / "shared"), "-I" + str(HERE / "native"),
+                "-I" + str(sources / "shared"), "-I" + str(sources / "native"),
                 "-c", str(src), "-o", str(out / (name + ".o"))]
         _compile(args, out)
         entries.append({"directory": str(out), "file": str(src), "arguments": args})

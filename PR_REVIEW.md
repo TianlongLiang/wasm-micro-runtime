@@ -2,7 +2,7 @@
 
 The [checker](test-tools/struct-layout-checker/README.md) tests whether a linked wasm32 module and its WAMR host agree on the C interface they share. A guest record pointer becomes an `i32` offset in Wasm. WAMR can translate that offset to a native address, but the wrapper still reads the bytes according to the native compiler’s layout. The checker verifies both the call boundary and the data representation.
 
-[Build pipeline](#build-pipeline) · [Running the checker](#running-the-checker) · [Reading results](#reading-results) · [Scope and limits](#scope-and-limits) · [Potential enhancements](#potential-enhancements) · [Third review fixes](#third-review-fixes) · [Review of the follow-up fixes](#review-of-the-follow-up-fixes) · [Follow-up fixes](#follow-up-fixes) · [Review of the fixes](#review-of-the-fixes) · [Fixes following the review](#fixes-following-the-review) · [Review of the squashed branch](#review-of-the-squashed-branch)
+[Build pipeline](#build-pipeline) · [Running the checker](#running-the-checker) · [Reading results](#reading-results) · [Scope and limits](#scope-and-limits) · [Potential enhancements](#potential-enhancements) · [Review of the third review fixes](#review-of-the-third-review-fixes) · [Third review fixes](#third-review-fixes) · [Review of the follow-up fixes](#review-of-the-follow-up-fixes) · [Follow-up fixes](#follow-up-fixes) · [Review of the fixes](#review-of-the-fixes) · [Fixes following the review](#fixes-following-the-review) · [Review of the squashed branch](#review-of-the-squashed-branch)
 
 ## Build pipeline
 
@@ -213,6 +213,272 @@ These proposals describe possible extensions to the current implementation. Each
 | Invocation time budget | Add an optional deadline shared across compiler processes, extractor calls, probe retries and multiple apps. Keep the per-process limit available. | Run slow commands concurrently and force a probe retry. Preserve completed findings, report unfinished work and ensure a confirmed mismatch still determines the exit status. |
 | Compilation database diagnostics | Extend the existing database and entry diagnostics for malformed fields to identify unsupported launchers, problematic option operands and ambiguous multiple inputs by source and option. | Feed missing directories, non-string arguments, compiler launchers, incomplete option pairs, forced includes and multiple sources. Require a stable JSON input error and exit 2 for unsupported entries. Keep valid operands paired with their options. |
 | Compiler launchers and response files | Support recognized `ccache` and `sccache` launchers and expand trusted response files using the build driver’s quoting and path conventions. Apply the normal option checks to the expanded command. | Compare with direct commands for spaced paths, quoted definitions, nested files, missing inputs, cycles, multiple sources and output flags. Unsupported or ambiguous expansions should give an input error before compiler execution. |
+
+## Review of the third review fixes
+
+This section reviews commit `26aeb28b8` on `dev/wamr-api-checker`. It covers the five commits summarized under [Third review fixes](#third-review-fixes), which answer the [review of the follow-up fixes](#review-of-the-follow-up-fixes). This time the review looks at the whole branch, not only at the delta. New items continue the numbering: V items are wrong verdicts, C items are coverage gaps, and the new G items concern the three build-gate features (reviewed registration statements, stored baselines and compiler identity). Every example uses invented names. The [review sample](samples/wasm-api-check-review/README.md#fourth-review-items) reproduces the items with `python3 run.py --fourth`.
+
+The checker is a build-time static analysis tool. Every item below is about the accuracy or the coverage of its comparison on ordinary C code. The review does not analyze runtime behavior, and the sample runs no application code. The [terms](#terms) of the first review apply.
+
+[Verdict](#verdict-on-the-third-review-fixes) · [Earlier items](#status-of-items-v24-to-p10) · [Project evaluation](#fourth-evaluation-on-the-embedded-project) · [New items](#items-of-the-fourth-review) · [Results](#results-to-correct-before-a-gate) · [Gate features](#limits-of-the-gate-features) · [Coverage](#remaining-coverage-gaps) · [Untested](#not-tested-in-this-review) · [How it was checked](#how-the-third-review-fixes-were-checked)
+
+### Verdict on the third review fixes
+
+All 15 items of the previous review are fixed: V24–V28, C28–C32, P9 and P10. The three requested gate features exist and work on the embedded project: a reviewed statement completes a registration that the checker cannot resolve, a stored report turns known findings into `UNCHANGED`, and the report records the native and guest compiler. The test suite grew from 1,483 to 1,734 tests and passes (1,733 passed, 1 skipped). The three earlier sets of the sample print `FIXED` for all 75 items and `OK` for all 36 controls with Clang 18, GCC 13 and the licensed `ccac`.
+
+The embedded project gives the same result as in the previous review with one exception. One import that was verified is now unverified (C33). The cause is the new scalar copy rule of C30. It gives no wrong pass, but it is a regression on correct code, and a gate with a stored baseline from the previous checker reports it as new.
+
+Four results need a correction before the exit status gates a product build.
+
+- **A new wrong pass (V29).** An address converted to an integer and read back as another record in a visible variadic body is verified. The fix of C28 made the integer conversion a value use, also where the body proves the opposite. The same blind spot existed before for a fixed integer parameter.
+- **A wrong pass through two statements (V30).** Two reviewed statements for the two branches of `if` / `else` both apply. The later table is compared, the alternative table is never compared, and the run exits 0.
+- **A regression on correct code (C33).** Copies whose extent is not a `sizeof` of the destination object stay unverified: the checked size parameter, a bounded length, or `sizeof` of a whole array of scalars.
+- **A baseline that fails on unrelated edits (G2).** Finding positions and paths are part of the comparison key. One comment line above a known finding turns it into `CHANGED` and fails the gate. One new app makes the whole baseline `BASELINE_INVALID`.
+
+The other items are narrow: one typed copy that is never compared (C34), four more setup shapes (C35), limits of the statements (G1) and of the compiler identity (G3).
+
+**Readiness.** The checker can run on the product build as a reporting step now. Its exit status can gate the build after V29, V30, C33 and G2. Fixes for C33, V29 and G2 were tried in a scratch copy of the checker. With them, the project result equals the result of the previous review import by import, and the baseline survives edits that move findings. V30 needs a decision about statements for alternative branches.
+
+Recommended order of work:
+
+1. C33 and V29, with the negative tests listed below.
+2. G2, then V30.
+3. G1, G3, C34 and C35, when a code base needs them.
+
+### Status of items V24 to P10
+
+| Items | Status | Remaining |
+| --- | --- | --- |
+| V24 | Fixed. A write through a returned row without a proved table origin makes the registrations incomplete. The search, return-cast and linear-return probes of the previous review are unverified. | |
+| V25 | Fixed. A copy of the leading bytes adds no layout, and a copied header is compared with the leading guest member. | Copies of a whole typed parameter or of a nested leading member are not compared (C34). |
+| C28 | Fixed. An integer variadic argument is a value use, and the `0x%x` wrappers are verified. | The rule also applies when a visible body reads the integer back as an address (V29). |
+| V26, V27 | Fixed. | |
+| V28 | Fixed. A helper without a definition has an unknown module scope. | |
+| C29, C31 | Fixed. | |
+| C30 | Fixed for a scalar read into a local variable. | Copies into scalar storage now need a complete extent, which removes earlier verified results (C33). |
+| C32 | Fixed for all eight shapes of the sample. All negative variants of the previous review stay unresolved. | Further shapes (C35). |
+| P9, P10 | Fixed. Checked with the licensed compiler: `-Hbatchnotmp`, `-Hbatchnotmp=` and `-Hnoobj` are rejected with advice, `--replay-keep=-o` is rejected, and an explicit keep of a batch option gives a clear "produced no output" message. | |
+| Gate features | Added: `--registration-statements`, `--baseline` and `compilers` in the JSON report. | G1, G2 and G3. |
+
+### Fourth evaluation on the embedded project
+
+The setup is that of the [first evaluation](#evaluation-on-an-embedded-project): an RTOS host built with `ccac`, 54 C units in the native target, 19 guest apps and 287 linked imports. Sources and release commands were unchanged.
+
+| Run | Providers | Verified | Mismatch | Unverified | Exit | Time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lint` | 160 | 156 | 0 | 4 | 2 | 1:46 |
+| `check`, 19 apps | 160 | 245 | 12 | 30 | 1 | 2:22 |
+| `check` with the report of this run as baseline | 160 | 78 findings `UNCHANGED` | | | 0 | 2:33 |
+| `check` with the report of the previous review as baseline | 160 | 1 finding `NEW` | | | 2 | 2:33 |
+| `lint` with the report of this run as baseline | 160 | 8 findings `UNCHANGED` | | | 0 | 1:54 |
+| `check`, scratch copy with the fixes proposed below | 160 | 246 | 12 | 29 | 1 | 2:33 |
+
+The 12 mismatches and 29 of the unverified imports are the same as in the previous review. The one new unverified import is a wrapper that takes `const void *data, uint32_t size`, checks the size, copies the bytes into an array of `uint64_t` with `memcpy(value, data, size)` and passes the array on. The guest also declares `const void *`. Both sides use bytes, so the copy carries no layout, but the new rule asks for a complete copy extent first (C33). The scratch copy restores the verified result and changes nothing else.
+
+The report records the native compiler of the build commands and the compiler that the path map selected for the replay. In this evaluation they were two different installations of `ccac`. The report shows both paths and the version of the replayed one, without a finding (G3). Peak memory use is 660 MB. Repeated runs gave identical findings, and no run wrote a file into the build directory of the project.
+
+### Items of the fourth review
+
+| ID | Summary | Effect | Scenario |
+| --- | --- | --- | --- |
+| [V29](#v29-an-address-passed-on-as-an-integer) | Address passed on as an integer and read back as another record. | Verified. | `next` |
+| [V30](#v30-statements-for-two-alternative-registrations) | Statements for two alternative registrations. | Alternative table never compared, exit 0. | `alt` |
+| [C33](#c33-copy-extents-that-are-not-sizeof-of-the-destination) | Copy extents that are not `sizeof` of the destination. | Unverified. Was verified. | `next` |
+| [G2](#g2-baseline-keys-contain-positions) | Baseline keys contain positions and paths. | Gate fails on unrelated edits. | `tree-moved` |
+| [C34](#c34-a-typed-parameter-copied-whole-into-a-private-record) | Typed parameter copied whole into a private record. | Unverified, no layout compare. | `next` |
+| [C35](#c35-further-shapes-of-the-setup-function) | Further shapes of the setup function. | No providers, exit 2. | `shape-*` |
+| [G1](#g1-statements-for-loops-and-helpers) | Statements for loops and non-forwarding helpers. | Cannot be stated, exit 2. | `stated-loop`, `stated-helper` |
+| [G3](#g3-compiler-identity-is-informational) | Compiler identity is informational. | No finding for a substituted compiler. | Project only |
+| [V31](#v31-raw-bits-of-a-float-copied-into-an-integer) | Raw bits of a float member copied into an integer. | Mismatch for code that may be correct. | Probe only |
+
+### Results to correct before a gate
+
+#### V29: an address passed on as an integer
+
+[port_next.c](samples/wasm-api-check-review/native/port_next.c), `next_ctl` and `next_post`:
+
+```c
+static int svc_control(int op, ...)
+{
+    va_list args;
+    const svc_frame_v1_t *frame;
+
+    va_start(args, op);
+    frame = (const svc_frame_v1_t *)va_arg(args, uintptr_t);
+    va_end(args);
+    return op + frame->flags;
+}
+
+int next_ctl(wasm_exec_env_t exec_env, const demo_frame_info_t *info)
+{
+    return svc_control(1, (uintptr_t)info);
+}
+
+static int svc_read(int op, uintptr_t address)
+{
+    const svc_frame_v1_t *frame = (const svc_frame_v1_t *)address;
+    return op + frame->flags;
+}
+```
+
+Both imports are verified. The visible bodies read the guest record as `svc_frame_v1_t`, which has another layout. With a pointer argument (`-DDEMO_CONTROL`) both are unverified.
+
+Cause: since C28, an integer variadic argument is a value use before the checker looks at the body. For `svc_read` the integer parameter ends the tracking of the address. That case was verified at `a53978bfd` too. The same holds for an address stored in an integer member of a message.
+
+**Fix.** Treat an integer that was converted from a tracked address as a pointer when a visible callee converts its parameter or its `va_arg` result back to a pointer. Keep the value use when the body only prints or compares the integer, which preserves C28. A scratch copy that applies the first half to variadic bodies makes `next_ctl` unverified and keeps every other result. Add negative tests for a body that converts another argument and for a body that stores the integer without converting it.
+
+#### V30: statements for two alternative registrations
+
+[register_alt.c](samples/wasm-api-check-review/native/register_alt.c):
+
+```c
+if (demo_legacy_board()) {
+    if (!wasm_runtime_register_natives("port", port_natives_v2, 1))
+        return false;
+}
+else {
+    count = get_port_natives(&natives);
+    if (!wasm_runtime_register_natives("port", natives, count))
+        return false;
+}
+```
+
+With one statement for each call, the run exits 0 and `demo_app_port_get_name` is `stated`. Only the later table is compared. The older table registers a wrapper that fills in another record and is never compared. With a statement for one call only, the other call stays `PROVIDER_DYNAMIC`, and there is no way to state that a call does not run on this build.
+
+**Fix.** Treat stated registrations of one module name on different paths as alternatives, and compare the import with every alternative. Report a mismatch with any alternative as a mismatch. Alternatively, let a statement say `"runs": false` for a call that a build excludes, and require one statement per call.
+
+#### C33: copy extents that are not sizeof of the destination
+
+[port_next.c](samples/wasm-api-check-review/native/port_next.c):
+
+```c
+int next_hist(wasm_exec_env_t exec_env, const void *data, uint32_t size)
+{
+    uint64_t value[4] = { 0 };
+
+    if (!data || size != sizeof(value))
+        return -1;
+    memcpy(value, data, size);
+    return svc_publish(1, value, sizeof(value));
+}
+
+int next_checked(wasm_exec_env_t exec_env, const void *data, uint32_t size)
+{
+    demo_frame_info_t frame;
+
+    if (size != sizeof(frame))
+        return -1;
+    memcpy(&frame, data, size);
+    return (int)frame.bytes;
+}
+```
+
+Five wrappers are unverified with `MEMORY_ROLE` "Copy extent does not establish the complete observed object": `next_hist` and `next_samples` copy bytes into 64-bit or 16-bit storage, `next_checked` and `next_fill` copy with the size parameter that they compared with the record, and `next_words` copies `sizeof(words)` bytes into an array of `uint32_t`. Four of them were verified at `a53978bfd`. The controls with byte storage, `sizeof(frame)` or a typed pointer are verified.
+
+Cause: C30 records a copy into scalar storage as typed copy evidence, with the element type of the array, and `copy_complete` is true only for `sizeof` of that element. The contract check then reports any incomplete copy as unverified, even when both declarations are byte pointers.
+
+**Fix.** Three rules, tried in a scratch copy:
+
+1. When both declarations are byte or `void` pointers, a copy into scalar storage adds no layout evidence, as for V25.
+2. An extent that is the unchanged length parameter of the same pointer (`*~`) covers the whole guest object for a record destination.
+3. `sizeof` of the whole array, or a count times `sizeof` of one element, is a complete extent.
+
+With the three rules, all five wrappers and the project import are verified, and no other result of the samples or the project changes. Add negative tests: a length parameter that the wrapper changes before the copy, a length that belongs to another pointer, and a count that exceeds the array.
+
+#### G2: baseline keys contain positions
+
+The `tree-moved` scenario adds one comment line at the top of [port.c](samples/wasm-api-check-review/native/port.c) and compares with the report of the unchanged tree. All 10 findings become `CHANGED` and the run exits 1. The findings say the same thing at another line.
+
+On the embedded project, an offline replay of the stored report gives these results.
+
+| Edit | Result |
+| --- | --- |
+| One row added to a native table | 30 of 78 findings `CHANGED`, exit 1 |
+| One line added to a shared header | 18 `CHANGED`, exit 1 |
+| One line added to the message header | 19 `CHANGED`, exit 2 |
+| Checkout moved to another directory | 76 `CHANGED`, exit 1 |
+| One more app since the baseline | `BASELINE_INVALID`, exit 2, no comparison |
+
+Cause: the finding signature includes `location`, `guest_location`, `native_location`, `candidate_provider.location` and the `path:line:col` texts inside `message`. An app set that differs from the baseline is an input error.
+
+**Fix.** Leave positions out of the signature: drop the three location fields and `candidate_provider.location`, and reduce `path:line:col` in messages to the file name. Keep the positions in the output for the reader. Treat an app without a stored report as an app with only new findings, and an app that is gone as resolved. A scratch copy of this fix gives 0 `CHANGED` for the first four edits and one `NEW` finding for the added app. It changes three tests of `test_baseline.py` that state the current app-set rule. Add a negative test in which a finding moves to another import with the same message.
+
+### Limits of the gate features
+
+#### G1: statements for loops and helpers
+
+Statements match one registration call each. Some call sites register more than one module:
+
+- One call in a loop that runs from the last row to the first ([register_stated.c](samples/wasm-api-check-review/native/register_stated.c), `-DDEMO_STATED_LOOP`), or in a `while` loop over the rows. Two statements for the one call give `REGISTRATION_UNUSED` twice. One statement binds, but the loop stays unresolved.
+- One call inside the project's own registration function that runs a board step first (`-DDEMO_STATED_HELPER`). The table escapes into a defined function that is no forwarder, and the result is `TABLE_DYNAMIC`.
+
+Both runs exit 2, and no statement can complete them. The control with one call per module passes. A related false result: after a getter call inside `if`, the locals `natives` and `count` are unstable, and an unconditional registration that uses them later is `PROVIDER_DYNAMIC` too.
+
+**Fix.** Allow several statements for one call site when each names another module, and bind them by the module name. Accept a statement for a call inside a defined helper when the statement names the helper's call site.
+
+#### G3: compiler identity is informational
+
+`compilers.native` records the compiler of the build commands, the compiler after the path map, `mapped: true` and the version text of the replayed compiler. A different installation, or another version, is not a finding, and the baseline does not compare compilers. The report also has no checker or extractor version, so a baseline from another checker version is accepted without a note.
+
+**Fix.** Record the checker version and the extractor build in the report. In a baseline comparison, report a different compiler version or checker version as one `NOTE` line, or as an input error when the user asks for it.
+
+### Remaining coverage gaps
+
+#### C34: a typed parameter copied whole into a private record
+
+```c
+int next_same(wasm_exec_env_t exec_env, const demo_frame_info_t *info)
+{
+    svc_frame_t frame;
+
+    memcpy(&frame, info, sizeof(frame));
+    return (int)frame.bytes;
+}
+```
+
+`svc_frame_t` has the same fields and offsets as the guest record and is declared packed. The import is unverified with "reinterprets a typed native pointer", and no layout is compared. The control that assigns the fields is verified. A copy of the first member of a nested leading record (`uint16_t kind` of a header inside the guest record) is unverified with "Copied prefix of 2 bytes cannot be paired". Both were unverified at `a53978bfd`.
+
+**Fix.** Compare a whole copy of a typed parameter like a private copy (V17 rules): verified when the layouts agree, a mismatch when they differ. Pair a scalar prefix with the leading scalar of the nested leading member.
+
+#### C35: further shapes of the setup function
+
+[register_shapes.c](samples/wasm-api-check-review/native/register_shapes.c) has four forms, each with exit 2 and no providers:
+
+- `-DDEMO_SHAPE_LABELS`: a cleanup label before the result label.
+- `-DDEMO_SHAPE_INT`: one exit label and an integer result that starts as `-1`.
+- `-DDEMO_SHAPE_CHAIN`: guarded steps, one of which is no registration.
+- `-DDEMO_SHAPE_CLEAR`: static initialization arguments cleared with `memset` before use.
+
+Probes found three more forms: a repeat flag read through an accessor, a repeat guard whose result is in a variable, and an entry function without a result that calls a board step. Registration helpers whose bodies contain a guard, a list, a board step, a skip or four registrations stay unresolved at both commits. That is conservative.
+
+**Fix.** Add the forms one at a time when a code base needs them, each with the negative variants that C32 used.
+
+#### V31: raw bits of a float copied into an integer
+
+A wrapper copies the first member of the guest record, a `float`, into a `uint32_t` to forward the raw bits. The result is a `LAYOUT_TYPE` mismatch, float against integer. The tests state this result on purpose. It is correct when the native side reads the value as a number, and wrong when it only moves the bits. It was unverified at `a53978bfd`. A mismatch cannot be waived.
+
+**Fix.** Report a float/integer pair of equal size and alignment as unverified with its own code, so that a waiver can accept it.
+
+### Not tested in this review
+
+The review stopped before these parts were checked. Treat them as open.
+
+- The fourth sample set ran with GCC 13 only. It did not run with Clang 18 or the licensed `ccac`, and not against the scratch copy of the checker. The scratch fixes were checked with probes of the same shapes.
+- V30, G1, G3, C34, C35 and V31 have no scratch fix. Their proposed fixes are untested.
+- The scratch fixes did not run with the licensed `ccac` on the sample.
+- A statement without a line number keeps binding after the call site changes. Whether a statement should carry a fingerprint of the call was not tried.
+- A statement without `count` registers the whole array. Whether that includes a terminator row was not tried.
+- `--replay-keep` rejects every option that starts with `-o`. Other output options, for example `-MF`, can still be kept. Not tried.
+- From reading the code: a baseline from another checker version is accepted, a lint baseline does not gate a lost provider, and `BASELINE_INVALID` turns a mismatch run (exit 1) into exit 2. None of these was run.
+- The original Windows build of the embedded project. All project runs used its compilation database through path maps on Linux.
+
+### How the third review fixes were checked
+
+- The test suite at `26aeb28b8`: 1,733 passed, 1 skipped, 5:32.
+- The three earlier sample sets with Clang 18, GCC 13 and the licensed `ccac`: 32 `FIXED` and 10 `OK` (34 with `--ccac`), 21 and 13, 22 and 13. The fourth set with GCC 13: 16 `REPRODUCED` and 13 `OK`, exit 0. The earlier sets were rerun after the sample change and keep their 42, 34 and 35 lines.
+- The probes of the previous review at this commit, and about 50 new probes of copies, variadic bodies, integer addresses, statements, setup shapes and helper bodies. Before/after results came from an export of `a53978bfd` with its own extractor build.
+- The embedded project with unchanged release commands, with and without baselines, and with the scratch copy. The WAMR Linux runner in Release and Debug: 240 of 240 providers verified, exit 0.
+- The scratch copy (C33, V29, G2) with the test suite: 1,730 passed, 3 failed, 1 skipped. The three failures are the app-set tests that G2 changes on purpose.
 
 ## Third review fixes
 
