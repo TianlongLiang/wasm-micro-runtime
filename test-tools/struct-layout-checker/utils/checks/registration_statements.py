@@ -53,17 +53,24 @@ def _matches(rule, registration):
     if not registration.gap:
         return False
     call = registration.call
-    site = source_position(registration.unit, call["location"])
-    if not isinstance(site, tuple):
+    if call["module"] and rule["module"] != call["module"]:
         return False
-    path, line, column = site
-    return (
-        str(path) == rule["source"]
-        and ("line" not in rule or int(line) == rule["line"])
-        and ("column" not in rule or int(column) == rule["column"])
-        and (not call["module"] or rule["module"] == call["module"])
-        and (not call["table"] or rule["table"] == call["table"])
-    )
+    if call["table"] and rule["table"] != call["table"]:
+        return False
+    # A single statement cannot enumerate the modules of an unknown loop.
+    if call.get("loop_rejection") and not call["module"]:
+        return False
+    for site in (source_position(registration.unit, call["location"]), call.get("helper_site")):
+        if not isinstance(site, tuple):
+            continue
+        path, line, column = site
+        if (
+            str(path) == rule["source"]
+            and ("line" not in rule or int(line) == rule["line"])
+            and ("column" not in rule or int(column) == rule["column"])
+        ):
+            return True
+    return False
 
 
 def _bind(rule, registration, tables):

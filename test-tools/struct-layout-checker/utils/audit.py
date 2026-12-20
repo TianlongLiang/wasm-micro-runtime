@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from typing import NamedTuple
 
-from .checks.bindings import providers, resolve
+from .checks.bindings import independent_paths, providers, resolve_alternatives
 from .checks.compare import compare_scalar_enums
 from .checks.contracts import check_memory
 from .checks.guest import declaration_message, find_candidates, resolve_declaration
@@ -37,10 +37,13 @@ class GuestModule(NamedTuple):
     coverage: dict
     shared: list
 
+    def rows(self):
+        return (row for options in self.linked for row in options if row)
 
-def _check_import(imp, row, declaration, registrations_complete, scalar_enums=False):
+
+def _check_guest(imp, declaration, registrations_complete):
     issues = []
-    fn, unit = declaration
+    fn, _ = declaration
     if fn is None:
         issues.append(finding("unverified", "GUEST_DECLARATION", imp["declaration_error"]))
     else:
@@ -56,11 +59,22 @@ def _check_import(imp, row, declaration, registrations_complete, scalar_enums=Fa
                 "incomplete registrations prevent provider lookup",
             )
         )
+    return issues
+
+
+def _check_import(imp, row, declaration, registrations_complete, scalar_enums=False):
+    issues = _check_guest(imp, declaration, registrations_complete)
     if not row:
         if not registrations_complete:
             return issues
         return issues + [finding("mismatch", "MISSING_PROVIDER", "no matching registration")]
-    independent = len(issues)
+    issues.extend(_check_provider(imp, row, declaration, registrations_complete, scalar_enums))
+    return issues
+
+
+def _check_provider(imp, row, declaration, registrations_complete, scalar_enums):
+    fn, unit = declaration
+    issues = []
     signature = registration_signature(row)
     issues.extend(check_wrapper(row, dict(imp, guest=fn), signature))
     imp["signature"] = row["signature"]
@@ -84,7 +98,7 @@ def _check_import(imp, row, declaration, registrations_complete, scalar_enums=Fa
         }
         imp["candidate_provider"] = provider
         imp["records"] = []  # Candidate comparisons cannot establish coverage.
-        for issue in issues[independent:]:
+        for issue in issues:
             issue["candidate_provider"] = provider
             issue["candidate_status"] = issue["status"]
             issue["status"] = "unverified"
@@ -99,8 +113,11 @@ def _check_import(imp, row, declaration, registrations_complete, scalar_enums=Fa
 def _guest(database, wasm, target, rows, headers=()):
     imports = [i for i in read_imports(wasm) if i["kind"] == "function"]
     guest = read_units(database, "guest", target)
-    linked = [resolve(imp, rows) for imp in imports]
-    candidates = [find_candidates(imp, guest, row) for imp, row in zip(imports, linked)]
+    linked = [resolve_alternatives(imp, rows) for imp in imports]
+    candidates = [
+        find_candidates(imp, guest, options[0] if len(options) == 1 else None)
+        for imp, options in zip(imports, linked)
+    ]
     shared = header_records(guest, headers)
     measured = Measurements((pair for group in candidates for pair in group), shared)
     coverage = {"imports": len(imports), "guest_records_probed": measured.count}
@@ -130,6 +147,31 @@ def _verdict(row, issues):
     }
 
 
+def _check_alternatives(imp, options, declaration, complete, scalar_enums):
+    """Check guest lowering once and preserve every provider's measured evidence."""
+    complete = complete and all(options) and independent_paths(options)
+    # Missing on one path is not proof of absence on every path.
+    issues = _check_guest(imp, declaration, complete)
+    alternatives = []
+    for row in options:
+        if not row:
+            continue
+        detail = dict(imp, table=row["table"], location=row["location"])
+        found = _check_provider(detail, row, declaration, complete, scalar_enums)
+        detail.update(_verdict(row, found))
+        alternatives.append(detail)
+        issues.extend(
+            dict(f, alternative_table=row["table"], location=row["location"]) for f in found
+        )
+    imp["alternatives"] = alternatives
+    for key in ("records", "scalar_enums"):
+        if any(key in option for option in alternatives):
+            imp[key] = [item for option in alternatives for item in option.get(key, [])]
+    verdict = status(issues)
+    imp["status"] = "stated" if verdict == "verified" else verdict
+    return issues
+
+
 def _check_module(prepared, native_findings, provider_count, measured, scalar_enums):
     imports, linked, declarations, coverage, _ = prepared
     findings = list(native_findings)
@@ -138,18 +180,29 @@ def _check_module(prepared, native_findings, provider_count, measured, scalar_en
     gaps = [f for f in native_findings if f["code"] not in policy]
     if not imports:
         findings.append(finding("unverified", "NO_COVERAGE", "no function imports"))
-    for imp, row, declaration in zip(imports, linked, declarations):
-        if row and row["unit"]:
-            row = dict(row, unit=measured.unit(row["unit"]))
+    for imp, options, declaration in zip(imports, linked, declarations):
+        options = [
+            dict(row, unit=measured.unit(row["unit"])) if row and row["unit"] else row
+            for row in options
+        ]
         registrations_complete = provider_count > 0 and all(
             f.get("registration_module") is not None and f["registration_module"] != imp["module"]
             for f in gaps
         )
-        issues = _check_import(imp, row, declaration, registrations_complete, scalar_enums)
-        imp.update(_verdict(row, issues))
+        row = options[0]
+        if len(options) == 1:
+            issues = _check_import(imp, row, declaration, registrations_complete, scalar_enums)
+            imp.update(_verdict(row, issues))
+        else:
+            issues = _check_alternatives(
+                imp, options, declaration, registrations_complete, scalar_enums
+            )
         findings.extend(
             dict(
-                f, module=imp["module"], field=imp["field"], location=row["location"] if row else ""
+                f,
+                module=imp["module"],
+                field=imp["field"],
+                location=f.get("location", row["location"] if row else ""),
             )
             for f in issues
         )
@@ -198,14 +251,14 @@ def _check(args, guest_db, targets, rows, findings):
             report.update(input_error(exc))
             continue
         prepared.append((report, module))
-        needed.update((id(row), row) for row in module.linked if row)
+        needed.update((id(row), row) for row in module.rows())
 
     measure_wrappers(needed.values())
     functions = ((r["function"], r["unit"]) for r in needed.values() if r["mode"] != "raw")
     measured = Measurements(functions, native=True)
     for report, module in prepared:
         module.coverage["native_records_probed"] = (
-            measured.count if len(reports) == 1 else measured.count_for(module.linked)
+            measured.count if len(reports) == 1 else measured.count_for(module.rows())
         )
         report.update(_check_module(module, findings, len(rows), measured, args.check_scalar_enums))
     if len(reports) == 1:

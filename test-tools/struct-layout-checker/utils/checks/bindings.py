@@ -8,10 +8,39 @@ from .compare import type_shape
 from .registration_statements import Registration, apply_statements
 
 
+def _review_calls(units, functions):
+    """Map each reviewable helper invocation to its original registration."""
+    definitions = {}
+    for unit in units:
+        for call in unit["registration_calls"]:
+            if call.get("review_helper"):
+                definitions[unit["source"], call["caller"]] = (unit, call)
+    expanded, replaced = {}, set()
+    for unit in units:
+        for call in unit["registration_calls"]:
+            if call["mode"] != "candidate":
+                continue
+            owner, fn = _lookup(functions, unit, call["function"])
+            if not fn:
+                continue
+            definition = definitions.get((owner["source"], call["function"]))
+            if definition:
+                scope, inner = definition
+                expanded[id(call)] = dict(
+                    call,
+                    mode=inner["mode"],
+                    unresolved=True,
+                    helper_site=source_position(scope, inner["location"]),
+                )
+                replaced.add(id(inner))
+    return expanded, replaced
+
+
 def _registrations(units, functions, tables, getters, findings, statements):
     """Resolve direct calls to proved forwarding functions in source order."""
     calls = []
     escaped, unknown = set(), set()
+    expanded, replaced = _review_calls(units, functions) if statements else ({}, set())
 
     def mark_dynamic(unit, name=None, getter=None):
         owner = unit
@@ -63,6 +92,13 @@ def _registrations(units, functions, tables, getters, findings, statements):
         for getter in unit.get("dynamic_getters", []):
             mark_dynamic(unit, getter=getter)
         for call in unit["registration_calls"]:
+            if id(call) in replaced:
+                continue
+            call = expanded.get(id(call), call)
+            if statements and call.get("review_rows") and call["mode"] != "candidate":
+                # Keep every row unresolved until its own statement binds.
+                calls.extend((unit, dict(row, unresolved=True)) for row in call["review_rows"])
+                continue
             if call["function"] == "wasm_runtime_full_init" and call["count"] == 0:
                 continue
             if call["mode"] == "reader":
@@ -506,6 +542,12 @@ def providers(units, statements=()):
                     unit=owner,
                     target=source["target"],
                     registration_statement=call.get("registration_statement"),
+                    branch_path=call.get("branch_path", []),
+                    conditional_statement=bool(
+                        call.get("registration_statement")
+                        and call["conditional"]
+                        and not call["count_guard"]
+                    ),
                 )
             )
     return rows, findings
@@ -522,3 +564,33 @@ def resolve(imp, rows):
     if len({r.get("caller") for r in matches}) > 1:
         return None
     return max(matches, key=lambda r: (r["order"], field == r["field"]), default=None)
+
+
+def resolve_alternatives(imp, rows):
+    """A reviewed conditional call establishes its operands, not precedence over another path."""
+    winner = resolve(imp, rows)
+    if not winner:
+        return [None]
+    groups = defaultdict(list)
+    for row in rows:
+        if row["module"] == imp["module"] and row["caller"] == winner["caller"]:
+            groups[row["order"]].append(row)
+    choices = []
+    for group in reversed(groups.values()):
+        match = resolve(imp, group)
+        if group[0]["conditional_statement"]:
+            choices.append(match)
+        elif match:
+            # This call runs on every remaining path, so no earlier row can win.
+            choices.append(match)
+            break
+    return choices
+
+
+def independent_paths(options):
+    """Only opposite arms prove two stated registrations are alternatives."""
+    for index, row in enumerate(options):
+        opposite = {-branch for branch in row["branch_path"]}
+        if any(opposite.isdisjoint(other["branch_path"]) for other in options[:index]):
+            return False
+    return True

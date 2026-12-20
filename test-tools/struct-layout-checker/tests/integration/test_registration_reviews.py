@@ -185,3 +185,90 @@ def test_stated_prefix_controls_only_the_reviewed_count(tmp_path):
     complete = reviewed(tmp_path, RULE)
     assert complete["exit_code"] == 0
     assert complete["imports"][0]["registration_statement"]["count"] == 2
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+@pytest.mark.parametrize("same_layout", [True, False])
+def test_each_stated_branch_is_measured(tmp_path, bad_first, same_layout):
+    # A wrapper-only lint would accept both rows. The old branch differs
+    # only in the layout measured for its private record.
+    build_api(
+        tmp_path,
+        """
+typedef struct { unsigned a, b; } Packet;
+__attribute__((import_module("env"),import_name("api"))) extern int raw(unsigned);
+int send(Packet *p) { return raw((unsigned)p); }
+int run(void) { Packet p = {1, 2}; return send(&p); }
+""",
+        """
+typedef struct { unsigned a, b; } Packet;
+int wrap(wasm_exec_env_t env, Packet *p) { return p->b; }
+""",
+        "(*)i",
+    )
+    site = tmp_path / "native.c"
+    current = 'wasm_runtime_register_natives("env",table,1);'
+    other = 'wasm_runtime_register_natives("env",more,1);'
+    first, second = (other, current) if bad_first else (current, other)
+    site.write_text(
+        site.read_text().split("void install")[0]
+        + """
+extern int board(void);
+typedef struct { unsigned a; VALUE b; } Legacy;
+static int older(wasm_exec_env_t env, Legacy *p) { return p->b; }
+static NativeSymbol more[] = {{"api", older, "(*)i", 0}};
+""".replace("VALUE", "unsigned" if same_layout else "unsigned long long")
+        + f"void install(void) {{ if (board()) {{ {first} }} else {{ {second} }} }}"
+    )
+    rules = (RULE, dict(RULE, table="more"))
+    report = reviewed(tmp_path, *rules)
+    (entry,) = report["imports"]
+    assert report["exit_code"] == (0 if same_layout else 1), report
+    assert entry["status"] == ("stated" if same_layout else "mismatch")
+    assert {p["wrapper"] for p in entry["alternatives"]} == {"older", "wrap"}
+    assert report["coverage"]["native_records_probed"] == 2
+    assert all(p["records"] for p in entry["alternatives"])
+    if not same_layout:
+        assert any(
+            f["status"] == "mismatch" and f["alternative_table"] == "more"
+            for f in report["findings"]
+        )
+    incomplete = reviewed(tmp_path, RULE)
+    assert incomplete["exit_code"] == 2
+    assert not incomplete["imports"][0]["provider_complete"]
+
+
+def test_stated_alternative_without_the_import_is_not_a_pass(tmp_path):
+    prepare(
+        tmp_path,
+        'if (board()) wasm_runtime_register_natives("env",table,1);'
+        ' else wasm_runtime_register_natives("env",more,1);',
+        'extern int board(void); static NativeSymbol more[] = {{"different",wrap,"(i)i",0}};',
+    )
+    report = reviewed(tmp_path, RULE, dict(RULE, table="more"))
+    assert report["exit_code"] == 2
+    assert report["imports"][0]["status"] == "unverified"
+
+
+def test_stated_unconditional_registrations_keep_precedence(tmp_path):
+    prepare(
+        tmp_path,
+        'wasm_runtime_register_natives("env",more,limit());' + CALL,
+        DYNAMIC + 'static NativeSymbol more[] = {{"api",wrap,"(I)i",0}};',
+    )
+    report = reviewed(tmp_path, RULE, dict(RULE, table="more"))
+    assert report["exit_code"] == 0 and report["imports"][0]["status"] == "stated"
+    assert "alternatives" not in report["imports"][0]
+
+
+def test_two_calls_in_same_branch_do_not_prove_both_are_visible(tmp_path):
+    prepare(
+        tmp_path,
+        'if (board()) { wasm_runtime_register_natives("env",more,1);'
+        ' wasm_runtime_register_natives("env",table,1); }',
+        'extern int board(void); static NativeSymbol more[] = {{"api",wrap,"(I)i",0}};',
+    )
+    report = reviewed(tmp_path, RULE, dict(RULE, table="more"))
+    assert report["exit_code"] == 2
+    assert report["imports"][0]["status"] == "unverified"
+    assert not any(f["status"] == "mismatch" for f in report["findings"])

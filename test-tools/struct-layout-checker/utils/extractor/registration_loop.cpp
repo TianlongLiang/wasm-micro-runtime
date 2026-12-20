@@ -589,8 +589,11 @@ readRows(ASTContext &ctx, RegistrationLoop &match, const Operands &inputs,
     }
 
     auto *values = constantRows(ctx, array, source);
-    auto bound = constant(ctx, match.limit).getAsInteger();
-    if (!values || !bound || *bound < 1 || *bound > 4096
+    if (!values)
+        return false;
+    auto bound = match.loop ? constant(ctx, match.limit).getAsInteger()
+                            : std::optional<int64_t>(values->getNumInits());
+    if (!bound || *bound < 1 || *bound > 4096
         || values->getNumInits() != (uint64_t)*bound
         || name->getParent() != source->getParent()
         || (table && table->getParent() != source->getParent()))
@@ -674,6 +677,31 @@ getterColumn(ASTContext &ctx, const CallExpr *call, const Expr *base)
         names.insert(getter->getNameAsString());
     }
     return names;
+}
+
+// Recover the possible operands of a rejected walk for review. Reading
+// immutable columns alone cannot establish execution or iteration order.
+std::optional<RegistrationLoop>
+reviewLoopRows(ASTContext &ctx, const CallExpr *call, const Expr *value)
+{
+    if (call->getNumArgs() != 3 || !value)
+        return std::nullopt;
+    auto *module = call->getArg(0)->IgnoreParenImpCasts();
+    auto *member = dyn_cast<MemberExpr>(module);
+    auto *sub = member ? dyn_cast<ArraySubscriptExpr>(strip(member->getBase()))
+                       : nullptr;
+    auto *index =
+        sub ? dyn_cast_or_null<VarDecl>(direct(sub->getIdx())) : nullptr;
+    auto *count = countOperand(ctx, call->getArg(2));
+    if (!index || !count)
+        return std::nullopt;
+    Operands inputs{ Operand(module), Operand(call->getArg(1)),
+                     Operand(count) };
+    inputs.count.value = value;
+    RegistrationLoop match{};
+    if (!readRows(ctx, match, inputs, index, count->getType()))
+        return std::nullopt;
+    return match;
 }
 
 // Use the loop failure rules for ordinary forwarding helpers too. The

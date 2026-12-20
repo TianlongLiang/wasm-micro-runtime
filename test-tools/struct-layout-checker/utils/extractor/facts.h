@@ -33,6 +33,9 @@ transferTarget(clang::ASTContext &, const clang::Stmt *);
 std::optional<RegistrationLoop>
 registrationLoop(clang::ASTContext &, const clang::CallExpr *,
                  std::string *rejection = nullptr);
+std::optional<RegistrationLoop>
+reviewLoopRows(clang::ASTContext &, const clang::CallExpr *,
+               const clang::Expr *);
 bool
 forwardingBody(clang::ASTContext &, const clang::CompoundStmt *,
                const clang::CallExpr *, llvm::json::Array &);
