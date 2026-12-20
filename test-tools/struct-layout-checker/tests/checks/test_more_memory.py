@@ -153,9 +153,9 @@ int wrap(wasm_exec_env_t env,Seq *p) {
     assert report["imports"][0]["status"] == "verified"
 
 
-@pytest.mark.parametrize("other", ["Data", "unsigned"])
+@pytest.mark.parametrize("other", ["Data", "unsigned", "unsigned char"])
 @pytest.mark.parametrize("direction", [0, 1])
-def test_erased_copy_observes_only_a_record_object(tmp_path, other, direction):
+def test_erased_copy_observes_records_and_wide_scalars(tmp_path, other, direction):
     args = ["p", "&local"]
     if direction:
         args.reverse()
@@ -166,7 +166,7 @@ def test_erased_copy_observes_only_a_record_object(tmp_path, other, direction):
         + f"int wrap(void *env,void *p) {{ {other} local; memcpy({args[0]},{args[1]},sizeof(local)); return 0; }}",
     )
     assert any(e["kind"] == "record_cast" for e in fn(facts, "wrap")["memory_evidence"]) == (
-        other == "Data"
+        other in ("Data", "unsigned")
     )
 
 

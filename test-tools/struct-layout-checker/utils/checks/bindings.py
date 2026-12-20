@@ -315,13 +315,21 @@ def _helper_memory(functions, unit, function):
     for index, param in enumerate(function.get("params", [])[1:]):
         marker = {"kind": "typed_reinterpretation", "param": index}
         declared = param.get("pointee", {})
-        if declared.get("kind") == "void":
+        if declared.get("kind") == "void" or (
+            declared.get("kind") == "int" and declared.get("size") == 1
+        ):
             casts = [
                 e.get("native_type", {})
                 for e in evidence
                 if e.get("param") == index and e.get("kind") == "record_cast"
             ]
-            if len(casts) == 1:
+            # A copy and a cast of the same declaration still establish
+            # one type for cross-unit helper measurements.
+            if len(casts) == 1 or (
+                casts
+                and casts[0].get("record")
+                and all(t.get("record") == casts[0]["record"] for t in casts)
+            ):
                 declared = casts[0]
         if (
             declared
