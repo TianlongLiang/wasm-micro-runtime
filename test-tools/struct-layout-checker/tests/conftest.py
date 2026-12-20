@@ -40,4 +40,4 @@ def linux_wrappers(linux_build):
     selected = linux_build / "wrappers.json"
     names = {"libc_builtin_wrapper.c", "libc_wasi_wrapper.c", "lib_pthread_wrapper.c"}
     selected.write_text(json.dumps([c for c in commands if Path(c["file"]).name in names]))
-    return {Path(u["source"]).name: u for u in read_units(selected, "native")}
+    return {Path(u["source"]).name: u for u in read_units(selected, "native", implementation=True)}

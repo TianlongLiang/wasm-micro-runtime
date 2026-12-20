@@ -7,9 +7,9 @@ import pytest
 from .cli_helpers import build_guest, build_native, build_sample, invoke
 
 
-def _with_waivers(tmp, rules, command="check"):
+def _with_waivers(tmp, rules, command="check", *options):
     (tmp / "waivers.json").write_text(json.dumps(rules))
-    return invoke(tmp, command, "--waivers", "waivers.json")
+    return invoke(tmp, command, "--waivers", "waivers.json", *options)
 
 
 @pytest.mark.parametrize("command", ["check", "layout"])
@@ -119,12 +119,15 @@ void install(void) { wasm_runtime_register_natives("sensor", symbols, 1); }
         "reason": "Reviewed binary-compatible copy",
     }
     build_native(tmp_path, "-DVALUE_TYPE=unsigned")
-    matching = invoke(tmp_path)
+    default = invoke(tmp_path)
+    assert default["exit_code"] == 2
+    assert [f["code"] for f in default["findings"]] == ["MEMORY_ROLE"]
+    matching = invoke(tmp_path, "check", "--implementation")
     assert matching["exit_code"] == 0, matching
     assert [f["code"] for f in matching["findings"]] == ["PRIVATE_RECORD_COPY"]
     assert matching["coverage"]["records_checked"] == 1
     build_native(tmp_path, "-DVALUE_TYPE=float")
-    changed = _with_waivers(tmp_path, [rule])
+    changed = _with_waivers(tmp_path, [rule], "check", "--implementation")
     assert changed["exit_code"] == 1
     assert [f["code"] for f in changed["findings"]] == ["LAYOUT_TYPE"]
     assert changed["waived"][0]["code"] == "PRIVATE_RECORD_COPY"

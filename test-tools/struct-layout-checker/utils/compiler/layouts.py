@@ -20,11 +20,11 @@ _WIDE = "__int128: 1, unsigned __int128: 2,"
 PADDING_NAME = re.compile(r"_*pad(?:ding)?(?:_?[0-9]+)?", re.IGNORECASE)
 
 
-def roots(function, native=False):
+def roots(function, native=False, *, implementation=False):
     """Return records passed by pointer or recovered from app offsets."""
     params = function["params"][1:] if native else function["params"]
     types = [p.get("pointee", {}) for p in params]
-    if native:
+    if native and implementation:
         types.extend(
             e["native_type"]
             for e in function.get("memory_evidence", [])

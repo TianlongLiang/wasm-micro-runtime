@@ -22,6 +22,8 @@ This dummy SDK exercises all four reviews of the checker. The [initial review](.
 | [native/port_next.c](native/port_next.c) | Fourth review: the wrappers of a fourth module, "next". [register_next.c](native/register_next.c) registers it, [next_api.h](guest/include/next_api.h) declares its guest side and [app_next.c](guest/apps/app_next.c) calls all eight imports. |
 | [native/register_alt.c](native/register_alt.c) | Fourth review: two alternative registrations for reviewed statements. [register_shapes.c](native/register_shapes.c) holds four more shapes of the setup function, and [register_stated.c](native/register_stated.c) holds call sites that register two modules. |
 
+The historical `check` scenarios explicitly use `--implementation` to retain the wrapper-body checks described by the reviews. Ordinary `check` now assesses declared interfaces. The historical line counts and acceptance criteria apply to the optional implementation scope.
+
 ## Run
 
 Build the checker as described in its [README](../../test-tools/struct-layout-checker/README.md#build-the-checker). Install wasi-sdk and a host Clang 18–21 or GCC. Run the following commands from the repository root.

@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 from .checks.bindings import independent_paths, providers, resolve_alternatives
 from .checks.compare import compare_scalar_enums
-from .checks.contracts import check_memory
+from .checks.contracts import check_declared_memory
 from .checks.guest import declaration_message, find_candidates, resolve_declaration
 from .checks.layout_only import check_layout
 from .checks.registration_statements import read_statements
@@ -62,17 +62,27 @@ def _check_guest(imp, declaration, registrations_complete):
     return issues
 
 
-def _check_import(imp, row, declaration, registrations_complete, scalar_enums=False):
+def _check_import(
+    imp,
+    row,
+    declaration,
+    registrations_complete,
+    scalar_enums=False,
+    *,
+    memory_check=check_declared_memory,
+):
     issues = _check_guest(imp, declaration, registrations_complete)
     if not row:
         if not registrations_complete:
             return issues
         return issues + [finding("mismatch", "MISSING_PROVIDER", "no matching registration")]
-    issues.extend(_check_provider(imp, row, declaration, registrations_complete, scalar_enums))
+    issues.extend(
+        _check_provider(imp, row, declaration, registrations_complete, scalar_enums, memory_check)
+    )
     return issues
 
 
-def _check_provider(imp, row, declaration, registrations_complete, scalar_enums):
+def _check_provider(imp, row, declaration, registrations_complete, scalar_enums, memory_check):
     fn, unit = declaration
     issues = []
     signature = registration_signature(row)
@@ -83,7 +93,7 @@ def _check_provider(imp, row, declaration, registrations_complete, scalar_enums)
         if scalar_enums:
             imp["scalar_enums"], differences = compare_scalar_enums(fn, row["function"])
             issues.extend(differences)
-        memory, imp["records"] = check_memory(row, fn, row["unit"], unit, signature)
+        memory, imp["records"] = memory_check(row, fn, row["unit"], unit, signature)
         notes = [item for item in memory if item["code"] == "UNUSED_POINTER"]
         if notes:
             imp["notes"] = [dict(path=item["path"], message=item["message"]) for item in notes]
@@ -110,9 +120,9 @@ def _check_provider(imp, row, declaration, registrations_complete, scalar_enums)
     return issues
 
 
-def _guest(database, wasm, target, rows, headers=()):
+def _guest(database, wasm, target, rows, headers=(), *, implementation=False):
     imports = [i for i in read_imports(wasm) if i["kind"] == "function"]
-    guest = read_units(database, "guest", target)
+    guest = read_units(database, "guest", target, implementation=implementation)
     linked = [resolve_alternatives(imp, rows) for imp in imports]
     candidates = [
         find_candidates(imp, guest, options[0] if len(options) == 1 else None)
@@ -147,7 +157,7 @@ def _verdict(row, issues):
     }
 
 
-def _check_alternatives(imp, options, declaration, complete, scalar_enums):
+def _check_alternatives(imp, options, declaration, complete, scalar_enums, memory_check):
     """Check guest lowering once and preserve every provider's measured evidence."""
     complete = complete and all(options) and independent_paths(options)
     # Missing on one path is not proof of absence on every path.
@@ -157,7 +167,7 @@ def _check_alternatives(imp, options, declaration, complete, scalar_enums):
         if not row:
             continue
         detail = dict(imp, table=row["table"], location=row["location"])
-        found = _check_provider(detail, row, declaration, complete, scalar_enums)
+        found = _check_provider(detail, row, declaration, complete, scalar_enums, memory_check)
         detail.update(_verdict(row, found))
         alternatives.append(detail)
         issues.extend(
@@ -172,7 +182,7 @@ def _check_alternatives(imp, options, declaration, complete, scalar_enums):
     return issues
 
 
-def _check_module(prepared, native_findings, provider_count, measured, scalar_enums):
+def _check_module(prepared, native_findings, provider_count, measured, scalar_enums, memory_check):
     imports, linked, declarations, coverage, _ = prepared
     findings = list(native_findings)
     coverage["providers"] = provider_count
@@ -191,11 +201,18 @@ def _check_module(prepared, native_findings, provider_count, measured, scalar_en
         )
         row = options[0]
         if len(options) == 1:
-            issues = _check_import(imp, row, declaration, registrations_complete, scalar_enums)
+            issues = _check_import(
+                imp,
+                row,
+                declaration,
+                registrations_complete,
+                scalar_enums,
+                memory_check=memory_check,
+            )
             imp.update(_verdict(row, issues))
         else:
             issues = _check_alternatives(
-                imp, options, declaration, registrations_complete, scalar_enums
+                imp, options, declaration, registrations_complete, scalar_enums, memory_check
             )
         findings.extend(
             dict(
@@ -240,13 +257,19 @@ def _lint(rows, findings):
 
 
 def _check(args, guest_db, targets, rows, findings):
+    memory_check = check_declared_memory
+    if args.implementation:
+        from .checks.implementation import check_memory
+
+        memory_check = check_memory
+
     # Resolve all apps first so each native source needs only one probe batch.
     reports, prepared, needed = [], [], {}
     for wasm, target in zip(args.wasm, targets):
         report = {"wasm": wasm, "guest_target": target}
         reports.append(report)
         try:
-            module = _guest(guest_db, wasm, target, rows)
+            module = _guest(guest_db, wasm, target, rows, implementation=args.implementation)
         except INPUT_ERRORS as exc:
             report.update(input_error(exc))
             continue
@@ -255,12 +278,16 @@ def _check(args, guest_db, targets, rows, findings):
 
     measure_wrappers(needed.values())
     functions = ((r["function"], r["unit"]) for r in needed.values() if r["mode"] != "raw")
-    measured = Measurements(functions, native=True)
+    measured = Measurements(functions, native=True, implementation=args.implementation)
     for report, module in prepared:
         module.coverage["native_records_probed"] = (
             measured.count if len(reports) == 1 else measured.count_for(module.rows())
         )
-        report.update(_check_module(module, findings, len(rows), measured, args.check_scalar_enums))
+        report.update(
+            _check_module(
+                module, findings, len(rows), measured, args.check_scalar_enums, memory_check
+            )
+        )
     if len(reports) == 1:
         return reports[0]
     coverage = {
@@ -271,15 +298,17 @@ def _check(args, guest_db, targets, rows, findings):
     return summarize([], coverage, modules=reports)
 
 
-def _native(database, args):
+def _native(database, args, *, implementation=False):
     rules, invalid = [], None
     if path := getattr(args, "registration_statements", None):
         try:
             rules = read_statements(path)
         except (ValueError, OSError, RecursionError) as exc:
             invalid = finding("unverified", "REGISTRATION_INVALID", str(exc))
-    units = read_units(database, "native", args.native_target, args.native_path_map)
-    rows, findings = providers(units, rules)
+    units = read_units(
+        database, "native", args.native_target, args.native_path_map, implementation=implementation
+    )
+    rows, findings = providers(units, rules, implementation=implementation)
     if invalid:
         findings.append(invalid)
     if not rows:
@@ -305,7 +334,7 @@ def _audit(args):
     if args.command == "layout":
         guest = _guest(guest_db, args.wasm[0], targets[0], [], args.shared_header)
         return check_layout(args, guest)
-    rows, findings = _native(database, args)
+    rows, findings = _native(database, args, implementation=args.implementation)
     result = _check(args, guest_db, targets, rows, findings)
     statements = [r["registration_statement"] for r in rows if r.get("registration_statement")]
     if statements:
@@ -337,10 +366,13 @@ def run(args):
         result = summarize(result["findings"], {"modules": len(reports)}, modules=reports)
     if args.command in ("check", "layout") and len(args.wasm) == 1:
         result.update(wasm=args.wasm[0], guest_target=(args.guest_target or [None])[0])
-    if args.command == "layout":
-        result["scope"] = "layout"
+    if args.command == "check":
+        result["scope"] = "implementation" if args.implementation else "interface"
+        for module in result.get("modules", []):
+            module["scope"] = result["scope"]
+    else:
+        result["scope"] = args.command
     if args.command == "lint":
-        result["scope"] = "lint"
         result.setdefault("providers", [])
     result["compilers"] = compilers
     result["toolchain"] = toolchain

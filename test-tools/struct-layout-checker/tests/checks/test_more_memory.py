@@ -149,7 +149,7 @@ int wrap(wasm_exec_env_t env,Seq *p) {
 }
 """
     build_api(tmp_path, guest, native, "(*)i")
-    report = invoke(tmp_path)
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["exit_code"] == 0, report
     assert report["imports"][0]["status"] == "verified"
 
@@ -193,7 +193,7 @@ __attribute__((export_name("run"))) int run(void){Data data={1,2};return typed(&
     native = "#include <string.h>\ntypedef struct {" + fields + "} Data;\n"
     native += "int wrap(wasm_exec_env_t env,void *p){Data local={0};" + access + "}"
     build_api(tmp_path, guest, native, "(*)i")
-    report = invoke(tmp_path)
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["exit_code"] == (0 if copy and layout == "same" else 1), report
     codes = {f["code"] for f in report["findings"]}
     assert ("LAYOUT_ALIGNMENT" in codes) != copy
@@ -216,7 +216,7 @@ static NativeSymbol table[]={{"read",wrap,"(*)i",0}};
 void install(void){wasm_runtime_register_natives("port",table,1);}
 """,
     )
-    rows, errors = providers([facts])
+    rows, errors = providers([facts], implementation=True)
     assert not errors
     assert any(e["kind"] == "unresolved_cast" for e in rows[0]["function"]["memory_evidence"])
 
@@ -237,7 +237,7 @@ static NativeSymbol table[]={{{{"read",wrap,"(*)i",0}}}};
 void install(void){{wasm_runtime_register_natives("port",table,1);}}
 """,
     )
-    rows, errors = providers([facts])
+    rows, errors = providers([facts], implementation=True)
     assert not errors
     assert any(e["kind"] == "unresolved_cast" for e in rows[0]["function"]["memory_evidence"])
 
@@ -256,7 +256,7 @@ static NativeSymbol table[]={{"read",wrap,"(**)i",0}};
 void install(void){wasm_runtime_register_natives("port",table,1);}
 """,
     )
-    rows, errors = providers([facts])
+    rows, errors = providers([facts], implementation=True)
     assert not errors
     assert any(e["kind"] == "unresolved_cast" for e in rows[0]["function"]["memory_evidence"])
 
@@ -286,7 +286,7 @@ static NativeSymbol table[]={{{{"read",wrap,"(*)i",0}}}};
 void install(void){{wasm_runtime_register_natives("port",table,1);}}
 """,
     )
-    rows, errors = providers([facts])
+    rows, errors = providers([facts], implementation=True)
     assert not errors
     assert any(e["kind"] == "record_cast" for e in rows[0]["function"]["memory_evidence"]) == safe
 
@@ -338,7 +338,7 @@ static NativeSymbol table[]={{{{"read",wrap,"(*)i",0}}}};
 void install(void){{wasm_runtime_register_natives("port",table,1);}}
 """,
     )
-    rows, errors = providers([facts])
+    rows, errors = providers([facts], implementation=True)
     assert not errors
     assert any(e["kind"] == "record_cast" for e in rows[0]["function"]["memory_evidence"]) == safe
 
@@ -365,7 +365,7 @@ static NativeSymbol table[]={{"read",wrap,"(*)i",0}};
 void install(void){wasm_runtime_register_natives("port",table,1);}
 """,
     )
-    rows, errors = providers([facts])
+    rows, errors = providers([facts], implementation=True)
     assert not errors
     assert any(e["kind"] == "record_cast" for e in rows[0]["function"]["memory_evidence"])
 

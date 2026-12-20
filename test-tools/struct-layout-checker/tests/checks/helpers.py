@@ -2,7 +2,7 @@
 
 import copy
 
-from utils.checks.contracts import check_memory
+from utils.checks.implementation import check_memory
 
 
 def scalar():

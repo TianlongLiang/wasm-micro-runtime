@@ -22,7 +22,7 @@ int wrap(wasm_exec_env_t env,const Packet *p) {{
 }}
 """
     build_api(tmp_path, guest, native, "(*)i")
-    report = invoke(tmp_path)
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["imports"][0]["status"] == expected, report
     assert not any(f["code"] == "PRIVATE_RECORD_COPY" for f in report["findings"])
 
@@ -41,7 +41,7 @@ typedef struct {{unsigned tag,value;}} Other;
 int wrap(wasm_exec_env_t e,const Packet *p){{Other local;__builtin_memcpy(&local,p,{length});return 0;}}
 """
     build_api(tmp_path, guest, native, "(*)i")
-    assert invoke(tmp_path)["imports"][0]["status"] == (
+    assert invoke(tmp_path, "check", "--implementation")["imports"][0]["status"] == (
         "verified" if length == "sizeof(local)" else "unverified"
     )
 
@@ -59,7 +59,9 @@ int run(void){{Packet p={{0}};return send(&p);}}
 int wrap(wasm_exec_env_t e,const void *p){unsigned short tag;__builtin_memcpy(&tag,p,sizeof(tag));return tag;}
 """
     build_api(tmp_path, guest, native, "(*)i")
-    assert invoke(tmp_path)["imports"][0]["status"] == ("unverified" if offset else "verified")
+    assert invoke(tmp_path, "check", "--implementation")["imports"][0]["status"] == (
+        "unverified" if offset else "verified"
+    )
 
 
 @pytest.mark.parametrize(
@@ -84,7 +86,7 @@ typedef struct {{unsigned short tag,value;}} Different;
 int wrap(wasm_exec_env_t e,const Packet *p){{Private local;{alias}__builtin_memcpy(&local,{source},sizeof(local));return 0;}}
 """
     build_api(tmp_path, guest, native, "(*)i")
-    report = invoke(tmp_path)
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["imports"][0]["status"] == expected, report
 
 
@@ -100,5 +102,5 @@ int run(void){Packet p={0};return send(&p);}
 int wrap(wasm_exec_env_t e,const void *p){unsigned tag;__builtin_memcpy(&tag,p,sizeof(tag));return tag;}
 """
     build_api(tmp_path, guest, native, "(*)i")
-    report = invoke(tmp_path)
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["imports"][0]["status"] == "verified", report

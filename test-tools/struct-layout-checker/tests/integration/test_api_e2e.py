@@ -221,7 +221,8 @@ struct Packet {{ unsigned value; }};
 static int wrap(wasm_exec_env_t env, char *p{extra}) {{ {body} }}
 """
     build_api(tmp_path, guest, wrapper, signature, compiler="clang")
-    report = invoke(tmp_path)
+    assert invoke(tmp_path)["exit_code"] == 0
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["exit_code"] == expected, report
     if expected:
         state = "unverified" if expected == 2 else "mismatch"
@@ -322,7 +323,10 @@ static int wrap(wasm_exec_env_t env, void *p) {{
 }}
 """
     build_api(tmp_path, guest, wrapper, "(*)i", compiler=compiler)
-    report = invoke(tmp_path)
+    interface = invoke(tmp_path)
+    assert interface["exit_code"] == 2
+    assert interface["coverage"]["native_records_probed"] == 0
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["exit_code"] == (2 if shadow else 0), report
     assert report["coverage"]["native_records_probed"] == (0 if shadow else 1)
     if shadow:

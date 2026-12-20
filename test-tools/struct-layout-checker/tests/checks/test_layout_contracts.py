@@ -433,10 +433,14 @@ def explicit_padding():
 
 def test_padding_exception_retains_other_differences():
     guest, native = explicit_padding()
-    assert not compare_record(guest, native)
+    assert not compare_record(guest, native, implementation=True)
     native.update(align=8, endian="big")
     native["fields"][2]["type"]["signed"] = True
-    assert codes(guest, native) == {"LAYOUT_ALIGNMENT", "LAYOUT_ENDIAN", "LAYOUT_SIGNEDNESS"}
+    assert codes(guest, native, implementation=True) == {
+        "LAYOUT_ALIGNMENT",
+        "LAYOUT_ENDIAN",
+        "LAYOUT_SIGNEDNESS",
+    }
 
 
 @pytest.mark.parametrize("name", ["pad", "__padding", "pad_2", "_pad0"])
@@ -445,9 +449,9 @@ def test_single_byte_of_explicit_padding(name):
     for item in (guest, native):
         item["fields"][0]["type"] = dict(kind="array", size=3, count=3, element=integer(1))
     native["fields"][1].update(name=name, offset=3, type=integer(1))
-    assert not compare_record(guest, native)
+    assert not compare_record(guest, native, implementation=True)
     native["fields"][1]["type"] = dict(integer(1), kind="bool")
-    assert "LAYOUT_FIELD" in codes(guest, native)
+    assert "LAYOUT_FIELD" in codes(guest, native, implementation=True)
 
 
 @pytest.mark.parametrize(
@@ -497,7 +501,7 @@ def test_padding_requires_complete_ordinary_storage(case):
         pad["type"]["element"] = integer(2)
     elif case == "flexible":
         pad["type"]["count"] = 0
-    assert "LAYOUT_FIELD" in codes(guest, native)
+    assert "LAYOUT_FIELD" in codes(guest, native, implementation=True)
 
 
 def test_padding_in_both_declarations_still_compares_extents():
@@ -505,3 +509,23 @@ def test_padding_in_both_declarations_still_compares_extents():
     native = copy.deepcopy(guest)
     native["fields"][1]["type"].update(count=2, size=2)
     assert "LAYOUT_EXTENT" in codes(guest, native)
+    assert "LAYOUT_EXTENT" in codes(guest, native, implementation=True)
+
+
+@pytest.mark.parametrize("side", ["guest", "native"])
+def test_interface_reports_a_one_sided_gap_and_keeps_other_comparisons(side):
+    compact, padded = explicit_padding()
+    guest, native = (padded, compact) if side == "guest" else (compact, padded)
+    (gap,) = compare_record(guest, native, "param[0]")
+    assert (gap["status"], gap["code"], gap["path"]) == (
+        "unverified",
+        "LAYOUT_PADDING",
+        "param[0]._pad",
+    )
+    assert side in gap["message"] and "[1, 4)" in gap["message"]
+    native["fields"][-1]["type"]["signed"] = True
+    issues = compare_record(guest, native)
+    assert {(f["code"], f["status"]) for f in issues} == {
+        ("LAYOUT_SIGNEDNESS", "mismatch"),
+        ("LAYOUT_PADDING", "unverified"),
+    }

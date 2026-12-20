@@ -274,7 +274,11 @@ def test_vendor_probe_cannot_bind_a_local_scalar_to_an_outer_name(tmp_path, oute
             "void *p) { " + inner + " return (State)*(" + typename + " *)p; }",
         )
     )
-    report = invoke(tmp_path, "lint")
+    assert invoke(tmp_path, "lint")["exit_code"] == 0
+    interface = invoke(tmp_path)
+    assert interface["exit_code"] == 2
+    assert [f["code"] for f in interface["findings"]] == ["MEMORY_ROLE"]
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["exit_code"] == 2, report
     assert any(
         f["code"] == "WRAPPER_EVIDENCE" and "scope" in f["message"] for f in report["findings"]

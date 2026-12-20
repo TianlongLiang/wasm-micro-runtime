@@ -147,7 +147,7 @@ typeFact(ASTContext &ctx, QualType q, unsigned depth)
 }
 
 llvm::json::Object
-recordFact(ASTContext &ctx, const RecordDecl *r)
+recordFact(ASTContext &ctx, const RecordDecl *r, bool implementation)
 {
     auto *def = r->getDefinition();
     if (def)
@@ -186,9 +186,10 @@ recordFact(ASTContext &ctx, const RecordDecl *r)
                     { "name", f->getNameAsString() },
                     { "offset", (int64_t)(bits / ctx.getCharWidth()) },
                     { "type", typeFact(ctx, f->getType()) },
-                    { "referenced", f->isReferenced() },
                     { "location", location(ctx, f->getLocation()) }
                 };
+                if (implementation)
+                    item["referenced"] = f->isReferenced();
                 if (!groups.empty()) {
                     item["anonymous_union_group"] =
                         (int64_t)groups.front().first;

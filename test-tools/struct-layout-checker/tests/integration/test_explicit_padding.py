@@ -8,7 +8,9 @@ from ..paths import ROOT
 from .cli_helpers import build_api, build_guest, invoke
 
 
-def check_structs(tmp_path, compiler, guest_fields, native_fields, use="p->kind"):
+def check_structs(
+    tmp_path, compiler, guest_fields, native_fields, use="p->kind", implementation=True
+):
     guest = f"""
 typedef struct {{ {guest_fields} }} Header;
 typedef struct {{ unsigned seq; Header header; }} Packet;
@@ -25,7 +27,8 @@ int wrap(wasm_exec_env_t env, const Packet *packet) {{
 }}
 """
     build_api(tmp_path, guest, native, "(*)i", compiler=compiler)
-    return invoke(tmp_path)
+    options = ["--implementation"] if implementation else []
+    return invoke(tmp_path, "check", *options)
 
 
 COMPACT = "unsigned char kind; unsigned count; unsigned char flags;"
@@ -98,13 +101,14 @@ int get_tag(const Header *p) {{ return p->{member}; }}
         wrapper, file="service.c", arguments=["gcc", "-c", "service.c", "-o", "service.o"]
     )
     db.write_text(json.dumps([wrapper, helper]))
-    report = invoke(tmp_path)
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["exit_code"] == (0 if member == "kind" else 1), report["findings"]
     if member != "kind":
         assert any(f["code"] == "LAYOUT_FIELD" for f in report["findings"])
 
 
-def test_wasi_address_hints_padding_keeps_enum_uncertainty(linux_build, tmp_path):
+@pytest.mark.parametrize("implementation", [False, True])
+def test_wasi_address_hints_padding_keeps_enum_uncertainty(linux_build, tmp_path, implementation):
     source = tmp_path / "lookup.c"
     source.write_text("""
 #include <sys/types.h>
@@ -120,8 +124,29 @@ int run(void) {
 """)
     include = ROOT / "core/iwasm/libraries/lib-socket/inc"
     build_guest(source, tmp_path, "wasm32-wasi", "-O1", "-I" + str(include))
-    report = invoke(tmp_path, native_db=linux_build, guest_db=tmp_path / "guest_commands.json")
+    options = ["--implementation"] if implementation else []
+    report = invoke(
+        tmp_path,
+        "check",
+        *options,
+        native_db=linux_build,
+        guest_db=tmp_path / "guest_commands.json",
+    )
     assert report["exit_code"] == 2, report["findings"]
     assert {i["field"] for i in report["imports"]} == {"sock_addr_resolve"}
-    assert {f["code"] for f in report["findings"]} == {"LAYOUT_PRIVATE_TYPE"}
+    assert {f["code"] for f in report["findings"]} == (
+        {"LAYOUT_PRIVATE_TYPE"} if implementation else {"LAYOUT_PRIVATE_TYPE", "LAYOUT_PADDING"}
+    )
     assert any(f["path"] == "param[2].type" for f in report["findings"])
+
+
+@pytest.mark.parametrize("name", ["_pad0", "reserved", "payload"])
+@pytest.mark.parametrize("use", ["p->kind", "p->FIELD[0]"])
+def test_default_padding_verdict_uses_only_declarations(tmp_path, name, use):
+    native = PADDED.replace("_pad0", name)
+    report = check_structs(
+        tmp_path, "gcc", COMPACT, native, use.replace("FIELD", name), implementation=False
+    )
+    assert report["exit_code"] == 2, report["findings"]
+    assert report["imports"][0]["status"] == "unverified"
+    assert {f["code"] for f in report["findings"]} == {"LAYOUT_PADDING"}

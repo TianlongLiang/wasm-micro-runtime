@@ -18,13 +18,23 @@ def extractor():
     return str(Path(program).resolve())
 
 
-def extract(mode, path, flags=None, cwd=None):
+def extract(mode, path, flags=None, cwd=None, *, implementation=False):
     program = extractor()
     record_extractor(program)
+    if not implementation and mode in ("native", "guest"):
+        mode += "-declarations"
     args = [program, mode, str(Path(path).resolve())]
     if flags is not None:
         args += ["--", *flags]
-    result = json.loads(run(args, cwd))
+    try:
+        result = json.loads(run(args, cwd))
+    except ValueError as exc:
+        if mode.endswith("-declarations") and "unknown mode" in str(exc):
+            raise ValueError("Rebuild wamr-api-extract for declaration-only analysis") from exc
+        raise
     if not isinstance(result, dict) or result.get("version") != 1:
         raise ValueError("incompatible extractor version")
+    if mode != "wasm":
+        if result.get("implementation_analysis") is not implementation:
+            raise ValueError("Rebuild wamr-api-extract for the requested analysis scope")
     return result

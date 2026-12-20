@@ -77,6 +77,7 @@ def check_combined(tmp_path, guest, native, *maps):
     report = run_cli(
         tmp_path,
         "check",
+        "--implementation",
         "--native-db",
         native,
         *maps,
@@ -212,7 +213,17 @@ exec clang -m32 -fshort-enums -D__CCAC__=1 -D__LITTLE_ENDIAN__=1 "$@"
     lint = run_cli(tmp_path, "lint", "--native-db", native)
     assert lint["exit_code"] == 0, lint
     assert lint["coverage"]["providers"] == 17, lint
-    report = run_cli(tmp_path, "check", "--native-db", native, "--guest-db", guest, "--wasm", wasm)
+    report = run_cli(
+        tmp_path,
+        "check",
+        "--implementation",
+        "--native-db",
+        native,
+        "--guest-db",
+        guest,
+        "--wasm",
+        wasm,
+    )
     assert report["exit_code"] == 1, report
     assert report["coverage"]["providers"] == 17, report
     imports = {item["field"]: item for item in report["imports"]}

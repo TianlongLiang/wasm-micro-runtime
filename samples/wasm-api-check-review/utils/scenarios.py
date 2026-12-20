@@ -687,8 +687,8 @@ def run_scenarios(build, guest_compiler, native_compiler, ccac=None, followup=Fa
             if app not in guests:
                 guests[app] = guest_db(build / ("guest-" + app), guest_compiler, app)
             guest, wasm = guests[app]
-            reports[name] = _checker(["check", "--native-db", database, "--guest-db", guest,
-                                      "--wasm", wasm, *options])
+            reports[name] = _checker(["check", "--implementation", "--native-db", database,
+                                      "--guest-db", guest, "--wasm", wasm, *options])
         written[name] = sorted(p.name for p in set(database.iterdir()) - existing)
     results = []
     # Wrong verdicts first, then coverage, replay and the gate options. Controls keep

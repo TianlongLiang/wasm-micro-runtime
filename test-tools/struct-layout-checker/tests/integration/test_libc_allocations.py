@@ -6,7 +6,8 @@ from ..ast_helpers import extract
 from .cli_helpers import build_guest, invoke
 
 
-def test_wasi_libc_allocations_against_linux_runtime(linux_build, tmp_path):
+@pytest.mark.parametrize("implementation", [False, True])
+def test_wasi_libc_allocations_against_linux_runtime(linux_build, tmp_path, implementation):
     guest = tmp_path / "guest.c"
     guest.write_text("""
 #include <stdlib.h>
@@ -18,9 +19,20 @@ __attribute__((export_name("run"))) void run(void) {
 }
 """)
     build_guest(guest, tmp_path, "wasm32-wasi", "-O1", "-fno-builtin")
-    report = invoke(tmp_path, native_db=linux_build, guest_db=tmp_path / "guest_commands.json")
-    assert report["exit_code"] == 0, report["findings"]
+    options = ["--implementation"] if implementation else []
+    report = invoke(
+        tmp_path,
+        "check",
+        *options,
+        native_db=linux_build,
+        guest_db=tmp_path / "guest_commands.json",
+    )
+    assert report["exit_code"] == (0 if implementation else 2), report["findings"]
     assert {i["field"] for i in report["imports"]} == {"malloc", "calloc", "free"}
+
+    if not implementation:
+        assert all(i["status"] == "unverified" for i in report["imports"]), report
+        assert all(f["code"] == "MEMORY_ROLE" for f in report["findings"])
 
 
 @pytest.mark.parametrize("intermediate", ["float", "unsigned _BitInt(17)", "unsigned short"])
@@ -105,7 +117,8 @@ unsigned allocate(void *env, unsigned size) {
     assert {"kind": "result_offset"} not in fn["memory_evidence"]
 
 
-def test_optimizer_introduced_calloc_uses_builtin_header(linux_build, tmp_path):
+@pytest.mark.parametrize("implementation", [False, True])
+def test_optimizer_introduced_calloc_uses_builtin_header(linux_build, tmp_path, implementation):
     guest = tmp_path / "guest.c"
     guest.write_text("""
 #include <stdlib.h>
@@ -117,9 +130,16 @@ void *run(size_t n) {
 }
 """)
     build_guest(guest, tmp_path, "wasm32-wasi", "-O2", "-flto")
-    result = invoke(tmp_path, native_db=linux_build, guest_db=tmp_path / "guest_commands.json")
+    options = ["--implementation"] if implementation else []
+    result = invoke(
+        tmp_path,
+        "check",
+        *options,
+        native_db=linux_build,
+        guest_db=tmp_path / "guest_commands.json",
+    )
     assert [i["field"] for i in result["imports"]] == ["calloc"]
-    assert result["exit_code"] == 0, result["findings"]
+    assert result["exit_code"] == (0 if implementation else 2), result["findings"]
 
 
 def test_unused_system_declaration_requires_builtin_provider(tmp_path):
@@ -135,7 +155,8 @@ def test_unused_system_declaration_requires_builtin_provider(tmp_path):
     assert not find_candidates(dict(imp, module="sensor"), [unit], builtin)
 
 
-def test_wasi_libc_byte_copy_against_linux_runtime(linux_build, tmp_path):
+@pytest.mark.parametrize("implementation", [False, True])
+def test_wasi_libc_byte_copy_against_linux_runtime(linux_build, tmp_path, implementation):
     guest = tmp_path / "guest.c"
     guest.write_text("""
 #include <string.h>
@@ -147,7 +168,16 @@ __attribute__((export_name("run"))) int run(void) {
 }
 """)
     build_guest(guest, tmp_path, "wasm32-wasi", "-O0", "-fno-builtin")
-    report = invoke(tmp_path, native_db=linux_build, guest_db=tmp_path / "guest_commands.json")
-    assert report["exit_code"] == 0, report["findings"]
+    options = ["--implementation"] if implementation else []
+    report = invoke(
+        tmp_path,
+        "check",
+        *options,
+        native_db=linux_build,
+        guest_db=tmp_path / "guest_commands.json",
+    )
+    assert report["exit_code"] == (0 if implementation else 2), report["findings"]
     assert {i["field"] for i in report["imports"]} == {"memcpy"}
-    assert all(i["status"] == "verified" for i in report["imports"])
+    assert all(
+        i["status"] == ("verified" if implementation else "unverified") for i in report["imports"]
+    )

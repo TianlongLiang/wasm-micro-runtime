@@ -160,7 +160,7 @@ def test_empty_vendor_version_still_allows_selected_discovery(tmp_path, monkeypa
             ]
         )
     )
-    monkeypatch.setattr(discovery.ccac, "discover", lambda cmd: {"target": "arc-ccac"})
+    monkeypatch.setattr(discovery.ccac, "discover", lambda cmd, **kwargs: {"target": "arc-ccac"})
     with identity_scope():
         (unit,) = read_units(db, "native")
         assert unit["target"] == "arc-ccac"

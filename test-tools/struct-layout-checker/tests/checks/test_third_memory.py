@@ -272,7 +272,7 @@ void setup(void){wasm_runtime_register_natives("port", symbols, 1);}
 """,
         flags=("-DVALUE=unsigned", "-DERASED=" + erased),
     )
-    rows, errors = providers([caller, helper])
+    rows, errors = providers([caller, helper], implementation=True)
     assert not errors
     uses = rows[0]["function"]["memory_evidence"]
     assert any(use["kind"] == "typed_reinterpretation" for use in uses) == (width != "unsigned")
@@ -299,7 +299,7 @@ int wrap(wasm_exec_env_t e, const void *buf, unsigned n) {
 }
 """
     build_api(tmp_path, guest, native, "(*~)i")
-    result = invoke(tmp_path)
+    result = invoke(tmp_path, "check", "--implementation")
     assert result["exit_code"] == expected, result
 
 
@@ -325,7 +325,7 @@ int wrap(wasm_exec_env_t e, const void *buf, unsigned n) {
 }
 """
     build_api(tmp_path, guest, native, "(*~)i")
-    report = invoke(tmp_path)
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["imports"][0]["status"] == expected, report
 
 

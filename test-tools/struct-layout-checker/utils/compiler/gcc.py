@@ -65,7 +65,7 @@ def prepare_for_clang(defines, preprocessed):
     return _for_clang(preprocessed)
 
 
-def discover(compiler, source, flags, cwd):
+def discover(compiler, source, flags, cwd, *, implementation=False):
     """Use GCC for preprocessing and Clang only to discover semantic candidates.
 
     Layout facts returned here remain candidates for the actual compiler's
@@ -93,4 +93,11 @@ def discover(compiler, source, flags, cwd):
         "-fno-ms-extensions",
     )
     replay = [f for f in flags if f.startswith(abi_flags) and f != "-mindirect-branch-register"]
-    return parse(source, preprocessed, defines, ["--target=" + target, *replay], cwd)
+    return parse(
+        source,
+        preprocessed,
+        defines,
+        ["--target=" + target, *replay],
+        cwd,
+        implementation=implementation,
+    )

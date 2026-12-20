@@ -2655,7 +2655,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
         }
         return true;
     }
-    void finish(unsigned defaultRegParm)
+    void finish(unsigned defaultRegParm, bool implementation)
     {
         llvm::json::Array fs, rs;
         for (auto [name, f] : funcs) {
@@ -2689,7 +2689,8 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
                 fact["registration_forwarder"] = forwarders[name];
             if (forwarderTargets.count(name))
                 fact["registration_forwarder_target"] = forwarderTargets[name];
-            fact["memory_evidence"] = memoryFacts(ctx, f);
+            if (implementation)
+                fact["memory_evidence"] = memoryFacts(ctx, f);
             fs.push_back(std::move(fact));
         }
         std::vector<const RecordDecl *> sorted(records.begin(), records.end());
@@ -2697,7 +2698,7 @@ class FactsVisitor : public EvaluatedVisitor<FactsVisitor>
             return recordId(ctx, a) < recordId(ctx, b);
         });
         for (auto *r : sorted)
-            rs.push_back(recordFact(ctx, r));
+            rs.push_back(recordFact(ctx, r, implementation));
         out["target"] = ctx.getTargetInfo().getTriple().str();
         out["endian"] = ctx.getTargetInfo().isBigEndian() ? "big" : "little";
         llvm::json::Array dynamic;
@@ -2741,6 +2742,7 @@ class Consumer : public ASTConsumer
     llvm::json::Object &out;
     Preprocessor &preprocessor;
     unsigned defaultRegParm;
+    bool implementation;
 
     std::optional<bool> macroBoolean(IdentifierInfo *identifier,
                                      unsigned depth = 0)
@@ -2777,10 +2779,12 @@ class Consumer : public ASTConsumer
     }
 
   public:
-    explicit Consumer(llvm::json::Object &o, CompilerInstance &compiler)
+    explicit Consumer(llvm::json::Object &o, CompilerInstance &compiler,
+                      bool implementation)
       : out(o)
       , preprocessor(compiler.getPreprocessor())
       , defaultRegParm(compiler.getCodeGenOpts().NumRegisterParameters)
+      , implementation(implementation)
     {
     }
     void HandleTranslationUnit(ASTContext &ctx) override
@@ -2797,7 +2801,7 @@ class Consumer : public ASTConsumer
             visitor.prepareStorage(ctx.getTranslationUnitDecl());
         visitor.TraverseDecl(ctx.getTranslationUnitDecl());
         if (!ctx.getDiagnostics().hasErrorOccurred()) {
-            visitor.finish(defaultRegParm);
+            visitor.finish(defaultRegParm, implementation);
             llvm::json::Object features;
             for (auto name :
                  { "WASM_ENABLE_REF_TYPES", "WASM_ENABLE_GC",
@@ -2819,35 +2823,39 @@ class Consumer : public ASTConsumer
 class Action : public ASTFrontendAction
 {
     llvm::json::Object &out;
+    bool implementation;
 
   public:
-    explicit Action(llvm::json::Object &o)
+    explicit Action(llvm::json::Object &o, bool implementation)
       : out(o)
+      , implementation(implementation)
     {
     }
     std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &compiler,
                                                    llvm::StringRef) override
     {
-        return std::make_unique<Consumer>(out, compiler);
+        return std::make_unique<Consumer>(out, compiler, implementation);
     }
 };
 class Factory : public tooling::FrontendActionFactory
 {
     llvm::json::Object &out;
+    bool implementation;
 
   public:
-    explicit Factory(llvm::json::Object &o)
+    explicit Factory(llvm::json::Object &o, bool implementation)
       : out(o)
+      , implementation(implementation)
     {
     }
     std::unique_ptr<FrontendAction> create() override
     {
-        return std::make_unique<Action>(out);
+        return std::make_unique<Action>(out, implementation);
     }
 };
 }
 std::unique_ptr<clang::tooling::FrontendActionFactory>
-makeFactAction(llvm::json::Object &out)
+makeFactAction(llvm::json::Object &out, bool implementation)
 {
-    return std::make_unique<wamr::Factory>(out);
+    return std::make_unique<wamr::Factory>(out, implementation);
 }

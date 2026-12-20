@@ -62,11 +62,11 @@ def preprocess(compiler, source, flags, cwd):
     return defines, preprocessed
 
 
-def parse(source, text, defines, flags, cwd, *, mode="native"):
+def parse(source, text, defines, flags, cwd, *, mode="native", implementation=False):
     with tempfile.TemporaryDirectory(prefix=f"wamr-{mode}-") as temporary:
         path = Path(temporary) / f"{mode}.i"
         path.write_text(text)
-        unit = extract(mode, path, [*flags, "-x", "cpp-output"], cwd)
+        unit = extract(mode, path, [*flags, "-x", "cpp-output"], cwd, implementation=implementation)
     unit["source"] = str((Path(cwd) / source).resolve())
     unit["feature_macros"] = _features(defines)
     return unit

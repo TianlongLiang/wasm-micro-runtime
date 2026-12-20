@@ -16,7 +16,7 @@ void _nop(void);
 """
 
 
-def discover(command):
+def discover(command, *, implementation=False):
     # Both -dM and -E must produce compiler input without the driver banner.
     # Also cover drivers identified by their version rather than their name.
     command.flags = ccac_flags(command.flags, getattr(command, "replay_keep", ()))
@@ -64,7 +64,14 @@ def discover(command):
             )
         )
     )
-    unit = parse(command.source, _INTRINSICS + text, defines, flags, command.cwd)
+    unit = parse(
+        command.source,
+        _INTRINSICS + text,
+        defines,
+        flags,
+        command.cwd,
+        implementation=implementation,
+    )
     unit["target"] = "arc-ccac"
     for fact in unit["registration_calls"] + unit["getters"]:
         if fact.get("count_needs_layout"):

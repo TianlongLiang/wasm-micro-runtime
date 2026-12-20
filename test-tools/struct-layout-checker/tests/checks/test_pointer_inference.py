@@ -81,7 +81,7 @@ def test_one_record_cast_supplies_native_record(tmp_path, body):
     evidence = [e for e in fn["memory_evidence"] if e.get("kind") == "record_cast"]
     assert len(evidence) == 1
     assert evidence[0]["native_type"]["kind"] == "record"
-    assert evidence[0]["native_type"]["record"] in roots(fn, native=True)
+    assert evidence[0]["native_type"]["record"] in roots(fn, native=True, implementation=True)
 
 
 @pytest.mark.parametrize(
@@ -153,7 +153,7 @@ void install(void) {wasm_runtime_register_natives("env",symbols,1);}
 """
     )
     facts = extract(tmp_path, source)
-    rows, issues = providers([facts])
+    rows, issues = providers([facts], implementation=True)
     assert not issues
     assert not any(e.get("kind") == "record_cast" for e in rows[0]["function"]["memory_evidence"])
     facts = extract(
@@ -164,7 +164,7 @@ extern int wasm_runtime_validate_native_addr(void *,void *,unsigned);
 int check(void *env,void *p,unsigned n) {return wasm_runtime_validate_native_addr(env,p,n);}
 """,
     )
-    rows, issues = providers([facts])
+    rows, issues = providers([facts], implementation=True)
     assert not issues
     assert any(e.get("kind") == "record_cast" for e in rows[0]["function"]["memory_evidence"])
 
@@ -234,7 +234,7 @@ static NativeSymbol symbols[]={{"api",wrapper,"(*~)i",0}};
 void install(void) {wasm_runtime_register_natives("env",symbols,1);}
 """
     )
-    rows, issues = providers([extract(tmp_path, source.replace("READ", read))])
+    rows, issues = providers([extract(tmp_path, source.replace("READ", read))], implementation=True)
     assert not issues
     assert not any(e.get("kind") == "record_cast" for e in rows[0]["function"]["memory_evidence"])
 

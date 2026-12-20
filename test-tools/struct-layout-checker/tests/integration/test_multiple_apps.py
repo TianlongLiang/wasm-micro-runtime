@@ -2,10 +2,12 @@
 
 import json
 
+import pytest
+
 from .cli_helpers import build_guest, build_sample, run_cli
 
 
-def _multi_app(tmp_path, *, bad_wasm=False, waivers=False):
+def _multi_app(tmp_path, *, bad_wasm=False, waivers=False, implementation=False):
     build_sample(tmp_path)
     guest_db = tmp_path / "guest_commands.json"
     entries = json.loads(guest_db.read_text())
@@ -51,13 +53,18 @@ def _multi_app(tmp_path, *, bad_wasm=False, waivers=False):
             )
         )
         args.extend(["--waivers", "waivers.json"])
+    if implementation:
+        args.append("--implementation")
     report = run_cli(tmp_path, "check", *args)
+    assert report["scope"] == ("implementation" if implementation else "interface")
+    assert all(m["scope"] == report["scope"] for m in report["modules"])
     assert report["exit_code"] == 1
     return report
 
 
-def test_multiple_apps_share_one_native_pass(tmp_path):
-    report = _multi_app(tmp_path)
+@pytest.mark.parametrize("implementation", [True, False])
+def test_multiple_apps_share_one_native_pass(tmp_path, implementation):
+    report = _multi_app(tmp_path, implementation=implementation)
     assert report["imports"] == []
     assert report["waived"] == []
     assert all(r["waived"] == [] for r in report["modules"])

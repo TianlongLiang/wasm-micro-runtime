@@ -19,7 +19,7 @@ int wrap(wasm_exec_env_t env,const void *p,unsigned n) {{
 }}
 """
     build_api(tmp_path, guest, native, signature)
-    return invoke(tmp_path)
+    return invoke(tmp_path, "check", "--implementation")
 
 
 @pytest.mark.parametrize(
@@ -65,7 +65,7 @@ int wrap(wasm_exec_env_t e,const void *p,unsigned n,void *other,unsigned other_n
 }}
 """
     build_api(tmp_path, guest, native, "(*~*~)i")
-    assert invoke(tmp_path)["imports"][0]["status"] == "unverified"
+    assert invoke(tmp_path, "check", "--implementation")["imports"][0]["status"] == "unverified"
 
 
 def test_byte_pair_copy_with_oversized_array_extent_stays_unverified(tmp_path):
@@ -93,7 +93,7 @@ typedef struct {{unsigned tag,value,extra;}} Other;
 int wrap(wasm_exec_env_t e,const void *p,unsigned n){{Other value;{guard}__builtin_memcpy(&value,p,n);return 0;}}
 """
     build_api(tmp_path, guest, native, "(*~)i")
-    report = invoke(tmp_path)
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["imports"][0]["status"] == expected, report
 
 
@@ -118,7 +118,7 @@ int wrap(wasm_exec_env_t e,const void *p,unsigned n){
 }
 """
     build_api(tmp_path, guest, native, "(*~)i")
-    report = invoke(tmp_path)
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["imports"][0]["status"] == "unverified", report
 
 
@@ -141,5 +141,5 @@ copy:
 }
 """
     build_api(tmp_path, guest, native, "(*~)i")
-    report = invoke(tmp_path)
+    report = invoke(tmp_path, "check", "--implementation")
     assert report["imports"][0]["status"] == "unverified", report

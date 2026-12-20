@@ -6,6 +6,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from ..paths import FIXTURES, ROOT
 from .cli_helpers import build_guest, invoke
 
@@ -13,13 +15,23 @@ GUEST = FIXTURES / "linux_guest.c"
 INCLUDE = "-I" + str(ROOT / "core/iwasm/libraries/lib-socket/inc")
 
 
-def test_linux_linked_c_imports(linux_build):
+@pytest.mark.parametrize("implementation", [False, True])
+def test_linux_linked_c_imports(linux_build, implementation):
     build_guest(GUEST, linux_build, "wasm32-wasi", "-O1", INCLUDE)
-    result = invoke(linux_build)
-    assert result["exit_code"] == 0, result["findings"]
+    options = ["--implementation"] if implementation else []
+    result = invoke(linux_build, "check", *options)
+    assert result["scope"] == ("implementation" if implementation else "interface")
+    assert result["exit_code"] == (0 if implementation else 2), result["findings"]
     assert result["coverage"]["providers"] == 262
-    assert result["coverage"]["imports"] == result["coverage"]["verified"] == 6
-    assert result["coverage"]["records_checked"] == 1
+    assert result["coverage"]["imports"] == 6
+    assert result["coverage"]["verified"] == (6 if implementation else 5)
+    assert result["coverage"]["records_checked"] == int(implementation)
+    fd_read = next(i for i in result["imports"] if i["field"] == "fd_read")
+    assert fd_read["status"] == ("verified" if implementation else "unverified")
+    if not implementation:
+        assert any(
+            f["field"] == "fd_read" and f["code"] == "LAYOUT_POINTER" for f in result["findings"]
+        )
     assert sorted(i["module"] + "." + i["field"] for i in result["imports"]) == [
         "env.clock",
         "env.pthread_self",
@@ -51,11 +63,26 @@ def test_linux_lint_from_another_wamr_tree(linux_build, tmp_path):
     assert report["coverage"]["providers"] == 262
 
 
-def test_linux_socket_getters_match_wasi_output_width(linux_build, tmp_path):
+@pytest.mark.parametrize("implementation", [False, True])
+def test_linux_socket_getters_match_wasi_output_width(linux_build, tmp_path, implementation):
     build_guest(GUEST, tmp_path, "wasm32-wasi", "-O1", INCLUDE, "-DTEST_SOCKET_BUFFER_SIZE")
-    report = invoke(tmp_path, native_db=linux_build, guest_db=tmp_path / "guest_commands.json")
-    assert report["exit_code"] == 0, report["findings"]
-    assert report["coverage"]["imports"] == report["coverage"]["verified"] == 8
+    options = ["--implementation"] if implementation else []
+    report = invoke(
+        tmp_path,
+        "check",
+        *options,
+        native_db=linux_build,
+        guest_db=tmp_path / "guest_commands.json"
+    )
+    assert report["exit_code"] == (0 if implementation else 2), report["findings"]
+    assert report["coverage"]["imports"] == 8
+    assert report["coverage"]["verified"] == (8 if implementation else 7)
+    getters = [
+        i
+        for i in report["imports"]
+        if i["field"] in {"sock_get_recv_buf_size", "sock_get_send_buf_size"}
+    ]
+    assert len(getters) == 2 and all(i["status"] == "verified" for i in getters)
     assert {item["field"] for item in report["imports"] if "get_" in item["field"]} == {
         "sock_get_recv_buf_size",
         "sock_get_send_buf_size",
@@ -63,7 +90,8 @@ def test_linux_socket_getters_match_wasi_output_width(linux_build, tmp_path):
     }
 
 
-def test_linux_socket_wrong_guest_output_width_is_a_mismatch(linux_build, tmp_path):
+@pytest.mark.parametrize("implementation", [False, True])
+def test_linux_socket_wrong_guest_output_width_is_a_mismatch(linux_build, tmp_path, implementation):
     source = tmp_path / "guest.c"
     source.write_text("""
 #include <stdint.h>
@@ -73,7 +101,14 @@ extern int getter(int fd, uint64_t *out);
 int run(void) { uint64_t size = 0; return getter(0, &size); }
 """)
     build_guest(source, tmp_path, "wasm32-wasi", "-O1")
-    report = invoke(tmp_path, native_db=linux_build, guest_db=tmp_path / "guest_commands.json")
+    options = ["--implementation"] if implementation else []
+    report = invoke(
+        tmp_path,
+        "check",
+        *options,
+        native_db=linux_build,
+        guest_db=tmp_path / "guest_commands.json"
+    )
     assert report["exit_code"] == 1, report["findings"]
     assert any(
         f["field"] == "sock_get_recv_buf_size"

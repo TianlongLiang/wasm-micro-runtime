@@ -191,7 +191,7 @@ int wrapper(void *env,Data *p) {{ return {wrapper_call}; }}
 static NativeSymbol symbols[] = {{ {{"api",wrapper,"(*)i",0}} }};
 void install(void) {{ wasm_runtime_register_natives("env",symbols,1); }}
 """
-    rows, issues = providers([extract(a, caller), extract(b, BODY + helper)])
+    rows, issues = providers([extract(a, caller), extract(b, BODY + helper)], implementation=True)
     assert not issues
     evidence = rows[0]["function"]["memory_evidence"]
     assert any(e["kind"] == "typed_reinterpretation" for e in evidence) == unsafe
@@ -221,7 +221,7 @@ int consume(__UINTPTR_TYPE__ a,__UINTPTR_TYPE__ b) { return ((Data *)a)->value; 
     selected = [extract(a, caller), extract(b, relay)]
     if visible:
         selected.append(extract(c, consumer))
-    rows, issues = providers(selected)
+    rows, issues = providers(selected, implementation=True)
     assert not issues
     marked = {
         e["param"]
@@ -269,7 +269,7 @@ int wrap(void *env,Data *p) {{ return consume((__UINTPTR_TYPE__)p); }}
 
 def test_logging_does_not_override_offset_translation(tmp_path):
     from utils.checks.bindings import providers
-    from utils.checks.contracts import check_memory
+    from utils.checks.implementation import check_memory
     from ..ast_helpers import NATIVE_SYMBOLS
     from .helpers import pointer
 
@@ -286,7 +286,7 @@ static NativeSymbol table[]={{"api",wrap,"(i)i",0}};
 void install(void) { wasm_runtime_register_natives("env",table,1); }
 """,
     )
-    (row,), errors = providers([facts])
+    (row,), errors = providers([facts], implementation=True)
     assert not errors
     target = next(
         e["native_type"] for e in row["function"]["memory_evidence"] if e["kind"] == "offset"

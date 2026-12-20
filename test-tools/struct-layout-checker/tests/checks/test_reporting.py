@@ -6,6 +6,7 @@ from argparse import Namespace
 import pytest
 
 from utils import audit
+from utils.checks.implementation import check_memory
 from utils.compiler.process import timeout
 from utils.reporting.findings import finding, summarize
 from utils.reporting.render import render
@@ -41,7 +42,7 @@ def test_unused_pointer_note_survives_json_and_text_report(monkeypatch, capsys):
     }
     guest = {"params": [{"kind": "pointer", "pointee": {"kind": "record", "record": "missing"}}]}
     imp = {"module": "port", "field": "read", "status": "verified"}
-    assert audit._check_import(imp, row, (guest, {}), True) == []
+    assert audit._check_import(imp, row, (guest, {}), True, memory_check=check_memory) == []
     assert "does not access" in imp["notes"][0]["message"]
     report = summarize([], {}, imports=[imp])
     render(report, "json")

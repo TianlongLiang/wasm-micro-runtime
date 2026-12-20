@@ -7,6 +7,10 @@ def render(report, output):
     if output == "json":
         print(json.dumps(report, indent=2))
         return
+    if report.get("scope") == "interface":
+        print("SCOPE Declared interface only. Native wrapper bodies unchecked.")
+    elif report.get("scope") == "implementation":
+        print("SCOPE Implementation-aware check. Includes inferred native memory uses.")
     for side, drivers in report.get("compilers", {}).items():
         for driver in drivers:
             name = driver["executable"]

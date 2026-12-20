@@ -226,19 +226,18 @@ def _implicit_gaps(record):
     return gaps
 
 
-def _data_fields(guest, native):
+def _data_fields(guest, native, *, implementation, report_gap):
     """Pair an unmatched padding declaration only with an actual hole."""
     gf, nf = guest["fields"], native["fields"]
     unmatched = {f["name"] for f in gf} ^ {f["name"] for f in nf}
-    candidates = {name for name in unmatched if PADDING_NAME.fullmatch(name)}
-    if not candidates or guest.get("size") != native.get("size"):
+    if not unmatched or guest.get("size") != native.get("size"):
         return gf, nf
     guest_gaps, native_gaps = _implicit_gaps(guest), _implicit_gaps(native)
     if guest_gaps is None or native_gaps is None:
         return gf, nf
 
-    def is_padding(field, gaps):
-        if field["name"] not in candidates or field.get("referenced") is not False:
+    def in_gap(field, gaps, side):
+        if field["name"] not in unmatched:
             return False
         typ, start = field["type"], field["offset"]
         if (start, start + typ["size"]) not in gaps:
@@ -247,11 +246,18 @@ def _data_fields(guest, native):
             if typ.get("count") != typ["size"]:
                 return False
             typ = typ.get("element", {})
-        return typ.get("kind") == "int" and typ.get("size") == 1
+        if typ.get("kind") != "int" or typ.get("size") != 1:
+            return False
+        if implementation:
+            return PADDING_NAME.fullmatch(field["name"]) and field.get("referenced") is False
+        # Matching the physical gap lets us pair subsequent members. The
+        # declarations alone cannot establish the purpose of the extra bytes.
+        report_gap(field, side)
+        return True
 
     return (
-        [f for f in gf if not is_padding(f, native_gaps)],
-        [f for f in nf if not is_padding(f, guest_gaps)],
+        [f for f in gf if not in_gap(f, native_gaps, "guest")],
+        [f for f in nf if not in_gap(f, guest_gaps, "native")],
     )
 
 
@@ -304,6 +310,7 @@ def compare_record(
     incomplete_offsets=(),
     checked=None,
     by_value_copy=False,
+    implementation=False,
 ):
     """Compare nested fields and count a complete comparison even if it differs."""
     findings = []
@@ -406,7 +413,11 @@ def compare_record(
                     "unverified",
                     "LAYOUT_POINTER",
                     path,
-                    message="Embedded guest address has no observed application-offset conversion",
+                    message=(
+                        "Embedded guest address has no observed application-offset conversion"
+                        if implementation
+                        else "The declarations cannot establish translation of this embedded guest address"
+                    ),
                 )
                 return
             if (
@@ -504,7 +515,11 @@ def compare_record(
                 "unverified",
                 "LAYOUT_POINTER",
                 path,
-                message="Embedded address has no observed application-offset conversion",
+                message=(
+                    "Embedded address has no observed application-offset conversion"
+                    if implementation
+                    else "Embedded pointer storage cannot establish address translation"
+                ),
             )
 
     def union_pairs(gfields, nfields, path):
@@ -612,7 +627,19 @@ def compare_record(
         if gfields is None or nfields is None:
             issue("unverified", "LAYOUT_EVIDENCE", path, gfields, nfields)
             return
-        gfields, nfields = _data_fields(g, n)
+
+        def report_gap(field, side):
+            start = field["offset"]
+            end = start + field["type"]["size"]
+            issue(
+                "unverified",
+                "LAYOUT_PADDING",
+                _child(path, field["name"]),
+                message=f"Only the {side} declares a member in the other struct's padding "
+                f"at bytes [{start}, {end})",
+            )
+
+        gfields, nfields = _data_fields(g, n, implementation=implementation, report_gap=report_gap)
         if len(gfields) != len(nfields):
             issue("mismatch", "LAYOUT_FIELD", path, len(gfields), len(nfields))
         aliases = {}

@@ -37,8 +37,11 @@ _EMPTY = {"findings": []}
 
 
 def _scope(report):
+    # Earlier check reports included wrapper-body analysis and omitted scope.
     scope = report.get("scope", "check")
-    if scope not in {"check", "lint", "layout"}:
+    if scope == "check":
+        return "implementation"
+    if scope not in {"interface", "implementation", "lint", "layout"}:
         raise ValueError("unsupported baseline scope")
     return scope
 

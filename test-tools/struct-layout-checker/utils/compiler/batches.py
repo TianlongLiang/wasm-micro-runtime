@@ -66,14 +66,14 @@ def native_sources(args):
     return selected
 
 
-def _root_groups(functions, headers=(), *, native=False):
+def _root_groups(functions, headers=(), *, native=False, implementation=False):
     """Batch distinct roots by translation unit, including opt-in header records."""
     groups = {}
     for fn, unit in functions:
         if fn:
             _, keys = groups.setdefault(unit["source"], (unit, set()))
-            keys.update(roots(fn, native=native))
-            if native:
+            keys.update(roots(fn, native=native, implementation=implementation))
+            if native and implementation:
                 for check in fn.get("_helper_layout_checks", []):
                     keys.add(check["caller_type"]["record"])
                     owner = check["unit"]
@@ -88,11 +88,14 @@ def _root_groups(functions, headers=(), *, native=False):
 class Measurements:
     """Per-invocation compiler results, separate from the original AST facts."""
 
-    def __init__(self, functions, headers=(), *, native=False):
+    def __init__(self, functions, headers=(), *, native=False, implementation=False):
         self._units = {}
         self._measured = set()
+        self._implementation = implementation
         functions = list(functions)
-        for unit, keys in _root_groups(functions, headers, native=native):
+        for unit, keys in _root_groups(
+            functions, headers, native=native, implementation=implementation
+        ):
             source = unit["source"]
             facts = _batch(unit, keys, unit["_command"])
             # Keep failed probes as well, including forward declarations
@@ -104,11 +107,11 @@ class Measurements:
                 (source, key) for key, r in facts.items() if "probe_error" not in r
             )
 
-        if native:
+        if native and implementation:
             self._check_helper_layouts(functions)
 
     def _check_helper_layouts(self, functions):
-        from ..checks.bindings import _changes_pointee
+        from ..checks.implementation_helpers import changes_pointee
 
         def pointee(scope, typ):
             record = next((r for r in scope["records"] if r["id"] == typ["record"]), {})
@@ -125,7 +128,7 @@ class Measurements:
                     (scope["source"], typ["record"]) in self._measured
                     for scope, typ in ((caller, declared), (helper, observed))
                 )
-                if not measured or _changes_pointee(
+                if not measured or changes_pointee(
                     caller, pointee(caller, declared), helper, pointee(helper, observed)
                 ):
                     marker = {"kind": "typed_reinterpretation", "param": check["param"]}
@@ -143,7 +146,9 @@ class Measurements:
         """Count only measured records reachable by this app's native wrappers."""
         functions = ((r["function"], r["unit"]) for r in rows if r and r["mode"] != "raw")
         reached = set()
-        for unit, pending in _root_groups(functions, native=True):
+        for unit, pending in _root_groups(
+            functions, native=True, implementation=self._implementation
+        ):
             source = unit["source"]
             records = {r["id"]: r for r in self.unit(unit)["records"]}
             while pending:

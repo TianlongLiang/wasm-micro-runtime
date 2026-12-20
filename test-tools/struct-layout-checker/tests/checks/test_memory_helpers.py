@@ -3,7 +3,7 @@
 import pytest
 
 from utils.checks.bindings import providers
-from utils.checks.contracts import check_memory
+from utils.checks.implementation import check_memory
 
 from ..ast_helpers import NATIVE_SYMBOLS, extract
 from .helpers import BODY, memory, pointer, scalar
@@ -47,7 +47,7 @@ def units(tmp_path, helper=HELPER):
 
 
 def test_cross_file_buffer_validator_supplies_memory_role(tmp_path):
-    rows, findings = providers(units(tmp_path))
+    rows, findings = providers(units(tmp_path), implementation=True)
     assert not findings
     (row,) = rows
     assert {"kind": "buffer", "param": 0, "length_param": 1, "units": "bytes"} in row["function"][
@@ -68,7 +68,7 @@ def test_cross_file_buffer_validator_supplies_memory_role(tmp_path):
     ],
 )
 def test_unresolved_or_transformed_helper_cannot_supply_role(tmp_path, helper):
-    (row,) = providers(units(tmp_path, helper))[0]
+    (row,) = providers(units(tmp_path, helper), implementation=True)[0]
     guest = {"params": [pointer({"kind": "void"}), scalar()]}
     assert check_memory(row, guest, row["unit"], {"records": []})[0]
 
@@ -78,7 +78,7 @@ def test_duplicate_external_helper_definitions_are_ambiguous(tmp_path):
     other = tmp_path / "other"
     other.mkdir()
     items.append(extract(other, HELPER))
-    (row,) = providers(items)[0]
+    (row,) = providers(items, implementation=True)[0]
     assert not any(e.get("kind") == "buffer" for e in row["function"]["memory_evidence"])
 
 
@@ -124,7 +124,7 @@ static int check(void *env, unsigned length, void *bytes) {
         helper
         + WRAPPER.replace(HEADER, "").replace("validate(env, data, n)", "check(env, n, data)"),
     )
-    (row,) = providers([facts])[0]
+    (row,) = providers([facts], implementation=True)[0]
     assert {"kind": "buffer", "param": 0, "length_param": 1, "units": "bytes"} in row["function"][
         "memory_evidence"
     ]
@@ -142,7 +142,7 @@ int validate(void *env, void *data, unsigned n) {
 }
 """
     )
-    (row,) = providers(units(tmp_path, helper))[0]
+    (row,) = providers(units(tmp_path, helper), implementation=True)[0]
     assert not any(e.get("kind") == "buffer" for e in row["function"]["memory_evidence"])
 
 
@@ -152,7 +152,7 @@ def test_changed_argument_cannot_reuse_original_parameter(tmp_path):
     path.mkdir()
     helper = tmp_path / "helper"
     helper.mkdir()
-    (row,) = providers([extract(path, wrapper), extract(helper, HELPER)])[0]
+    (row,) = providers([extract(path, wrapper), extract(helper, HELPER)], implementation=True)[0]
     assert not any(e.get("kind") == "buffer" for e in row["function"]["memory_evidence"])
 
 
@@ -169,7 +169,7 @@ def test_truncated_length_does_not_map_to_original_count(tmp_path, statement):
     path.mkdir()
     helper = tmp_path / "helper"
     helper.mkdir()
-    (row,) = providers([extract(path, wrapper), extract(helper, HELPER)])[0]
+    (row,) = providers([extract(path, wrapper), extract(helper, HELPER)], implementation=True)[0]
     assert not any(e.get("kind") == "buffer" for e in row["function"]["memory_evidence"])
 
 
@@ -218,7 +218,7 @@ void install(void) {wasm_runtime_register_natives("env",symbols,1);}
         unverified |= separate == "changed-layout"
     else:
         units = [extract(tmp_path, common + helper + wrapper)]
-    rows, issues = providers(units)
+    rows, issues = providers(units, implementation=True)
     assert not issues
     evidence = rows[0]["function"]["memory_evidence"]
     assert any(e.get("kind") == "typed_reinterpretation" for e in evidence) == unverified
@@ -236,7 +236,7 @@ static NativeSymbol table[] = {{"api", wrapper, "(*~)i", 0}};
 void install(void) { wasm_runtime_register_natives("env", table, 1); }
 """.replace("TYPE", declared)
     )
-    rows, errors = providers([extract(tmp_path, text)])
+    rows, errors = providers([extract(tmp_path, text)], implementation=True)
     assert not errors
     guest = {"params": [pointer(dict(scalar(), size=1, align=1)), scalar()]}
     findings, _ = memory(rows[0], guest, {}, {})
@@ -273,7 +273,7 @@ void install(void) {{ wasm_runtime_register_natives("env", table, 1); }}
         ]
     else:
         units = [extract(tmp_path, '#include "shared.h"\n' + helper + caller)]
-    rows, issues = providers(units)
+    rows, issues = providers(units, implementation=True)
     assert not issues
     observed = rows[0]["function"]["memory_evidence"]
     changed = [e["param"] for e in observed if e["kind"] == "typed_reinterpretation"]
@@ -297,7 +297,7 @@ static NativeSymbol table[] = {{"api", wrap, "(**i)i", 0}};
 void install(void) { wasm_runtime_register_natives("env", table, 1); }
 """.replace("READ_AS", read_as),
     )
-    rows, issues = providers([unit])
+    rows, issues = providers([unit], implementation=True)
     assert not issues
     observed = rows[0]["function"]["memory_evidence"]
     changed = sorted(e["param"] for e in observed if e["kind"] == "typed_reinterpretation")
@@ -343,7 +343,7 @@ void install(void) { wasm_runtime_register_natives("env", table, 1); }
             )
         )
         caller = extract(tmp_path, source, flags=("-DELEMENT=unsigned",))
-    rows, issues = providers([caller, reader])
+    rows, issues = providers([caller, reader], implementation=True)
     assert not issues
     observed = rows[0]["function"]["memory_evidence"]
     assert ({"kind": "typed_reinterpretation", "param": 0} in observed) == (element != "unsigned")
@@ -359,7 +359,7 @@ def test_validator_pointer_logging_keeps_only_value_uses(tmp_path, argument):
         + argument
         + ");",
     )
-    (row,) = providers(units(tmp_path, helper))[0]
+    (row,) = providers(units(tmp_path, helper), implementation=True)[0]
     buffers = [e for e in row["function"]["memory_evidence"] if e.get("kind") == "buffer"]
     assert buffers
     assert bool(buffers[0].get("pointee_uses")) == (argument == "*(unsigned *)data")
@@ -432,7 +432,7 @@ def test_unresolved_validator_names_helper_and_unsafe_reference(tmp_path):
         + "extern int wasm_runtime_register_natives(const char *, NativeSymbol *, unsigned);\n"
         + 'static NativeSymbol table[]={{"api",wrap,"(*)i",0}}; void install(void) { wasm_runtime_register_natives("env",table,1); }',
     )
-    rows, errors = providers([facts])
+    rows, errors = providers([facts], implementation=True)
     assert not errors
     record = next(r for r in facts["records"] if r["name"] == "Data")
     guest = {
@@ -482,7 +482,7 @@ def test_helper_record_checks_use_batched_build_compiler_layouts(
         ["-finvalid-measurement"] if layout == "probe-error" else [],
         subdir,
     )
-    rows, errors = providers([caller, helper])
+    rows, errors = providers([caller, helper], implementation=True)
     assert not errors
     function = rows[0]["function"]
     marker = {"kind": "typed_reinterpretation", "param": 0}
@@ -495,7 +495,9 @@ def test_helper_record_checks_use_batched_build_compiler_layouts(
         return original(unit, keys, command)
 
     monkeypatch.setattr(batches, "measure_records", count_batch)
-    measured = batches.Measurements([(function, caller), (function, caller)], native=True)
+    measured = batches.Measurements(
+        [(function, caller), (function, caller)], native=True, implementation=True
+    )
     assert (marker in function["memory_evidence"]) == (layout in ("different", "probe-error"))
     assert sorted(calls) == sorted([caller["source"], helper["source"]])
     assert next(r for r in caller["records"] if r["name"] == "Data")["size"] == (
@@ -524,7 +526,7 @@ def test_unresolved_record_fallback_is_compiler_measured(tmp_path, packed):
     facts["_command"] = Command(
         "gcc", tmp_path / "fixture.c", ["-fpack-struct=1"] if packed else [], tmp_path
     )
-    rows, errors = providers([facts])
+    rows, errors = providers([facts], implementation=True)
     assert not errors
     function = rows[0]["function"]
     assert any(
@@ -532,7 +534,7 @@ def test_unresolved_record_fallback_is_compiler_measured(tmp_path, packed):
         for e in function["memory_evidence"]
     )
     record = next(r for r in facts["records"] if r["name"] == "Data")
-    measured = Measurements([(function, facts)], native=True)
+    measured = Measurements([(function, facts)], native=True, implementation=True)
     assert measured.count == 1
     guest = {
         "params": [pointer({"kind": "record", "record": record["id"], "size": record["size"]})]

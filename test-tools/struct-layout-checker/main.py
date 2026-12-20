@@ -15,6 +15,12 @@ def main(argv=None):
     lint = commands.add_parser("lint", help="check native C wrappers against their registrations")
     check = commands.add_parser("check", help="check linked imports against guest and native C")
     check.add_argument(
+        "--implementation",
+        action="store_true",
+        help="run the separate implementation-aware check, including native wrapper uses "
+        "(default: declared interface only)",
+    )
+    check.add_argument(
         "--check-scalar-enums",
         action="store_true",
         help="also compare values when both sides declare an enum parameter or result",

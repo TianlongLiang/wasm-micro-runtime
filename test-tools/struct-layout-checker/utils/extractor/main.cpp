@@ -11,15 +11,17 @@
 #include "llvm/Support/raw_ostream.h"
 
 std::unique_ptr<clang::tooling::FrontendActionFactory>
-makeFactAction(llvm::json::Object &);
+makeFactAction(llvm::json::Object &, bool);
 llvm::json::Object readWasm(llvm::StringRef);
 
 int
 main(int argc, char **argv)
 {
     if (argc < 3) {
-        llvm::errs() << "usage: wamr-api-extract native|guest SOURCE -- "
-                        "FLAGS... or wasm FILE\n";
+        llvm::errs()
+            << "usage: wamr-api-extract "
+               "native|guest|native-declarations|guest-declarations SOURCE -- "
+               "FLAGS... or wasm FILE\n";
         return 2;
     }
     std::string mode = argv[1];
@@ -33,7 +35,9 @@ main(int argc, char **argv)
                                       llvm::json::Value(std::move(facts)));
         return 0;
     }
-    if (mode != "native" && mode != "guest") {
+    bool implementation = mode == "native" || mode == "guest";
+    if (mode != "native" && mode != "guest" && mode != "native-declarations"
+        && mode != "guest-declarations") {
         llvm::errs() << "unknown mode\n";
         return 2;
     }
@@ -53,12 +57,13 @@ main(int argc, char **argv)
     clang::tooling::FixedCompilationDatabase database(cwd.str(), flags);
     clang::tooling::ClangTool tool(database, { argv[2] });
     llvm::json::Object facts;
-    auto action = makeFactAction(facts);
+    auto action = makeFactAction(facts, implementation);
     int result = tool.run(action.get());
     if (result)
         return 2;
     facts["version"] = 1;
     facts["source"] = argv[2];
+    facts["implementation_analysis"] = implementation;
     llvm::outs() << llvm::formatv("{0:2}\n",
                                   llvm::json::Value(std::move(facts)));
     return 0;

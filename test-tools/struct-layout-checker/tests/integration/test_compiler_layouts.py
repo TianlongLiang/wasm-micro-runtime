@@ -368,7 +368,9 @@ struct Message {{ union {{ unsigned bits; unsigned {native_name}; }}; }};
 static int wrap(wasm_exec_env_t env, struct Message *p) {{ return !!{action}; }}
 """
     build_api(tmp_path, guest, wrapper, "(*)i")
-    report = invoke(tmp_path)
+    interface = invoke(tmp_path)
+    assert interface["exit_code"] == (2 if native_name == "addr" else 1)
+    report = invoke(tmp_path, "check", "--implementation")
     expected = 0 if translate else (2 if native_name == "addr" else 1)
     assert report["exit_code"] == expected, report
     if translate:

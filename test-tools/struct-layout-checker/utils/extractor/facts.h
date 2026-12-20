@@ -54,7 +54,8 @@ recordId(clang::ASTContext &, const clang::RecordDecl *);
 llvm::json::Object
 typeFact(clang::ASTContext &, clang::QualType, unsigned depth = 0);
 llvm::json::Object
-recordFact(clang::ASTContext &, const clang::RecordDecl *);
+recordFact(clang::ASTContext &, const clang::RecordDecl *,
+           bool implementation = true);
 llvm::json::Object
 functionFact(clang::ASTContext &, const clang::FunctionDecl *);
 std::optional<llvm::json::Object>
