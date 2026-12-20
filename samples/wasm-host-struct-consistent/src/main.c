@@ -12,8 +12,8 @@
 extern NativeSymbol *
 get_native_symbols(int *count);
 
-int
-main(int argc, char *argv[])
+static int
+run_module(const char *path)
 {
     static char runtime_heap[512 * 1024];
     RuntimeInitArgs init = { 0 };
@@ -25,11 +25,6 @@ main(int argc, char *argv[])
     uint32_t size, result[1] = { 0 };
     int count, status = EXIT_FAILURE;
 
-    if (argc != 3 || strcmp(argv[1], "-f")) {
-        printf("Usage: %s -f module.wasm\n", argv[0]);
-        return argc == 2 && !strcmp(argv[1], "-h") ? EXIT_SUCCESS
-                                                   : EXIT_FAILURE;
-    }
     init.mem_alloc_type = Alloc_With_Pool;
     init.mem_alloc_option.pool.heap_buf = runtime_heap;
     init.mem_alloc_option.pool.heap_size = sizeof(runtime_heap);
@@ -40,9 +35,9 @@ main(int argc, char *argv[])
         fprintf(stderr, "WAMR init failed\n");
         return EXIT_FAILURE;
     }
-    buffer = bh_read_file_to_buffer(argv[2], &size);
+    buffer = bh_read_file_to_buffer(path, &size);
     if (!buffer) {
-        fprintf(stderr, "Cannot read %s\n", argv[2]);
+        fprintf(stderr, "Cannot read %s\n", path);
         goto cleanup;
     }
     module = wasm_runtime_load((uint8_t *)buffer, size, error, sizeof(error));
@@ -81,4 +76,15 @@ cleanup:
         BH_FREE(buffer);
     wasm_runtime_destroy();
     return status;
+}
+
+int
+main(int argc, char *argv[])
+{
+    if (argc != 3 || strcmp(argv[1], "-f")) {
+        printf("Usage: %s -f module.wasm\n", argv[0]);
+        return argc == 2 && !strcmp(argv[1], "-h") ? EXIT_SUCCESS
+                                                   : EXIT_FAILURE;
+    }
+    return run_module(argv[2]);
 }

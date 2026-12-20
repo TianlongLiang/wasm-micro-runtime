@@ -50,7 +50,9 @@ cmake --build cmake_build/checker --target check_wamr_layout check_wamr_api
 
 The [build helper](utils/build.py) writes the host and guest compilation databases and `main.wasm` to `cmake_build/checker/`. It defaults to Clang. Use `python3 prepare_sample.py --cc gcc` to build the host with GCC. Both CMake targets accept the [shared `WAMR_API_ARGS` list](../../test-tools/struct-layout-checker/README.md#cmake-integration). Use `WAMR_API_CHECK_ARGS` for the API target alone and `WAMR_API_LAYOUT_ARGS` for the layout target alone.
 
-`check_wamr_layout` uses the two build compilers to measure shared records without running the guest or host. The checker discovers `sensor_report` and `device_report` from guest imports and probes them in [native_impl.c](src/native_impl.c). It skips the scalar-only `print_int` import. `check_wamr_api` also verifies registrations and wrappers for all three imports. Both checks pass on the default x86-64 build.
+`check_wamr_layout` uses the two build compilers to measure shared records without running the guest or host. The checker discovers `sensor_report` and `device_report` from guest imports and probes them in [native_impl.c](src/native_impl.c). It skips the scalar-only `print_int` import. `check_wamr_api` also verifies registrations and wrapper declarations for all three imports. Both checks pass on the default x86-64 build.
+
+In [main.c](src/main.c), `main` handles help and invalid arguments before calling `run_module`. This puts registration on every successful path through runtime setup. A successful help exit inside the setup function would leave the checker unable to establish registration.
 
 To see the effect of a one-byte native enum, run the checker directly.
 
