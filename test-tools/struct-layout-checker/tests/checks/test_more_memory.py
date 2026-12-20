@@ -53,9 +53,9 @@ def test_copy_direction_keeps_typed_accesses(tmp_path, direction, other):
         + "struct Other { unsigned short a,b; };"
         + f"int wrap(void *env,Data *p) {{ {other} local; memcpy({args[0]},{args[1]},sizeof(local)); return 0; }}",
     )
-    assert any(
-        e["kind"] == "typed_reinterpretation" for e in fn(facts, "wrap")["memory_evidence"]
-    ) == (other != "Data")
+    evidence = fn(facts, "wrap")["memory_evidence"]
+    assert not any(e["kind"] == "typed_reinterpretation" for e in evidence)
+    assert any(e["kind"] == "record_cast" and e.get("copy") for e in evidence) == (other != "Data")
 
 
 @pytest.mark.parametrize("other", ["Data", "struct Legacy"])
@@ -72,7 +72,8 @@ void wrap(void *env, Data *p) {{
 }}
 """
     evidence = fn(extract(tmp_path, code), "wrap")["memory_evidence"]
-    assert any(e["kind"] == "typed_reinterpretation" for e in evidence) == (other != "Data")
+    assert not any(e["kind"] == "typed_reinterpretation" for e in evidence)
+    assert any(e["kind"] == "record_cast" and e.get("copy") for e in evidence) == (other != "Data")
 
 
 @pytest.mark.parametrize("other", ["unsigned short", "unsigned"])

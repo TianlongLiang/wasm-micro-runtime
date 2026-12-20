@@ -626,7 +626,112 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
         auto type = value->getType();
         if (auto *array = ctx.getAsArrayType(type))
             return array->getElementType();
-        return type->isPointerType() ? type->getPointeeType() : QualType();
+        if (type->isPointerType()) {
+            auto pointee = type->getPointeeType();
+            if (auto *array = ctx.getAsArrayType(pointee))
+                return array->getElementType();
+            return pointee;
+        }
+        return QualType();
+    }
+
+    // Match portable element counts without relying on the discovery ABI.
+    std::pair<bool, bool> copyArrayExtent(const Expr *peer, const Expr *extent,
+                                          QualType observed)
+    {
+        auto type = peer->IgnoreParenImpCasts()->getType();
+        if (type->isPointerType() && type->getPointeeType()->isArrayType())
+            type = type->getPointeeType();
+        auto *array = ctx.getAsConstantArrayType(type);
+        if (!array)
+            return { false, false };
+        if (auto *size = dyn_cast<UnaryExprOrTypeTraitExpr>(extent))
+            return { size->getKind() == UETT_SizeOf
+                         && ctx.hasSameUnqualifiedType(
+                             size->getTypeOfArgument(), type),
+                     false };
+        auto *mul = dyn_cast<BinaryOperator>(extent);
+        if (!mul || mul->getOpcode() != BO_Mul)
+            return { false, false };
+        for (bool reverse : { false, true }) {
+            auto *term = reverse ? mul->getLHS() : mul->getRHS();
+            auto *count = reverse ? mul->getRHS() : mul->getLHS();
+            auto *size =
+                dyn_cast<UnaryExprOrTypeTraitExpr>(term->IgnoreParenImpCasts());
+            if (!size || size->getKind() != UETT_SizeOf
+                || !ctx.hasSameUnqualifiedType(size->getTypeOfArgument(),
+                                               observed))
+                continue;
+            auto n = constant(ctx, count).getAsInteger();
+            if (n)
+                return {
+                    *n >= 0 && (uint64_t)*n == array->getSize().getZExtValue(),
+                    *n < 0 || (uint64_t)*n > array->getSize().getZExtValue()
+                };
+        }
+        return { false, false };
+    }
+
+    bool checkedCopyLength(const CallExpr *call, const ParmVarDecl *length,
+                           QualType observed)
+    {
+        auto *body = dyn_cast<CompoundStmt>(function->getBody());
+        if (!body)
+            return false;
+        std::vector<const Stmt *> pendingLabels{ body };
+        while (!pendingLabels.empty()) {
+            auto *stmt = pendingLabels.back();
+            pendingLabels.pop_back();
+            if (!stmt)
+                continue;
+            if (isa<GotoStmt>(stmt) || isa<IndirectGotoStmt>(stmt)
+                || isa<LabelStmt>(stmt))
+                return false;
+            for (auto *child : stmt->children())
+                pendingLabels.push_back(child);
+        }
+        for (auto *stmt : body->body()) {
+            if (!ctx.getSourceManager().isBeforeInTranslationUnit(
+                    stmt->getBeginLoc(), call->getBeginLoc()))
+                break;
+            auto *guard = dyn_cast<IfStmt>(stmt);
+            if (!guard || guard->getElse()
+                || !ctx.getSourceManager().isBeforeInTranslationUnit(
+                    guard->getEndLoc(), call->getBeginLoc()))
+                continue;
+            auto *failure = guard->getThen();
+            if (auto *block = dyn_cast<CompoundStmt>(failure))
+                failure = block->size() == 1 ? *block->body_begin() : nullptr;
+            if (!failure || !isa<ReturnStmt>(failure))
+                continue;
+            std::vector<const Expr *> pending{ guard->getCond() };
+            while (!pending.empty()) {
+                auto *expr = pending.back()->IgnoreParenImpCasts();
+                pending.pop_back();
+                auto *op = dyn_cast<BinaryOperator>(expr);
+                if (!op)
+                    continue;
+                if (op->getOpcode() == BO_LOr) {
+                    pending.push_back(op->getLHS());
+                    pending.push_back(op->getRHS());
+                    continue;
+                }
+                if (op->getOpcode() != BO_NE)
+                    continue;
+                for (bool reverse : { false, true }) {
+                    auto *value = reverse ? op->getLHS() : op->getRHS();
+                    auto *size = dyn_cast<UnaryExprOrTypeTraitExpr>(
+                        value->IgnoreParenImpCasts());
+                    auto *operand = reverse ? op->getRHS() : op->getLHS();
+                    if (size && size->getKind() == UETT_SizeOf
+                        && ctx.hasSameUnqualifiedType(size->getTypeOfArgument(),
+                                                      observed)
+                        && helperArgument(operand) == length)
+                        return true;
+                }
+            }
+        }
+        return false;
     }
 
     const ParmVarDecl *memberOrigin(const Expr *value, bool member = false,
@@ -732,7 +837,9 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
             for (unsigned direction = 0; direction < 2; ++direction) {
                 auto *source = call->getArg(direction)->IgnoreParenImpCasts();
                 auto *p = parameter(source);
-                if (p && erased(p->getType())) {
+                if (p && p->getType()->isPointerType()
+                    && (erased(p->getType())
+                        || p->getType()->getPointeeType()->isRecordType())) {
                     auto *peer = call->getArg(1 - direction);
                     auto observed = copyElement(peer->IgnoreParenImpCasts());
                     if (observed.isNull() || !carriesLayout(observed))
@@ -746,16 +853,32 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
                         bool whole = size && size->getKind() == UETT_SizeOf
                                      && ctx.hasSameUnqualifiedType(
                                          size->getTypeOfArgument(), observed);
+                        auto arrayExtent =
+                            copyArrayExtent(peer, extent, observed);
+                        whole |= arrayExtent.first;
+                        bool oversized = arrayExtent.second;
                         llvm::json::Object observation{
                             { "kind", "record_cast" },
                             { "copy", true },
                             { "copy_complete", whole },
+                            { "copy_invalid_extent", oversized },
                             { "native_type", typeFact(ctx, observed) }
                         };
+                        if (auto *length = helperArgument(extent)) {
+                            observation["copy_length_param"] =
+                                (int64_t)length->getFunctionScopeIndex() - 1;
+                            observation["copy_length_checked"] =
+                                checkedCopyLength(call, length, observed);
+                        }
                         if (isa<IntegerLiteral>(extent))
                             observation["copy_bytes"] =
                                 constant(ctx, call->getArg(2));
-                        add(p, std::move(observation));
+                        // The declared pointee is already measured. A complete
+                        // copy of that exact type adds no second comparison.
+                        if (!whole || oversized
+                            || !ctx.hasSameUnqualifiedType(
+                                p->getType()->getPointeeType(), observed))
+                            add(p, std::move(observation));
                     }
                 }
                 if (auto *member = memberOrigin(source)) {
@@ -785,7 +908,9 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
                      { peer->IgnoreParenImpCasts(), resolve(peer) }) {
                     auto observed = copyElement(other);
                     if (carriesLayout(observed)
-                        && !ctx.hasSameUnqualifiedType(declared, observed))
+                        && !ctx.hasSameUnqualifiedType(declared, observed)
+                        && !(declared->isRecordType()
+                             && observed->isRecordType()))
                         changed.insert(p);
                 }
             }
@@ -1172,7 +1297,8 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
             auto *p = function->getParamDecl(*index + 1);
             (*item)["helpers"] = recordHelpers(p);
             if (modified.count(p)
-                || references[p].size() != recordUses[p].size())
+                || (erased(p->getType())
+                    && references[p].size() != recordUses[p].size()))
                 (*item)["kind"] = "unresolved_cast";
         }
     }

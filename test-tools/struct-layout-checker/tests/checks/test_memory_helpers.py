@@ -382,9 +382,10 @@ def test_byte_copy_preserves_destination_type_evidence(tmp_path, copy, destinati
         + "(&out, p, sizeof(out)); return out.value; }",
     )
     wrapper = next(f for f in facts["functions"] if f["name"] == "wrap")
-    assert ({"kind": "typed_reinterpretation", "param": 0} in wrapper["memory_evidence"]) == (
-        destination != "Data"
-    )
+    copied = [e for e in wrapper["memory_evidence"] if e.get("copy")]
+    assert bool(copied) == (destination != "Data")
+    assert all(e["kind"] == "record_cast" and e["copy_complete"] for e in copied)
+    assert all(e["native_type"]["spelling"] == destination for e in copied)
 
 
 @pytest.mark.parametrize("source", ["p", "(void *)p", "raw"])
@@ -402,7 +403,9 @@ def test_byte_copy_follows_typed_pointer_aliases(tmp_path, source, destination):
         + ",sizeof(out)); return out.value; }",
     )
     wrapper = next(f for f in facts["functions"] if f["name"] == "wrap")
-    assert {"kind": "typed_reinterpretation", "param": 0} in wrapper["memory_evidence"]
+    copied = [e for e in wrapper["memory_evidence"] if e.get("copy")]
+    assert copied and all(e["kind"] == "record_cast" for e in copied)
+    assert all(e["native_type"]["spelling"] == "struct Other" for e in copied)
 
 
 def test_copy_destination_explicit_cast_is_a_typed_access(tmp_path):
@@ -414,7 +417,9 @@ def test_copy_destination_explicit_cast_is_a_typed_access(tmp_path):
         + "int wrap(wasm_exec_env_t env, Data *p) { Data out; memcpy((struct Other *)&out,p,sizeof(out)); return out.value; }",
     )
     wrapper = next(f for f in facts["functions"] if f["name"] == "wrap")
-    assert {"kind": "typed_reinterpretation", "param": 0} in wrapper["memory_evidence"]
+    copied = [e for e in wrapper["memory_evidence"] if e.get("copy")]
+    assert copied and all(e["kind"] == "record_cast" for e in copied)
+    assert all(e["native_type"]["spelling"] == "struct Other" for e in copied)
 
 
 def test_unresolved_validator_names_helper_and_unsafe_reference(tmp_path):

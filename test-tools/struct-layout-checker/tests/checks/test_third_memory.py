@@ -279,7 +279,7 @@ void setup(void){wasm_runtime_register_natives("port", symbols, 1);}
 
 
 @pytest.mark.parametrize(
-    "guest_type,expected", [("unsigned char", 0), ("unsigned", 0), ("float", 1)]
+    "guest_type,expected", [("unsigned char", 0), ("unsigned", 0), ("float", 2)]
 )
 def test_scalar_copy_preserves_byte_buffers_and_checks_typed_guests(tmp_path, guest_type, expected):
     from ..integration.cli_helpers import build_api, invoke
@@ -305,7 +305,7 @@ int wrap(wasm_exec_env_t e, const void *buf, unsigned n) {
 
 @pytest.mark.parametrize(
     "first,expected",
-    [("unsigned", "verified"), ("float", "mismatch"), ("unsigned short", "unverified")],
+    [("unsigned", "verified"), ("float", "unverified"), ("unsigned short", "unverified")],
 )
 def test_a_copied_scalar_can_be_the_first_member(tmp_path, first, expected):
     from ..integration.cli_helpers import build_api, invoke

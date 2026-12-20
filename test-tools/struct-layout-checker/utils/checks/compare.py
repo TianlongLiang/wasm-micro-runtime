@@ -317,6 +317,22 @@ def compare_record(
             return
         if gk != nk:
             if (
+                by_value_copy
+                and {gk, nk} == {"float", "int"}
+                and isinstance(g.get("size"), int)
+                and g["size"] > 0
+                and g["size"] == n.get("size")
+                and isinstance(g.get("align"), int)
+                and g["align"] == n.get("align")
+            ):
+                issue(
+                    "unverified",
+                    "LAYOUT_COPY_REPRESENTATION",
+                    path,
+                    message="Equal-width floating and integer storage may carry raw bits or numeric values",
+                )
+                return
+            if (
                 gk == "pointer"
                 and nk == "int"
                 and g.get("size") == 4

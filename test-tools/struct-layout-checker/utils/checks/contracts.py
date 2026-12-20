@@ -166,6 +166,9 @@ def _merge_accesses(items, records):
             old.update({k: value[k] for k in ("kind", "helper", "access_location") if k in value})
         old["copy"] = bool(old.get("copy") and value.get("copy"))
         old["copy_complete"] = bool(old.get("copy_complete") or value.get("copy_complete"))
+        old["copy_invalid_extent"] = bool(
+            old.get("copy_invalid_extent") or value.get("copy_invalid_extent")
+        )
     return other + list(grouped.values())
 
 
@@ -233,7 +236,13 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
             )
         )
 
-    def leading_member(guest_record, size, kinds, path):
+    def leading_member(guest_record, size, kinds, path, visited=None):
+        visited = set() if visited is None else visited
+        if guest_record and id(guest_record) in visited:
+            add("unverified", "MEMORY_EVIDENCE", path, "Recursive guest prefix is unavailable")
+            return None
+        if guest_record:
+            visited.add(id(guest_record))
         # A matching byte count is useful only when it identifies a unique
         # member at offset zero. Never choose an active union alternative.
         if not guest_record or guest_record.get("probe_error") or not isinstance(size, int):
@@ -249,6 +258,19 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
             and field["type"].get("kind") in kinds
             and field["type"].get("size") == size
         ]
+        if not leading and not guest_record.get("union"):
+            nested = [
+                field["type"]
+                for field in guest_record.get("fields", [])
+                if field.get("offset") == 0
+                and not field.get("bitfield")
+                and not field.get("anonymous_union_group")
+                and field["type"].get("kind") == "record"
+            ]
+            if len(nested) == 1:
+                child = guest_records.get(nested[0].get("record"))
+                if child:
+                    return leading_member(child, size, kinds, path, visited)
         if len(leading) != 1:
             add(
                 "unverified",
@@ -365,7 +387,38 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
         if gt.get("variadic_buffer"):
             continue
         observed = _merge_accesses(observations.get(index, []), native_records)
-        if any(e.get("copy") and not e.get("copy_complete") for e in observed):
+        byte_pair = all(_byte_pointer(t, True) for t in (nt, gt))
+        observed = [
+            e
+            for e in observed
+            if not (
+                byte_pair
+                and e.get("copy")
+                and e.get("native_type", {}).get("kind") in SCALAR_KINDS
+                and not e.get("copy_invalid_extent")
+            )
+        ]
+        for item in observed:
+            if (
+                item.get("copy")
+                and item.get("native_type", {}).get("kind") == "record"
+                and index + 1 < len(codes)
+                and codes[index + 1] == "~"
+                and item.get("copy_length_param") == index + 1
+            ):
+                gp = gt.get("pointee", {})
+                native_type = item["native_type"]
+                guest_size = guest_records.get(gp.get("record"), {}).get("size", gp.get("size"))
+                native_size = native_records.get(native_type.get("record"), {}).get("size")
+                item["copy_complete"] = bool(
+                    item.get("copy_length_checked")
+                    or isinstance(guest_size, int)
+                    and guest_size == native_size
+                )
+        if any(
+            e.get("copy_invalid_extent") or (e.get("copy") and not e.get("copy_complete"))
+            for e in observed
+        ):
             add(
                 "unverified",
                 "MEMORY_ROLE",
@@ -422,7 +475,6 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
                 path,
                 "The wrapper or its helper reinterprets a typed native pointer",
             )
-        byte_pair = all(_byte_pointer(t, True) for t in (nt, gt))
         roles = [e for e in observed if not (byte_pair and e.get("copy"))]
         mapping = _role(nt, gt, codes, index, roles)
         kind = mapping.get("kind")
@@ -515,6 +567,17 @@ def check_memory(registration, guest_function, native_unit, guest_unit, signatur
         if kinds <= SCALAR_KINDS:
             compare_scalars(gp, np, path, copied)
         elif kinds == {"record"}:
+            for cast in casts:
+                copied_type = cast.get("native_type", {})
+                if (
+                    not inferred
+                    and cast.get("copy")
+                    and copied_type.get("kind") == "record"
+                    and copied_type.get("record") != np.get("record")
+                ):
+                    compare_records(
+                        gp, copied_type, path, index, mapping, False, by_value_copy=True
+                    )
             compare_records(
                 gp,
                 np,
