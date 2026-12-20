@@ -9,6 +9,8 @@ from . import ccac, clang, gcc
 from .commands import commands, has_line_markers, language
 from .llvm import extract
 from .identity import record_compiler
+from .layouts import PADDING_NAME
+from .path_mapping import source_position
 from .process import run
 
 
@@ -54,6 +56,22 @@ def _read_unit(command, mode):
     return unit
 
 
+def _share_padding_references(units):
+    # A wrapper and a helper may include the same header in different
+    # files. A reference in either one prevents ignoring that member.
+    declarations = {}
+    for unit in units:
+        for record in unit.get("records", []):
+            for field in record["fields"]:
+                if PADDING_NAME.fullmatch(field["name"]):
+                    key = source_position(unit, field["location"]), field["name"]
+                    declarations.setdefault(key, []).append(field)
+    for fields in declarations.values():
+        if any(field.get("referenced") is not False for field in fields):
+            for field in fields:
+                field["referenced"] = True
+
+
 def read_units(database, mode, target=None, path_maps=()):
     """Discover C declarations under a single target's build configuration."""
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -63,4 +81,5 @@ def read_units(database, mode, target=None, path_maps=()):
         units = [job.result() for job in jobs]
     if len({u["target"] for u in units}) != 1:
         raise ValueError(f"{database} must contain C sources for a single target")
+    _share_padding_references(units)
     return units

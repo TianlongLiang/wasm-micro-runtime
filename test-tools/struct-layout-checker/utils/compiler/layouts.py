@@ -15,6 +15,10 @@ _SCALAR = """_Generic(*(&({expr})), char: ((char)-1 < 0 ? 1 : 2),
     float: 3, double: 3, long double: 3, _Bool: 4, {wide} default: 0)"""
 _WIDE = "__int128: 1, unsigned __int128: 2,"
 
+# A conventional name only nominates a field. Comparison also requires
+# unreferenced byte storage and a matching implicit hole.
+PADDING_NAME = re.compile(r"_*pad(?:ding)?(?:_?[0-9]+)?", re.IGNORECASE)
+
 
 def roots(function, native=False):
     """Return records passed by pointer or recovered from app offsets."""

@@ -4,7 +4,7 @@ from copy import deepcopy
 from itertools import groupby
 from os.path import commonprefix
 
-from ..compiler.layouts import union_groups
+from ..compiler.layouts import PADDING_NAME, union_groups
 from ..compiler.path_mapping import source_position
 from ..reporting.findings import finding
 
@@ -73,6 +73,7 @@ def type_shape(value, unit):
                 "id",
                 "record",
                 "source",
+                "referenced",
                 "anonymous_union_group",
                 "anonymous_union_path",
             )
@@ -191,6 +192,67 @@ def _member_order(fields, aliases=None):
         yield from (
             sorted(members, key=lambda f: aliases.get(f["name"], f["name"])) if group else members
         )
+
+
+def _implicit_gaps(record):
+    """Find whole byte gaps between non-overlapping fields and at the tail."""
+    size = record.get("size")
+    if (
+        not isinstance(size, int)
+        or record.get("union")
+        or record.get("anonymous_union")
+        or record.get("guest_schema")
+    ):
+        return None
+    gaps = set()
+    end = 0
+    for field in record["fields"]:
+        start, width = field.get("offset"), field["type"].get("size")
+        if (
+            "bit_width" in field
+            or field.get("anonymous_union_group")
+            or not isinstance(start, int)
+            or not isinstance(width, int)
+            or start < end
+            or width <= 0
+            or start + width > size
+        ):
+            return None
+        if end and start > end:
+            gaps.add((end, start))
+        end = start + width
+    if end and end < size:
+        gaps.add((end, size))
+    return gaps
+
+
+def _data_fields(guest, native):
+    """Pair an unmatched padding declaration only with an actual hole."""
+    gf, nf = guest["fields"], native["fields"]
+    unmatched = {f["name"] for f in gf} ^ {f["name"] for f in nf}
+    candidates = {name for name in unmatched if PADDING_NAME.fullmatch(name)}
+    if not candidates or guest.get("size") != native.get("size"):
+        return gf, nf
+    guest_gaps, native_gaps = _implicit_gaps(guest), _implicit_gaps(native)
+    if guest_gaps is None or native_gaps is None:
+        return gf, nf
+
+    def is_padding(field, gaps):
+        if field["name"] not in candidates or field.get("referenced") is not False:
+            return False
+        typ, start = field["type"], field["offset"]
+        if (start, start + typ["size"]) not in gaps:
+            return False
+        if typ["kind"] == "array":
+            if typ.get("count") != typ["size"]:
+                return False
+            typ = typ.get("element", {})
+        return typ.get("kind") == "int" and typ.get("size") == 1
+
+    return (
+        [f for f in gf if not is_padding(f, native_gaps)],
+        [f for f in nf if not is_padding(f, guest_gaps)],
+    )
 
 
 def _enum_fits_integer(enum_type, integer_type):
@@ -550,6 +612,7 @@ def compare_record(
         if gfields is None or nfields is None:
             issue("unverified", "LAYOUT_EVIDENCE", path, gfields, nfields)
             return
+        gfields, nfields = _data_fields(g, n)
         if len(gfields) != len(nfields):
             issue("mismatch", "LAYOUT_FIELD", path, len(gfields), len(nfields))
         aliases = {}

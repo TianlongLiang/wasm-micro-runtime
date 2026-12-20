@@ -417,3 +417,91 @@ def test_private_enum_integer_requires_representable_values(value, signed, expec
     assert expected in codes(guest, native)
     native["location"] = guest["location"]
     assert "LAYOUT_TYPE" in codes(guest, native)
+
+
+def explicit_padding():
+    head = {"name": "tag", "offset": 0, "type": integer(1)}
+    gap = {
+        "name": "_pad",
+        "offset": 1,
+        "type": {"kind": "array", "count": 3, "size": 3, "element": integer(1)},
+        "referenced": False,
+    }
+    end = {"name": "count", "offset": 4, "type": integer()}
+    return record([head, end]), record([copy.deepcopy(head), gap, copy.deepcopy(end)])
+
+
+def test_padding_exception_retains_other_differences():
+    guest, native = explicit_padding()
+    assert not compare_record(guest, native)
+    native.update(align=8, endian="big")
+    native["fields"][2]["type"]["signed"] = True
+    assert codes(guest, native) == {"LAYOUT_ALIGNMENT", "LAYOUT_ENDIAN", "LAYOUT_SIGNEDNESS"}
+
+
+@pytest.mark.parametrize("name", ["pad", "__padding", "pad_2", "_pad0"])
+def test_single_byte_of_explicit_padding(name):
+    guest, native = explicit_padding()
+    for item in (guest, native):
+        item["fields"][0]["type"] = dict(kind="array", size=3, count=3, element=integer(1))
+    native["fields"][1].update(name=name, offset=3, type=integer(1))
+    assert not compare_record(guest, native)
+    native["fields"][1]["type"] = dict(integer(1), kind="bool")
+    assert "LAYOUT_FIELD" in codes(guest, native)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_offset",
+        "missing_width",
+        "overlap",
+        "partial",
+        "unknown_count",
+        "unknown_use",
+        "larger",
+        "union",
+        "anonymous_union",
+        "bitfield",
+        "guest_schema",
+        "nonbyte",
+        "flexible",
+    ],
+)
+def test_padding_requires_complete_ordinary_storage(case):
+    guest, native = explicit_padding()
+    pad = native["fields"][1]
+    if case == "missing_offset":
+        guest["fields"][0]["offset"] = None
+    elif case == "missing_width":
+        guest["fields"][0]["type"]["size"] = None
+    elif case == "overlap":
+        guest["fields"][0]["type"] = integer(2)
+    elif case == "partial":
+        pad["type"].update(size=2, count=2)
+    elif case == "unknown_count":
+        pad["type"].pop("count")
+    elif case == "unknown_use":
+        pad.pop("referenced")
+    elif case == "larger":
+        native["size"] = 12
+    elif case == "union":
+        guest["union"] = native["union"] = True
+    elif case == "anonymous_union":
+        guest["anonymous_union"] = True
+    elif case == "bitfield":
+        guest["fields"][0]["bit_width"] = 1
+    elif case == "guest_schema":
+        native["guest_schema"] = True
+    elif case == "nonbyte":
+        pad["type"]["element"] = integer(2)
+    elif case == "flexible":
+        pad["type"]["count"] = 0
+    assert "LAYOUT_FIELD" in codes(guest, native)
+
+
+def test_padding_in_both_declarations_still_compares_extents():
+    _, guest = explicit_padding()
+    native = copy.deepcopy(guest)
+    native["fields"][1]["type"].update(count=2, size=2)
+    assert "LAYOUT_EXTENT" in codes(guest, native)
