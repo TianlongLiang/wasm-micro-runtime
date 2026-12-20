@@ -7,6 +7,7 @@
 #include "clang/AST/Attr.h"
 #include "clang/AST/ParentMapContext.h"
 #include "clang/Basic/SourceManager.h"
+#include <functional>
 
 using namespace clang;
 namespace wamr {
@@ -40,6 +41,10 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
     std::map<const ParmVarDecl *, std::set<const VarDecl *>> castAliases;
     std::set<const ParmVarDecl *> indirectRecordCasts;
     std::map<const ParmVarDecl *, std::vector<const CallExpr *>> rawRecordCalls;
+
+    std::map<std::pair<const FunctionDecl *, unsigned>, bool> addressConsumers;
+    unsigned variadicSlots = 0;
+    bool recoversAddress = false;
 
     bool supportedPointee(QualType q)
     {
@@ -146,6 +151,188 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
         return started && forwarded && ended;
     }
 
+    // Follow integer values only to decide whether a visible body can turn
+    // them back into addresses. This is a may-use analysis, not a layout proof.
+    bool consumesAddress(
+        const FunctionDecl *callee, unsigned slot,
+        std::set<std::pair<const FunctionDecl *, unsigned>> &active)
+    {
+        if (!callee || !callee->hasBody())
+            return false;
+        callee = callee->getDefinition();
+        auto key = std::make_pair(callee, slot);
+        if (auto found = addressConsumers.find(key);
+            found != addressConsumers.end())
+            return found->second;
+        if (active.size() >= 64 || !active.insert(key).second)
+            return true;
+        std::vector<const Stmt *> nodes, pending{ callee->getBody() };
+        std::map<const ValueDecl *, std::vector<const Expr *>> values;
+        std::map<const VAArgExpr *, unsigned> slots;
+        unsigned next = callee->getNumParams();
+        bool ambiguous = false;
+        unsigned starts = 0;
+        while (!pending.empty()) {
+            auto *node = evaluatedPart(ctx, pending.back());
+            pending.pop_back();
+            if (!node)
+                continue;
+            nodes.push_back(node);
+            if (auto *call = dyn_cast<CallExpr>(node))
+                if (auto *fn = call->getDirectCallee()) {
+                    auto name = fn->getNameAsString();
+                    if (name == "__builtin_va_copy"
+                        || (name == "__builtin_va_start" && ++starts > 1))
+                        ambiguous = true;
+                }
+            if (auto *va = dyn_cast<VAArgExpr>(node)) {
+                slots[va] = next++;
+                auto cursor = DynTypedNode::create(*va);
+                while (!cursor.get<FunctionDecl>()) {
+                    auto parents = ctx.getParents(cursor);
+                    if (parents.size() != 1) {
+                        ambiguous = true;
+                        break;
+                    }
+                    cursor = parents[0];
+                    auto *stmt = cursor.get<Stmt>();
+                    if (stmt) {
+                        auto *op = dyn_cast<BinaryOperator>(stmt);
+                        if (isa<IfStmt, ForStmt, WhileStmt, DoStmt, SwitchStmt,
+                                ConditionalOperator>(stmt)
+                            || (op && op->isLogicalOp()))
+                            ambiguous = true;
+                    }
+                }
+            }
+            if (auto *decl = dyn_cast<DeclStmt>(node))
+                for (auto *item : decl->decls())
+                    if (auto *var = dyn_cast<VarDecl>(item))
+                        if (var->hasInit())
+                            values[var].push_back(var->getInit());
+            if (auto *op = dyn_cast<BinaryOperator>(node))
+                if (op->isAssignmentOp()) {
+                    auto *lhs = strip(op->getLHS());
+                    if (auto *ref = dyn_cast<DeclRefExpr>(lhs))
+                        values[ref->getDecl()].push_back(op->getRHS());
+                    if (auto *member = dyn_cast<MemberExpr>(lhs))
+                        values[member->getMemberDecl()].push_back(op->getRHS());
+                }
+            std::vector<const Stmt *> children;
+            for (auto *child : node->children())
+                children.push_back(child);
+            pending.insert(pending.end(), children.rbegin(), children.rend());
+        }
+        std::set<const ValueDecl *> visiting;
+        std::function<bool(const Expr *)> depends = [&](const Expr *expr) {
+            expr = dyn_cast_or_null<Expr>(evaluatedPart(ctx, expr));
+            if (!expr)
+                return false;
+            expr = expr->IgnoreParens();
+            if (auto *va = dyn_cast<VAArgExpr>(expr))
+                return slot >= callee->getNumParams()
+                       && (ambiguous || slots[va] == slot);
+            const ValueDecl *decl = nullptr;
+            if (auto *ref = dyn_cast<DeclRefExpr>(expr))
+                decl = ref->getDecl();
+            if (auto *member = dyn_cast<MemberExpr>(expr)) {
+                if (depends(member->getBase()))
+                    return true;
+                decl = member->getMemberDecl();
+            }
+            if (decl) {
+                if (slot < callee->getNumParams()
+                    && decl == callee->getParamDecl(slot))
+                    return true;
+                if (!visiting.insert(decl).second)
+                    return false;
+                bool result = false;
+                for (auto *value : values[decl])
+                    if (depends(value)) {
+                        result = true;
+                        break;
+                    }
+                visiting.erase(decl);
+                return result;
+            }
+            for (auto *child : expr->children())
+                if (auto *value = dyn_cast_or_null<Expr>(child))
+                    if (depends(value))
+                        return true;
+            return false;
+        };
+        bool result = false;
+        for (auto *node : nodes) {
+            if (auto *va = dyn_cast<VAArgExpr>(node))
+                if (va->getType()->isPointerType() && depends(va))
+                    result = true;
+            if (auto *cast = dyn_cast<CastExpr>(node))
+                if (cast->getCastKind() == CK_IntegralToPointer
+                    && depends(cast->getSubExpr()))
+                    result = true;
+            if (auto *nested = dyn_cast<CallExpr>(node))
+                for (unsigned i = 0; i < nested->getNumArgs(); ++i)
+                    if (depends(nested->getArg(i))
+                        && consumesAddress(nested->getDirectCallee(), i,
+                                           active))
+                        result = true;
+            if (result)
+                break;
+        }
+        active.erase(key);
+        addressConsumers[key] = result;
+        return result;
+    }
+
+    bool consumesAddress(const FunctionDecl *callee, unsigned slot)
+    {
+        std::set<std::pair<const FunctionDecl *, unsigned>> active;
+        return consumesAddress(callee, slot, active);
+    }
+
+    void integerAddressSources(const Expr *expr,
+                               std::set<const ValueDecl *> &seen,
+                               std::set<const ParmVarDecl *> &sources,
+                               bool address = true)
+    {
+        if (!expr)
+            return;
+        expr = dyn_cast_or_null<Expr>(evaluatedPart(ctx, strip(expr)));
+        if (!expr)
+            return;
+        const ValueDecl *decl = nullptr;
+        if (auto *ref = dyn_cast<DeclRefExpr>(expr))
+            decl = ref->getDecl();
+        if (auto *member = dyn_cast<MemberExpr>(expr))
+            decl = member->getMemberDecl();
+        if (decl) {
+            if (!seen.insert(decl).second)
+                return;
+            if (auto *param = dyn_cast<ParmVarDecl>(decl))
+                if (address
+                    && (param->getType()->isPointerType()
+                        || param->getType()->isIntegerType()))
+                    sources.insert(param);
+            for (auto *value : assignments[decl])
+                integerAddressSources(value, seen, sources, address);
+            if (auto *record = decl->getType()->getAs<RecordType>())
+                for (auto *field : record->getDecl()->fields())
+                    if (seen.insert(field).second)
+                        for (auto *value : assignments[field])
+                            integerAddressSources(value, seen, sources);
+        }
+        else if (auto *op = dyn_cast<UnaryOperator>(expr)) {
+            if (op->getOpcode() == UO_AddrOf
+                && op->getSubExpr()->getType()->isRecordType())
+                integerAddressSources(op->getSubExpr(), seen, sources, false);
+        }
+        else if (isa<BinaryOperator>(expr) || isa<ConditionalOperator>(expr)
+                 || isa<InitListExpr>(expr))
+            for (auto *child : expr->children())
+                if (auto *value = dyn_cast_or_null<Expr>(child))
+                    integerAddressSources(value, seen, sources);
+    }
+
     bool variadicValue(const CallExpr *call, const Expr *value)
     {
         auto *callee = call->getDirectCallee();
@@ -158,7 +345,7 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
         if (argument == call->getNumArgs())
             return false;
         if (!value->getType()->isPointerType())
-            return true;
+            return !consumesAddress(callee, argument);
         if (scansArguments(callee))
             return false;
         // A visible va_arg operation proves that the body consumes the
@@ -988,6 +1175,18 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
         if (decl->hasInit()) {
             aliases[decl] = decl->getInit();
             assignments[decl].push_back(decl->getInit());
+            auto *init = dyn_cast<InitListExpr>(strip(decl->getInit()));
+            auto *record = decl->getType()->getAs<RecordType>();
+            if (init && record) {
+                if (auto *semantic = init->getSemanticForm())
+                    init = semantic;
+                unsigned index = 0;
+                for (auto *field : record->getDecl()->fields()) {
+                    if (index < init->getNumInits())
+                        assignments[field].push_back(init->getInit(index));
+                    ++index;
+                }
+            }
         }
         return true;
     }
@@ -1012,8 +1211,10 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
         }
         if (op->isAssignmentOp()) {
             auto *lhs = strip(op->getLHS());
-            if (auto *member = dyn_cast<MemberExpr>(lhs))
+            if (auto *member = dyn_cast<MemberExpr>(lhs)) {
                 changedMembers.push_back(member);
+                assignments[member->getMemberDecl()].push_back(op->getRHS());
+            }
             if (auto *d = dyn_cast<DeclRefExpr>(lhs)) {
                 assignments[d->getDecl()].push_back(op->getRHS());
                 if (op->getOpcode() != BO_Assign)
@@ -1060,6 +1261,16 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
     {
         if (ret->getRetValue())
             returned.push_back(ret->getRetValue());
+        return true;
+    }
+    bool VisitVAArgExpr(VAArgExpr *)
+    {
+        ++variadicSlots;
+        return true;
+    }
+    bool VisitCastExpr(CastExpr *cast)
+    {
+        recoversAddress |= cast->getCastKind() == CK_IntegralToPointer;
         return true;
     }
     bool VisitCStyleCastExpr(CStyleCastExpr *cast) { return observeCast(cast); }
@@ -1219,6 +1430,16 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
 
     void emitHelperCalls()
     {
+        // Summarize integer consumers only where a conversion or variadic
+        // read can occur. Ordinary relays are followed through address_call.
+        unsigned slots = recoversAddress || variadicSlots
+                             ? function->getNumParams() + variadicSlots
+                             : 0;
+        for (unsigned slot = 0; slot < slots; ++slot)
+            if (consumesAddress(function, slot))
+                observations.push_back(
+                    llvm::json::Object{ { "kind", "address_consumption" },
+                                        { "param", (int64_t)slot - 1 } });
         for (auto *call : helperCalls) {
             llvm::json::Array arguments;
             bool mapped = false;
@@ -1228,6 +1449,28 @@ class MemoryFacts : public EvaluatedVisitor<MemoryFacts>
                 bool variadic =
                     callee->isVariadic() && slot >= callee->getNumParams();
                 bool valueOnly = variadic && variadicValue(call, arg);
+                if (arg->getType()->isIntegerType()
+                    || arg->getType()->isRecordType()
+                    || (arg->getType()->isPointerType()
+                        && arg->getType()->getPointeeType()->isRecordType())) {
+                    std::set<const ValueDecl *> seen;
+                    std::set<const ParmVarDecl *> sources;
+                    integerAddressSources(arg, seen, sources,
+                                          arg->getType()->isIntegerType());
+                    for (auto *origin : sources) {
+                        auto item = helperIdentity(call);
+                        item["kind"] = "address_call";
+                        item["param"] =
+                            (int64_t)origin->getFunctionScopeIndex() - 1;
+                        item["slot"] = (int64_t)slot - 1;
+                        observations.push_back(std::move(item));
+                        if (origin->getType()->isPointerType()
+                            && consumesAddress(callee, slot))
+                            add(origin,
+                                llvm::json::Object{
+                                    { "kind", "typed_reinterpretation" } });
+                    }
+                }
                 auto *ref = dyn_cast<DeclRefExpr>(strip(arg));
                 auto *direct =
                     ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;

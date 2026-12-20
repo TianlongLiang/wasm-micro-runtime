@@ -315,6 +315,8 @@ def _helper_memory(functions, unit, function):
     for item in function.get("memory_evidence", []):
         if item.get("param") == -1:
             continue  # Execution environment when bound as a WAMR wrapper.
+        if item.get("kind") in ("address_call", "address_consumption"):
+            continue  # Helper summaries are not accesses to the wrapper pointee.
         if item.get("kind") == "record_cast":
             valid = True
             for call in item.get("helpers", []):
@@ -343,6 +345,40 @@ def _helper_memory(functions, unit, function):
                 evidence.append(unresolved)
                 continue
         evidence.append(item)
+    # Integer address calls need the selected definition, which may live in
+    # another translation unit. Summaries retain the same parameter numbering
+    # as ordinary helper evidence, including variadic argument positions.
+    pending = [(unit, function, None, None)]
+    seen = set()
+    while pending:
+        scope, caller, source, wrapper_param = pending.pop()
+        for call in caller.get("memory_evidence", []):
+            if call.get("kind") != "address_call":
+                continue
+            if source is not None and call["param"] != source:
+                continue
+            origin = call["param"] if source is None else wrapper_param
+            if source is None and (
+                origin < 0
+                or origin + 1 >= len(function.get("params", []))
+                or function["params"][origin + 1].get("kind") != "pointer"
+            ):
+                continue
+            owner, helper = _lookup(functions, scope, call["function"])
+            if not helper or (call["internal"] and owner["source"] != scope["source"]):
+                continue
+            key = id(helper), call["slot"], origin
+            if key in seen:
+                continue
+            seen.add(key)
+            if any(
+                e.get("kind") == "address_consumption" and e.get("param") == call["slot"]
+                for e in helper.get("memory_evidence", [])
+            ):
+                marker = {"kind": "typed_reinterpretation", "param": origin}
+                if marker not in evidence:
+                    evidence.append(marker)
+            pending.append((owner, helper, call["slot"], origin))
     for index, param in enumerate(function.get("params", [])[1:]):
         marker = {"kind": "typed_reinterpretation", "param": index}
         declared = param.get("pointee", {})
