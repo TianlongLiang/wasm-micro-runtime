@@ -32,8 +32,24 @@ def replay_scope(keep=(), drop=()):
 
 
 def _replay_owned(option):
-    return option in {"--output", "-c", "-S", "-E", "-fsyntax-only"} or option.startswith(
-        ("-o", "--output=")
+    # Direct and preprocessor-forwarded dependency requests can still
+    # overwrite files during preprocessing, even in a compile-only replay.
+    if option.startswith("-Wp,"):
+        return any(_replay_owned(token) for token in option[4:].split(","))
+    return (
+        option in _OUTPUT_PATHS
+        or option in _OUTPUT_FLAGS
+        or option in {"-M", "-MM", "-E", "-MG"}
+        or option.startswith(
+            (
+                "-o",
+                *_OUTPUT_PREFIXES,
+                "-dependency-file",
+                "-serialize-diagnostics",
+                "--serialize-diagnostics",
+                "-gen-cdb-fragment-path",
+            )
+        )
     )
 
 

@@ -1,5 +1,6 @@
 """Record the compilers actually selected for one checker invocation."""
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -17,7 +18,7 @@ _ACTIVE = ContextVar("wamr_api_compiler_identity", default=None)
 @contextmanager
 def identity_scope():
     """Workers inherit one synchronized recorder, with no persistent cache."""
-    token = _ACTIVE.set(({"native": {}, "guest": {}}, {}, Lock()))
+    token = _ACTIVE.set(({"native": {}, "guest": {}}, {}, Lock(), {}))
     try:
         yield
     finally:
@@ -37,7 +38,7 @@ def record_compiler(command, side, target=None):
     active = _ACTIVE.get()
     if active is None:
         return None
-    sides, versions, lock = active
+    sides, versions, lock, _ = active
     if side not in sides:
         raise ValueError(f"unknown compiler side {side}")
     executable = _executable(command)
@@ -97,9 +98,52 @@ def compiler_identities():
     active = _ACTIVE.get()
     if active is None:
         return {"native": [], "guest": []}
-    sides, _, lock = active
+    sides, _, lock, _ = active
     with lock:
         return {
             side: [deepcopy(records[key]) for key in sorted(records)]
             for side, records in sides.items()
         }
+
+
+def record_extractor(program):
+    """Record the content of an extractor selected for actual execution."""
+    active = _ACTIVE.get()
+    if active is None:
+        return
+    _, _, lock, extractors = active
+    path = str(Path(program).resolve())
+    with lock:
+        if path in extractors:
+            return
+        identity = dict(executable=path)
+        try:
+            identity["build"] = "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError as exc:
+            identity["build_error"] = f"{type(exc).__name__}: {exc}"
+        extractors[path] = identity
+
+
+def toolchain_identity():
+    """Identify implementation content without invoking any external process."""
+    root = Path(__file__).resolve().parents[2]
+    digest = hashlib.sha256()
+    checker = {}
+    try:
+        sources = [root / "main.py", *sorted((root / "utils").rglob("*.py"))]
+        for source in sources:
+            digest.update(source.relative_to(root).as_posix().encode() + b"\0")
+            data = source.read_bytes()
+            digest.update(len(data).to_bytes(8, "big"))
+            digest.update(data)
+        checker["version"] = "sha256:" + digest.hexdigest()
+        checker["version_kind"] = "source-sha256"
+    except OSError as exc:
+        checker["version_error"] = f"{type(exc).__name__}: {exc}"
+    active = _ACTIVE.get()
+    extractors = []
+    if active is not None:
+        _, _, lock, records = active
+        with lock:
+            extractors = [deepcopy(records[key]) for key in sorted(records)]
+    return dict(checker=checker, extractors=extractors)

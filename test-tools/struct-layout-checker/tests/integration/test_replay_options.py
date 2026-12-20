@@ -47,3 +47,30 @@ def test_conflicting_replay_overrides_produce_input_diagnostic(tmp_path):
     assert report["exit_code"] == 2
     assert report["findings"][0]["code"] == "INPUT"
     assert "both --replay-keep and --replay-drop" in report["findings"][0]["message"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["-MD", "-MF", "deps.d"],
+        ["-MMD", "-MFdeps.d"],
+        ["-Wp,-MD,deps.d"],
+        ["-MJ", "deps.d"],
+        ["-serialize-diagnostics", "deps.d"],
+    ],
+)
+def test_keep_cannot_overwrite_recorded_side_outputs(tmp_path, options):
+    build_sample(tmp_path)
+    target = tmp_path / "deps.d"
+    target.write_bytes(b"existing build output")
+    path = tmp_path / "compile_commands.json"
+    commands = json.loads(path.read_text())
+    for command in commands:
+        command["arguments"][1:1] = options
+    path.write_text(json.dumps(commands))
+    keep = ["--replay-keep=" + arg for arg in options if arg.startswith("-")]
+    report = invoke(tmp_path, "lint", *keep)
+    assert target.read_bytes() == b"existing build output"
+    assert report["exit_code"] == 2
+    assert not report["compilers"]["native"]
+    assert report["findings"][0]["code"] == "INPUT"

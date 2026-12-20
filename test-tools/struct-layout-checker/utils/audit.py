@@ -15,7 +15,7 @@ from .compiler.batches import Measurements, header_records
 from .compiler.commands import replay_scope
 from .compiler.ccac import measure_wrappers
 from .compiler.discovery import read_imports, read_units
-from .compiler.identity import compiler_identities, identity_scope
+from .compiler.identity import toolchain_identity, compiler_identities, identity_scope
 from .compiler.process import timeout, timeout_scope
 from .reporting.baseline import apply_baseline
 from .reporting.findings import STATUSES, finding, status, summarize
@@ -288,6 +288,8 @@ def _native(database, args):
 
 
 def _audit(args):
+    if getattr(args, "strict_toolchain", False) and not getattr(args, "baseline", None):
+        raise ValueError("--strict-toolchain requires --baseline")
     database = Path(args.native_db)
     if database.is_dir():
         database /= "compile_commands.json"
@@ -324,6 +326,7 @@ def run(args):
             message = f"{type(exc).__name__}: {exc}"
             result = summarize([finding("unverified", "INTERNAL_ERROR", message)], {})
         compilers = compiler_identities()
+        toolchain = toolchain_identity()
     if args.command == "check" and len(getattr(args, "wasm", [])) > 1 and "modules" not in result:
         targets = args.guest_target or []
         reports = []
@@ -340,8 +343,9 @@ def run(args):
         result["scope"] = "lint"
         result.setdefault("providers", [])
     result["compilers"] = compilers
+    result["toolchain"] = toolchain
     if args.waivers:
         apply_waivers(result, args.waivers)
     if path := getattr(args, "baseline", None):
-        apply_baseline(result, path)
+        apply_baseline(result, path, strict_toolchain=getattr(args, "strict_toolchain", False))
     return result

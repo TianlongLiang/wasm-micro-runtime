@@ -83,6 +83,8 @@ def render(report, output):
     label = ("PASS", "MISMATCH", "INCOMPLETE")[report["exit_code"]]
     if baseline := report.get("baseline"):
         label = "BASELINE " + label
+        for note in baseline.get("toolchain_notes", []):
+            print("NOTE", note)
         if not baseline.get("invalid"):
             if "modules" not in report:
                 for item in baseline["resolved_findings"]:

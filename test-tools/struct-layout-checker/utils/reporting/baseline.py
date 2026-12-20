@@ -1,7 +1,8 @@
 """Gate new or changed findings against a reviewed version 1 JSON report."""
 
 import json
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
 from copy import deepcopy
 
 from .findings import finding
@@ -12,12 +13,27 @@ _ALWAYS_ACTIVE = {
     "INTERNAL_ERROR",
     "NO_COVERAGE",
     "BASELINE_INVALID",
+    "BASELINE_PROVIDER_LOST",
+    "TOOLCHAIN_CHANGED",
     "WAIVER_INVALID",
     "WAIVER_UNUSED",
     "REGISTRATION_INVALID",
     "REGISTRATION_UNUSED",
 }
-_IGNORED = {"baseline_status", "provider_index", "order"}
+_IGNORED = {
+    "baseline_status",
+    "provider_index",
+    "order",
+    "location",
+    "guest_location",
+    "native_location",
+}
+# Keep the source basename in diagnostics, including lists of locations.
+_POSITION = re.compile(
+    r"(?<![\w./\\])(?:(?:(?:[A-Za-z]:)?[/\\]|[\w.+-]+[/\\])"
+    r"(?:[^:/\\,\n()]*[/\\])*)?(?P<file>[\w.+-]+):\d+:\d+\b"
+)
+_EMPTY = {"findings": []}
 
 
 def _scope(report):
@@ -67,6 +83,10 @@ def _app(report):
 
 
 def _apps(report):
+    if "wasm" in report:
+        if "modules" in report:
+            raise ValueError("a baseline cannot be both an app and a collection")
+        return {_app(report): report}
     apps = {}
     for module in report.get("modules", []):
         key = _app(module)
@@ -77,9 +97,12 @@ def _apps(report):
 
 
 def _signature(item):
-    # Exclude only report bookkeeping. A C member may itself be named
-    # "order" and its measured value is part of the evidence.
+    # Strip positions only in diagnostic fields. A C member named "location"
+    # or "order" in the measured evidence must still affect the gate.
     normalized = {k: v for k, v in item.items() if k not in _IGNORED}
+    normalized["message"] = _POSITION.sub(r"\g<file>", item["message"])
+    if isinstance(provider := item.get("candidate_provider"), dict):
+        normalized["candidate_provider"] = {k: v for k, v in provider.items() if k != "location"}
     if "also_affects" in normalized:
         normalized["also_affects"] = sorted(normalized["also_affects"])
     return json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -134,7 +157,100 @@ def _compare(current, previous):
     current["exit_code"] = _gate(active)
 
 
-def apply_baseline(report, path):
+def _provider_counts(report):
+    providers = report.get("providers", [])
+    if not isinstance(providers, list) or any(
+        not isinstance(row, dict)
+        or not all(isinstance(row.get(key), str) for key in ("module", "field"))
+        for row in providers
+    ):
+        raise ValueError("invalid provider list in lint baseline")
+    return Counter((row["module"], row["field"]) for row in providers)
+
+
+def _lost_providers(current, previous):
+    lost = _provider_counts(previous) - _provider_counts(current)
+    return [
+        finding(
+            "unverified",
+            "BASELINE_PROVIDER_LOST",
+            f"{count} previously reported registration(s) absent from lint coverage",
+            module=module,
+            field=field,
+        )
+        for (module, field), count in sorted(lost.items())
+    ]
+
+
+def _toolchain_signature(report):
+    tools = report.get("toolchain")
+    compilers = report.get("compilers")
+    if not isinstance(tools, dict) or not isinstance(compilers, dict):
+        return None
+    checker = tools.get("checker")
+    extractors = tools.get("extractors")
+    if (
+        not isinstance(checker, dict)
+        or not isinstance(checker.get("version"), str)
+        or not checker["version"]
+        or not isinstance(extractors, list)
+    ):
+        return None
+    builds = set()
+    for item in extractors:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("build"), str)
+            or not item["build"]
+        ):
+            return None
+        builds.add(item["build"])
+    versions = []
+    for side in ("native", "guest"):
+        drivers = compilers.get(side)
+        if not isinstance(drivers, list):
+            return None
+        releases = set()
+        for driver in drivers:
+            if (
+                not isinstance(driver, dict)
+                or not isinstance(driver.get("version"), str)
+                or not driver["version"]
+            ):
+                return None
+            targets = driver.get("targets")
+            if not isinstance(targets, list) or any(not isinstance(t, str) for t in targets):
+                return None
+            releases.add((driver["version"], tuple(sorted(set(targets)))))
+        versions.append(tuple(sorted(releases)))
+    return checker["version"], tuple(sorted(builds)), tuple(versions)
+
+
+def _toolchain_note(current, previous, strict):
+    # Synthetic reports predating provenance can still be compared directly.
+    # Real invocations always attach their toolchain and compiler metadata.
+    if not any(
+        key in report for report in (current, previous) for key in ("toolchain", "compilers")
+    ):
+        return
+    now, old = _toolchain_signature(current), _toolchain_signature(previous)
+    if now is not None and now == old:
+        return
+    message = (
+        "Baseline toolchain metadata is missing or incomplete"
+        if now is None or old is None
+        else "Baseline compiler version, checker version or extractor build differs"
+    )
+    current["baseline"]["toolchain_notes"] = [message]
+    if strict:
+        current["findings"].append(
+            dict(finding("unverified", "TOOLCHAIN_CHANGED", message), baseline_status="new")
+        )
+        current["baseline"]["new"] += 1
+        current["exit_code"] = 1 if current["exit_code"] == 1 else 2
+
+
+def apply_baseline(report, path, strict_toolchain=False):
     """Preserve evidence and replace exit policy with strict regression gating."""
     try:
         previous = read_review_file(path)
@@ -142,16 +258,10 @@ def apply_baseline(report, path):
         _validate(report)
         if _scope(report) != _scope(previous):
             raise ValueError("baseline scope differs from the current report")
-        if ("modules" in report) != ("modules" in previous):
-            raise ValueError("baseline app selection differs from the current report")
+        lost = _lost_providers(report, previous) if _scope(report) == "lint" else []
         apps, old_apps = _apps(report), _apps(previous)
-        if apps.keys() != old_apps.keys():
-            raise ValueError("baseline app selection differs from the current report")
-        if not apps and any("wasm" in r for r in (report, previous)):
-            if _app(report) != _app(previous):
-                raise ValueError("baseline app selection differs from the current report")
-        for key, app in apps.items():
-            if _scope(app) != _scope(old_apps[key]):
+        for parent, children in ((report, apps), (previous, old_apps)):
+            if any(_scope(app) != _scope(parent) for app in children.values()):
                 raise ValueError("baseline app scope differs from the current report")
         # Validate fingerprints before changing any current report.
         for item in [report, previous, *apps.values(), *old_apps.values()]:
@@ -162,17 +272,30 @@ def apply_baseline(report, path):
         report["baseline"] = dict(original_exit_code=report["exit_code"], invalid=True)
         report["exit_code"] = 2
         return
-    _compare(report, previous)
+    report["findings"].extend(lost)
+    # The CLI flattens a single app into the root report. Adding or removing
+    # a second app must not move the first app into a different comparison.
+    if "wasm" not in report:
+        _compare(report, previous if "wasm" not in previous else _EMPTY)
     for key, app in apps.items():
-        _compare(app, old_apps[key])
-    if apps:
-        own_code = report["exit_code"]
-        codes = [own_code, *(app["exit_code"] for app in apps.values())]
+        _compare(app, old_apps.get(key, _EMPTY))
+
+    baseline = report["baseline"]
+    if "modules" in report:
+        codes = {report["exit_code"], *(app["exit_code"] for app in apps.values())}
         report["exit_code"] = 1 if 1 in codes else 2 if 2 in codes else 0
-        for key in ("new", "changed", "unchanged", "resolved"):
-            report["baseline"][key] += sum(app["baseline"][key] for app in apps.values())
-        for app in apps.values():
-            report["baseline"]["resolved_findings"].extend(
-                dict(issue, wasm=app["wasm"], guest_target=app.get("guest_target"))
-                for issue in app["baseline"]["resolved_findings"]
-            )
+        for key in ("new", "changed", "unchanged"):
+            baseline[key] += sum(app["baseline"][key] for app in apps.values())
+    for key, old in old_apps.items():
+        if key not in apps:
+            resolved = old["findings"]
+        elif apps[key] is report:
+            continue
+        else:
+            resolved = apps[key]["baseline"]["resolved_findings"]
+        baseline["resolved_findings"].extend(
+            dict(issue, wasm=key[0], guest_target=key[1]) for issue in resolved
+        )
+    baseline["resolved"] = len(baseline["resolved_findings"])
+
+    _toolchain_note(report, previous, strict_toolchain)

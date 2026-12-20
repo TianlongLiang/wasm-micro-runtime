@@ -78,3 +78,26 @@ def test_baseline_compares_each_application_before_combining_exit_status(tmp_pat
     current = run_cli(tmp_path, "check", *args, "--baseline", path)
     assert [m["exit_code"] for m in current["modules"]] == [0, 1]
     assert current["baseline"]["new"] > 0
+
+
+def test_lint_baseline_detects_lost_providers_without_using_positions(tmp_path):
+    build_sample(tmp_path)
+    original = invoke(tmp_path, "lint")
+    assert original["exit_code"] == 0
+    path = tmp_path / "lint.json"
+    path.write_text(json.dumps(original))
+    source = tmp_path / "native.c"
+    text = source.read_text()
+    source.write_text("\n\n" + text)
+    assert invoke(tmp_path, "lint", "--baseline", path)["exit_code"] == 0
+    source.write_text(text.replace('"print_int"', '"print_count"'))
+    changed = invoke(tmp_path, "lint", "--baseline", path)
+    assert changed["exit_code"] == 2
+    assert changed["baseline"]["original_exit_code"] == 0
+    assert changed["baseline"]["new"] == 1
+    (issue,) = changed["findings"]
+    assert (issue["code"], issue["module"], issue["field"]) == (
+        "BASELINE_PROVIDER_LOST",
+        "env",
+        "print_int",
+    )

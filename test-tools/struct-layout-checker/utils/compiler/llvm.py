@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 from .process import run
+from .identity import record_extractor
 
 LOCAL_EXTRACTOR = Path(__file__).resolve().parents[2] / "build/wamr-api-extract"
 
@@ -18,7 +19,9 @@ def extractor():
 
 
 def extract(mode, path, flags=None, cwd=None):
-    args = [extractor(), mode, str(Path(path).resolve())]
+    program = extractor()
+    record_extractor(program)
+    args = [program, mode, str(Path(path).resolve())]
     if flags is not None:
         args += ["--", *flags]
     result = json.loads(run(args, cwd))

@@ -67,6 +67,11 @@ def main(argv=None):
             metavar="FILE",
             help="gate new or changed findings against a saved JSON report",
         )
+        cmd.add_argument(
+            "--strict-toolchain",
+            action="store_true",
+            help="fail when baseline toolchain versions differ or metadata is unavailable (requires --baseline)",
+        )
         cmd.add_argument("--format", choices=["text", "json"], default="text")
         cmd.add_argument(
             "--waivers", metavar="FILE", help="reviewed exceptions for exact import findings"
