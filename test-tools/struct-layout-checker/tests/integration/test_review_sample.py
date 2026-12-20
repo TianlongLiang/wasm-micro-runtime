@@ -22,8 +22,14 @@ def review_builder():
 
 
 @pytest.mark.parametrize("compiler", ["clang", "gcc"])
-@pytest.mark.parametrize("followup", [False, True], ids=["original", "followup"])
-def test_every_review_scenario_is_fixed(tmp_path, monkeypatch, compiler, followup):
+@pytest.mark.parametrize(
+    "option,fixed,controls,optional",
+    [("", 32, 10, "(-m32)"), ("--followup", 21, 13, "P7"), ("--third", 22, 13, None)],
+    ids=["original", "followup", "third"],
+)
+def test_every_review_scenario_is_fixed(
+    tmp_path, monkeypatch, compiler, option, fixed, controls, optional
+):
     monkeypatch.delenv("CCAC", raising=False)
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
     monkeypatch.setenv("TMPDIR", str(tmp_path))
@@ -31,7 +37,7 @@ def test_every_review_scenario_is_fixed(tmp_path, monkeypatch, compiler, followu
         [
             sys.executable,
             REVIEW / "run.py",
-            *(["--followup"] if followup else []),
+            *([option] if option else []),
             "--native-cc",
             shutil.which(compiler),
             "--wasi-cc",
@@ -46,17 +52,15 @@ def test_every_review_scenario_is_fixed(tmp_path, monkeypatch, compiler, followu
     assert result.returncode == 0, result.stdout + result.stderr
     lines = result.stdout.splitlines()
     states = [line.split()[0] for line in lines]
-    assert len(lines) == (34 if followup else 42), result.stdout
-    assert states.count("OK") == (13 if followup else 10), result.stdout
-    assert states.count("FIXED") + states.count("SKIPPED") == (
-        21 if followup else 32
-    ), result.stdout
+    assert len(lines) == fixed + controls, result.stdout
+    assert states.count("OK") == controls, result.stdout
+    assert states.count("FIXED") + states.count("SKIPPED") == fixed, result.stdout
     for line in lines:
         if line.startswith("SKIPPED"):
-            assert ("P7" if followup else "(-m32)") in line, line
+            assert optional and optional in line, line
 
     # The combined vendor replay must also preserve linked guest findings.
-    if followup and "SKIPPED" not in states:
+    if option == "--followup" and "SKIPPED" not in states:
         build = tmp_path / "build"
         guest = build / "guest-app_port.c"
         monkeypatch.setattr(sys, "dont_write_bytecode", True)
