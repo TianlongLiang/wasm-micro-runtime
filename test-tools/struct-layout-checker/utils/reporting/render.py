@@ -7,6 +7,19 @@ def render(report, output):
     if output == "json":
         print(json.dumps(report, indent=2))
         return
+    statements = report.get("stated_registrations", [])
+    if report.get("scope") == "lint":
+        statements = [
+            p["registration_statement"]
+            for p in report.get("providers", [])
+            if p.get("registration_statement")
+        ]
+    seen = set()
+    for statement in statements:
+        key = statement["module"], statement["table"], statement["location"]
+        if key not in seen:
+            print("STATED", *key, statement["reason"])
+            seen.add(key)
     for module in report.get("modules", []):
         print("APP", module["guest_target"], module["wasm"])
         render(module, output)
@@ -38,6 +51,8 @@ def render(report, output):
     for record in report.get("shared_records", []):
         print("header", record["guest"], "->", record["native"])
     for item in report["findings"]:
+        if state := item.get("baseline_status"):
+            print(state.upper(), end=" ")
         name = ".".join(item[k] for k in ("module", "field") if item.get(k))
         print(
             " ".join(
@@ -56,7 +71,21 @@ def render(report, output):
             item["path"],
             item["reason"],
         )
+    label = ("PASS", "MISMATCH", "INCOMPLETE")[report["exit_code"]]
+    if baseline := report.get("baseline"):
+        label = "BASELINE " + label
+        if not baseline.get("invalid"):
+            if "modules" not in report:
+                for item in baseline["resolved_findings"]:
+                    print("RESOLVED", item["code"], item["path"], item["message"])
+            print(
+                "BASELINE",
+                *(
+                    f"{key}={baseline[key]}"
+                    for key in ("new", "changed", "unchanged", "resolved", "original_exit_code")
+                ),
+            )
     print(
-        ("PASS", "MISMATCH", "INCOMPLETE")[report["exit_code"]],
+        label,
         " ".join(f"{k}={v}" for k, v in report["coverage"].items()),
     )

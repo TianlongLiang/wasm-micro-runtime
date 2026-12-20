@@ -1,5 +1,7 @@
 """Check module scope and reviewed registration evidence on linked imports."""
 
+import json
+
 import pytest
 
 from .cli_helpers import build_api, invoke
@@ -50,3 +52,136 @@ static int add(const char *key, NativeSymbol *p, unsigned n) { return load(key,p
     if not forward:
         assert item["candidate_provider"]["table"] == "table"
         assert all(not finding.get("registration_module") for finding in report["findings"])
+
+
+DYNAMIC = """
+extern unsigned limit(void);
+void use(void);
+"""
+CALL = 'wasm_runtime_register_natives("env", table, limit());'
+RULE = dict(
+    source="native.c", module="env", table="table", reason="The selected board uses all rows"
+)
+
+
+def reviewed(tmp_path, *rules, mode="check"):
+    path = tmp_path / "review.json"
+    path.write_text(json.dumps(rules))
+    return invoke(tmp_path, mode, "--registration-statements", path)
+
+
+@pytest.mark.parametrize("mode", ["check", "lint"])
+def test_statement_binds_one_unresolved_site_and_marks_its_evidence(tmp_path, mode):
+    prepare(tmp_path, CALL, DYNAMIC)
+    assert invoke(tmp_path, mode)["exit_code"] == 2
+    report = reviewed(tmp_path, RULE, mode=mode)
+    assert report["exit_code"] == 0, report
+    (entry,) = report["imports" if mode == "check" else "providers"]
+    assert entry["status"] == "stated" and report["coverage"]["verified"] == 0
+    assert report["coverage"]["stated"] == 1
+    assert entry["registration_statement"]["reason"] == RULE["reason"]
+    assert entry["registration_statement"]["count"] == 1
+    if mode == "check":
+        assert entry["provider_complete"] and report["stated_registrations"] == [
+            entry["registration_statement"]
+        ]
+
+
+def test_statement_can_supply_the_module_for_a_reviewed_opaque_call(tmp_path):
+    prepare(
+        tmp_path, 'bind("log", table, 1);', "extern int bind(const char *,NativeSymbol *,unsigned);"
+    )
+    report = reviewed(tmp_path, RULE)
+    assert report["exit_code"] == 0 and report["imports"][0]["status"] == "stated"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"source": "unrelated.c"},
+        {"table": "other"},
+        {"module": "other"},
+        {"line": 1},
+        {"count": 2},
+        {"mode": "raw"},
+        {"table_source": "other.c"},
+    ],
+)
+def test_statement_cannot_change_known_operands_or_target_a_different_site(tmp_path, change):
+    prepare(tmp_path, CALL, DYNAMIC)
+    report = reviewed(tmp_path, dict(RULE, **change))
+    assert report["exit_code"] == 2
+    assert "REGISTRATION_UNUSED" in {f["code"] for f in report["findings"]}
+    assert not report.get("stated_registrations")
+
+
+@pytest.mark.parametrize(
+    "change", [{"line": True}, {"reason": " "}, {"count": 0}, {"field": "api"}]
+)
+def test_invalid_statement_does_not_replace_proved_evidence(tmp_path, change):
+    prepare(tmp_path, CALL.replace("limit()", "1"), DYNAMIC)
+    report = reviewed(tmp_path, dict(RULE, **change))
+    assert report["exit_code"] == 2
+    assert report["imports"][0]["status"] == "verified"
+    assert {f["code"] for f in report["findings"]} == {"REGISTRATION_INVALID"}
+
+
+def test_statements_must_match_one_to_one(tmp_path):
+    source = prepare(tmp_path, CALL + "\n" + CALL, DYNAMIC)
+    report = reviewed(tmp_path, RULE)
+    assert report["exit_code"] == 2 and not report.get("stated_registrations")
+    lines = [n for n, line in enumerate(source.read_text().splitlines(), 1) if line == CALL]
+    rules = [dict(RULE, line=line) for line in lines]
+    report = reviewed(tmp_path, *rules)
+    assert report["exit_code"] == 0 and len(report["stated_registrations"]) == 2
+    report = reviewed(tmp_path, RULE, rules[0])
+    assert report["exit_code"] == 2 and not report.get("stated_registrations")
+    report = reviewed(tmp_path, rules[0], rules[0])
+    assert report["exit_code"] == 2 and not report.get("stated_registrations")
+
+
+def test_statement_cannot_override_mutated_rows(tmp_path):
+    prepare(tmp_path, "table[0].func_ptr = 0;\n" + CALL, DYNAMIC)
+    report = reviewed(tmp_path, RULE)
+    assert report["exit_code"] == 2 and not report.get("stated_registrations")
+    assert "TABLE_DYNAMIC" in {f["code"] for f in report["findings"]}
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+def test_statement_never_suppresses_a_mismatch(tmp_path, resolved):
+    prepare(
+        tmp_path,
+        CALL.replace("limit()", "1") if resolved else CALL,
+        DYNAMIC,
+        wrapper=WRAPPER.replace("int value", "long long value"),
+    )
+    report = reviewed(tmp_path, RULE)
+    assert report["exit_code"] == 1 and report["imports"][0]["status"] == "mismatch"
+    assert any(f["status"] == "mismatch" for f in report["findings"])
+    assert any(f["code"] == "REGISTRATION_UNUSED" for f in report["findings"]) == resolved
+
+
+def test_invalid_and_duplicate_reviews_do_not_assume_a_registration(tmp_path):
+    prepare(tmp_path, CALL, DYNAMIC)
+    path = tmp_path / "duplicate.json"
+    path.write_text("[" + json.dumps(RULE)[:-1] + ', "count":1, "count":2}]')
+    report = invoke(tmp_path, "check", "--registration-statements", path)
+    assert report["exit_code"] == 2
+    assert any(f["code"] == "REGISTRATION_INVALID" for f in report["findings"])
+    assert not report.get("stated_registrations")
+
+
+def test_stated_prefix_controls_only_the_reviewed_count(tmp_path):
+    prepare(tmp_path, CALL, DYNAMIC)
+    source = tmp_path / "native.c"
+    source.write_text(
+        source.read_text().replace(
+            '{"api", wrap, "(i)i", 0}', '{"another", wrap, "(i)i", 0}, {"api", wrap, "(i)i", 0}'
+        )
+    )
+    report = reviewed(tmp_path, dict(RULE, count=1))
+    assert report["exit_code"] == 1
+    assert [f["code"] for f in report["findings"]] == ["MISSING_PROVIDER"]
+    complete = reviewed(tmp_path, RULE)
+    assert complete["exit_code"] == 0
+    assert complete["imports"][0]["registration_statement"]["count"] == 2

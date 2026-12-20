@@ -1,16 +1,7 @@
 """Apply explicit exceptions to import findings and detect stale rules."""
 
-import json
-from pathlib import Path
-
 from .findings import exit_code, finding
-
-
-def _unique_keys(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("duplicate key in waiver JSON")
-    return obj
+from .review_file import read_review_file
 
 
 def _identity(value, number):
@@ -29,7 +20,7 @@ def _identity(value, number):
 
 
 def _rules(path):
-    entries = json.loads(Path(path).read_text(), object_pairs_hook=_unique_keys)
+    entries = read_review_file(path)
     if not isinstance(entries, list):
         raise ValueError("waivers must be a JSON array")
     rules = {}

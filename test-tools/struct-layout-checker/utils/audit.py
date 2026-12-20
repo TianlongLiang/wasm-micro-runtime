@@ -9,12 +9,14 @@ from .checks.compare import compare_scalar_enums
 from .checks.contracts import check_memory
 from .checks.guest import declaration_message, find_candidates, resolve_declaration
 from .checks.layout_only import check_layout
+from .checks.registration_statements import read_statements
 from .checks.signatures import check_lowering, check_wrapper, registration_signature
 from .compiler.batches import Measurements, header_records
 from .compiler.commands import replay_scope
 from .compiler.ccac import measure_wrappers
 from .compiler.discovery import read_imports, read_units
 from .compiler.process import timeout, timeout_scope
+from .reporting.baseline import apply_baseline
 from .reporting.findings import STATUSES, finding, status, summarize
 from .reporting.waivers import apply_waivers
 
@@ -112,14 +114,27 @@ def _guest(database, wasm, target, rows, headers=()):
 
 
 def _count_statuses(entries):
-    return {state: sum(e["status"] == state for e in entries) for state in STATUSES}
+    states = STATUSES + (("stated",) if any(e["status"] == "stated" for e in entries) else ())
+    return {state: sum(e["status"] == state for e in entries) for state in states}
+
+
+def _verdict(row, issues):
+    verdict = status(issues)
+    statement = row and row.get("registration_statement")
+    if not statement:
+        return {"status": verdict}
+    return {
+        "status": "stated" if verdict == "verified" else verdict,
+        "registration_statement": statement,
+    }
 
 
 def _check_module(prepared, native_findings, provider_count, measured, scalar_enums):
     imports, linked, declarations, coverage, _ = prepared
     findings = list(native_findings)
     coverage["providers"] = provider_count
-    gaps = [f for f in native_findings if f["code"] != "FEATURE_CONFIG"]
+    policy = {"FEATURE_CONFIG", "REGISTRATION_UNUSED", "REGISTRATION_INVALID"}
+    gaps = [f for f in native_findings if f["code"] not in policy]
     if not imports:
         findings.append(finding("unverified", "NO_COVERAGE", "no function imports"))
     for imp, row, declaration in zip(imports, linked, declarations):
@@ -130,7 +145,7 @@ def _check_module(prepared, native_findings, provider_count, measured, scalar_en
             for f in gaps
         )
         issues = _check_import(imp, row, declaration, registrations_complete, scalar_enums)
-        imp["status"] = status(issues)
+        imp.update(_verdict(row, issues))
         findings.extend(
             dict(
                 f, module=imp["module"], field=imp["field"], location=row["location"] if row else ""
@@ -158,7 +173,7 @@ def _lint(rows, findings):
         entries.append(
             dict(
                 identity,
-                status=status(issues),
+                **_verdict(row, issues),
                 table=row["table"],
                 signature=row["signature"],
                 mode=row["mode"],
@@ -203,9 +218,16 @@ def _check(args, guest_db, targets, rows, findings):
 
 
 def _native(database, args):
-    rows, findings = providers(
-        read_units(database, "native", args.native_target, args.native_path_map)
-    )
+    rules, invalid = [], None
+    if path := getattr(args, "registration_statements", None):
+        try:
+            rules = read_statements(path)
+        except (ValueError, OSError, RecursionError) as exc:
+            invalid = finding("unverified", "REGISTRATION_INVALID", str(exc))
+    units = read_units(database, "native", args.native_target, args.native_path_map)
+    rows, findings = providers(units, rules)
+    if invalid:
+        findings.append(invalid)
     if not rows:
         findings.append(finding("unverified", "NO_COVERAGE", "no static native providers"))
     return rows, findings
@@ -227,7 +249,12 @@ def _audit(args):
     if args.command == "layout":
         guest = _guest(guest_db, args.wasm[0], targets[0], [], args.shared_header)
         return check_layout(args, guest)
-    return _check(args, guest_db, targets, *_native(database, args))
+    rows, findings = _native(database, args)
+    result = _check(args, guest_db, targets, rows, findings)
+    statements = [r["registration_statement"] for r in rows if r.get("registration_statement")]
+    if statements:
+        result["stated_registrations"] = list({id(s): s for s in statements}.values())
+    return result
 
 
 def run(args):
@@ -250,6 +277,8 @@ def run(args):
             report.update(wasm=wasm, guest_target=targets[index] if index < len(targets) else None)
             reports.append(report)
         result = summarize(result["findings"], {"modules": len(reports)}, modules=reports)
+    if args.command in ("check", "layout") and len(args.wasm) == 1:
+        result.update(wasm=args.wasm[0], guest_target=(args.guest_target or [None])[0])
     if args.command == "layout":
         result["scope"] = "layout"
     if args.command == "lint":
@@ -257,4 +286,6 @@ def run(args):
         result.setdefault("providers", [])
     if args.waivers:
         apply_waivers(result, args.waivers)
+    if path := getattr(args, "baseline", None):
+        apply_baseline(result, path)
     return result

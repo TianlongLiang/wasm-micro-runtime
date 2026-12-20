@@ -5,9 +5,10 @@ from collections import defaultdict
 from ..compiler.path_mapping import source_position
 from ..reporting.findings import finding
 from .compare import type_shape
+from .registration_statements import Registration, apply_statements
 
 
-def _registrations(units, functions, tables, getters, findings):
+def _registrations(units, functions, tables, getters, findings, statements):
     """Resolve direct calls to proved forwarding functions in source order."""
     calls = []
     escaped, unknown = set(), set()
@@ -73,24 +74,16 @@ def _registrations(units, functions, tables, getters, findings):
                 _, fn = _lookup(functions, unit, call["function"])
                 mode = _forwarder_mode(functions, unit, call["function"])
                 if not mode:
-                    # Passing a symbol table to an unrelated function can
-                    # change it, even when that function has the same ABI.
-                    mark_dynamic(unit, call["table"], call["getter"])
                     if (
                         not fn
                         or fn.get("registration_forwarder_target")
                         or fn.get("registration_forwarder")
                     ):
-                        # The first argument can be a label. Only a proved
-                        # forwarder establishes that it names a module.
-                        findings.append(
-                            finding(
-                                "unverified",
-                                "PROVIDER_UNRESOLVED",
-                                f"unresolved helper {call['function']}",
-                                location=call["location"],
-                            )
-                        )
+                        # An opaque helper's first argument can be a label.
+                        # Defer the escape check until statements are matched.
+                        calls.append((unit, dict(call, module=None)))
+                    else:
+                        mark_dynamic(unit, call["table"], call["getter"])
                     continue
                 call = dict(call, mode=mode)
             for name in call.get("status_guards", []):
@@ -101,7 +94,44 @@ def _registrations(units, functions, tables, getters, findings):
             if _failure_may_register(functions, unit, call.get("failure_helpers", [])):
                 call = dict(call, unresolved=True)
             calls.append((unit, call))
-    return calls, escaped
+    resolved = [_resolve_call(unit, call, tables, getters) for unit, call in calls]
+    if statements:
+        apply_statements(resolved, tables, statements, findings)
+    for item in resolved:
+        if item.call["mode"] == "candidate":
+            mark_dynamic(item.unit, item.call["table"], item.call["getter"])
+    return resolved, escaped
+
+
+def _resolve_call(unit, call, tables, getters):
+    """Collect proved operands and preserve the original site for review."""
+    source = unit
+    name, module, count = call["table"], call["module"], call["count"]
+    gap = None
+    if call["getter"]:
+        source, getter = _lookup(getters, unit, call["getter"])
+        if not getter or getter["unresolved"]:
+            gap = "GETTER_UNRESOLVED", f"cannot resolve getter {call['getter']}"
+        else:
+            name = getter["table"]
+            module = module or getter["module"]
+            if count is None and call.get("count_getter") == call["getter"]:
+                count = getter["count"]
+    source, table = _lookup(tables, source or unit, name)
+    if call["mode"] == "candidate":
+        gap = "PROVIDER_UNRESOLVED", f"unresolved helper {call['function']}"
+        module = None
+    elif not gap:
+        if call["unresolved"] or (call["conditional"] and not call["count_guard"]):
+            reason = "cannot determine registration at compile time"
+            if call.get("loop_rejection"):
+                reason += f", rejected loop statement at {call['loop_rejection']}"
+            gap = "PROVIDER_DYNAMIC", reason
+        elif not table or not module or count is None or not 0 <= count <= len(table["rows"]):
+            gap = "PROVIDER_UNRESOLVED", f"cannot determine module, table or count for {name}"
+    return Registration(
+        unit, dict(call, table=name, module=module, count=count), source, table, gap
+    )
 
 
 def _forwarder_mode(functions, unit, name):
@@ -232,6 +262,7 @@ def _helper_calls(functions, unit, function):
 
 def _helper_reinterprets(functions, unit, function, index, declared, layout_checks):
     """Follow one wrapper pointer through every directly mapped helper argument."""
+
     def changes(owner, observed):
         if (
             declared.get("kind") == observed.get("kind") == "record"
@@ -353,14 +384,14 @@ def _helper_memory(functions, unit, function):
     return dict(function, memory_evidence=evidence, _helper_layout_checks=layout_checks)
 
 
-def providers(units):
+def providers(units, statements=()):
     rows, findings, owners = [], [], {}
     features = _features(units, findings)
     tables = _index(units, "tables", "name")
     getters = _index(units, "getters", "function")
     functions = _index(units, "functions", "name")
     modified = {name for u in units for name in u["dynamic_tables"]}
-    calls, escaped = _registrations(units, functions, tables, getters, findings)
+    calls, escaped = _registrations(units, functions, tables, getters, findings, statements)
     registrations = []
     sorted_extent = defaultdict(int)
 
@@ -375,34 +406,15 @@ def providers(units):
             )
         )
 
-    for unit, call in calls:
-        source, name, module, count = unit, call["table"], call["module"], call["count"]
-        if call["getter"]:
-            source, getter = _lookup(getters, unit, call["getter"])
-            if not getter or getter["unresolved"]:
-                incomplete(call, "GETTER_UNRESOLVED", f"cannot resolve getter {call['getter']}")
-                continue
-            name = getter["table"]
-            module = module or getter["module"]
-            call = dict(call, module=module)
-            if count is None and call.get("count_getter") == call["getter"]:
-                count = getter["count"]
-        source, table = _lookup(tables, source, name)
-        # WAMR retains the original array and sorts each registered prefix
-        # in place. Even a later registration can change an earlier view.
-        if table:
-            limit = len(table["rows"]) if count is None or call["unresolved"] else count
+    for unit, call, source, table, gap in calls:
+        name, module, count = call["table"], call["module"], call["count"]
+        # WAMR sorts the registered prefix in place. A later registration
+        # can change an earlier view even when its count is unknown.
+        if table and call["mode"] != "candidate":
+            limit = len(table["rows"]) if count is None or (gap and call["unresolved"]) else count
             sorted_extent[id(table)] = max(sorted_extent[id(table)], limit)
-        if call["unresolved"] or (call["conditional"] and not call["count_guard"]):
-            reason = "cannot determine registration at compile time"
-            if call.get("loop_rejection"):
-                reason += f", rejected loop statement at {call['loop_rejection']}"
-            incomplete(call, "PROVIDER_DYNAMIC", reason)
-            continue
-        if not table or not module or count is None or not 0 <= count <= len(table["rows"]):
-            incomplete(
-                call, "PROVIDER_UNRESOLVED", f"cannot determine module, table or count for {name}"
-            )
+        if gap:
+            incomplete(call, *gap)
             continue
         if (
             table.get("dynamic")
@@ -457,6 +469,7 @@ def providers(units):
                     function=fn,
                     unit=owner,
                     target=source["target"],
+                    registration_statement=call.get("registration_statement"),
                 )
             )
     return rows, findings

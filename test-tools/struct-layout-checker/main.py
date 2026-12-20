@@ -35,6 +35,12 @@ def main(argv=None):
         metavar="HEADER",
         help="also probe named records defined in this guest header (repeatable)",
     )
+    for cmd in (lint, check):
+        cmd.add_argument(
+            "--registration-statements",
+            metavar="FILE",
+            help="reviewed module and table statements for unresolved registration calls",
+        )
     for cmd in (lint, check, layout):
         cmd.add_argument(
             "--native-db", default=".", help="host compilation database or build directory"
@@ -56,6 +62,11 @@ def main(argv=None):
                 help=action + " an exact compiler option before built-in replay filtering "
                 "(repeatable, use --replay-" + action + "=-OPTION)",
             )
+        cmd.add_argument(
+            "--baseline",
+            metavar="FILE",
+            help="gate new or changed findings against a saved JSON report",
+        )
         cmd.add_argument("--format", choices=["text", "json"], default="text")
         cmd.add_argument(
             "--waivers", metavar="FILE", help="reviewed exceptions for exact import findings"
