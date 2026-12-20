@@ -21,14 +21,18 @@ def main(argv=None):
                         help="optional MetaWare ccac for the ARC scenarios")
     parser.add_argument("--build", type=Path, default=HERE / "build",
                         help="build directory, reused without deleting existing files")
-    parser.add_argument("--followup", action="store_true",
-                        help="run the scenarios of the follow-up review")
+    sets = parser.add_mutually_exclusive_group()
+    sets.add_argument("--followup", action="store_true",
+                      help="run the scenarios of the follow-up review")
+    sets.add_argument("--third", action="store_true",
+                      help="run the scenarios of the third review")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="print the full checker reports")
     options = parser.parse_args(argv)
     try:
         results, reports = run_scenarios(options.build.resolve(), options.wasi_cc,
-                                         options.native_cc, options.ccac, options.followup)
+                                         options.native_cc, options.ccac, options.followup,
+                                         options.third)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:

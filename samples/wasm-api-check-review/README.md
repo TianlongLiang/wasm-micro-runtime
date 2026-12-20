@@ -1,6 +1,6 @@
 # Reproduce the checker review items
 
-This dummy SDK exercises the items from the [checker review](../../PR_REVIEW.md#review-of-the-squashed-branch) and from the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes). Guest applications call a native "port" module through typed facades. The native library is compiled in several configurations, and each configuration models one pattern found in a real embedded code base. The runner builds everything, runs the [checker](../../test-tools/struct-layout-checker/README.md) and compares each result with the behavior described in the review. The checker is a build-time static analysis tool, so no application code runs. All names are invented for this sample.
+This dummy SDK exercises the items from the [checker review](../../PR_REVIEW.md#review-of-the-squashed-branch), from the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) and from the [review of the follow-up fixes](../../PR_REVIEW.md#review-of-the-follow-up-fixes). Guest applications call a native "port" module through typed facades. The native library is compiled in several configurations, and each configuration models one pattern found in a real embedded code base. The runner builds everything, runs the [checker](../../test-tools/struct-layout-checker/README.md) and compares each result with the behavior described in the review. The checker is a build-time static analysis tool, so no application code runs. All names are invented for this sample.
 
 | Path | Purpose |
 | --- | --- |
@@ -17,6 +17,8 @@ This dummy SDK exercises the items from the [checker review](../../PR_REVIEW.md#
 | [native/register_*.c](native/) | One registration style per file. [register_direct.c](native/register_direct.c) is the plain form. |
 | [native/register_project.c](native/register_project.c) | Follow-up: runtime setup in the style of an embedded host, with one selector per registration item. [lookup_bsearch.c](native/lookup_bsearch.c) and [register_partial.c](native/register_partial.c) belong to C20 and C25. |
 | [native/port_more.c](native/port_more.c) | Follow-up: the wrappers of a second module, "more". [register_more.c](native/register_more.c) registers it, [more_api.h](guest/include/more_api.h) declares its guest side and [app_more.c](guest/apps/app_more.c) calls all eight imports. |
+| [native/port_extra.c](native/port_extra.c) | Third review: the wrappers of a third module, "extra". [register_extra.c](native/register_extra.c) registers it, [extra_types.h](shared/extra_types.h) and [extra_api.h](guest/include/extra_api.h) declare its records and its guest side, and [app_extra.c](guest/apps/app_extra.c) calls all 11 imports. |
+| [native/register_rows.c](native/register_rows.c) | Third review: a lookup helper that returns a table row, and a registration helper without a definition. [register_setup.c](native/register_setup.c) holds further shapes of the setup function, with one selector per shape. |
 
 ## Run
 
@@ -29,7 +31,7 @@ python3 run.py --wasi-cc /opt/wasi-sdk/bin/clang --native-cc clang-18
 
 Add `--ccac /path/to/ccac` to include the two scenarios that need a licensed MetaWare compiler. Add `-v` to print every checker report. Use `--build DIR` to select another build directory. Set `WAMR_API_EXTRACTOR` to test another extractor build.
 
-Add `--followup` to run the scenarios of the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) in place of the default set. See [Follow-up items](#follow-up-items).
+Add `--followup` to run the scenarios of the [review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) in place of the default set. See [Follow-up items](#follow-up-items). Add `--third` to run the scenarios of the [review of the follow-up fixes](../../PR_REVIEW.md#review-of-the-follow-up-fixes) instead. See [Third review items](#third-review-items).
 
 Each line starts with a state from the table below.
 
@@ -112,3 +114,22 @@ The two P7 scenarios use the licensed compiler when `--ccac` is given. Otherwise
 | P8 | The native commands contain `-Wp,-MD,deps.d`. | `INPUT`, exit 2. | Lint passes. |
 
 The [historical review of the fixes](../../PR_REVIEW.md#review-of-the-fixes) explains each original finding. The [evidence reference](../../test-tools/struct-layout-checker/doc/evidence.md) describes current rules and limits. Stand-in-driver checks do not replace validation with the licensed compiler or original embedded build.
+
+## Third review items
+
+`python3 run.py --third` runs the scenarios of the [review of the follow-up fixes](../../PR_REVIEW.md#review-of-the-follow-up-fixes), which looked at commit `a53978bfd`. The states are the same as above. At that commit a run prints 22 `REPRODUCED` and 13 `OK` lines with Clang 18, GCC 13 or the licensed `ccac` as the native compiler. Every configuration of this set uses the compiler given with `--native-cc`. The default run and the `--followup` run keep their 42 and 34 lines, and their integration test passes unchanged.
+
+| ID | Configuration | Result at `a53978bfd` | Required result |
+| --- | --- | --- | --- |
+| V24 | [register_rows.c](native/register_rows.c): a lookup helper returns the row of `demo_app_port_get_name`, found with a loop or with `bsearch` (`-DDEMO_ROW_SEARCH`). Its caller replaces the wrapper through the returned row. | Verified against the original wrapper, exit 0. | Unverified. Verified when the caller only tests the row, as in the control. |
+| V25 | `extra_head` in [port_extra.c](native/port_extra.c) takes bytes and a length on both sides and copies the leading bytes into a local header record. `extra_prefix` receives a packet and copies only its first member, the header. | `MEMORY_ROLE` and `LAYOUT` mismatches, exit 1. | No mismatch. Verified for `extra_prefix`, or unverified. |
+| V26 | `extra_levels` copies a member array of `uint16_t` into an array of `uint32_t` with `memcpy`. | Verified. | A mismatch or unverified. Verified for equal element types, as in the control. |
+| V27 | `extra_scan` casts its buffer to the guest's record and passes it to a variadic function whose body forwards the argument list to a scanning function. | Verified. | Unverified. Verified when the list goes to a printing function, as in the control. |
+| V28 | `-DDEMO_OWNER_HELPER`: one table is registered through a helper that has no definition in the database. The first argument of the helper is a label. | `demo_app_port_get_name` is verified with a complete provider, while the run exits 2. | Unverified, because the helper can register the table for any module. Verified when the helper is a forwarding function in the database, as in the control. |
+| C28 | `extra_trace` and `extra_note` print the address of their parameter with `0x%x` after a conversion to an integer. | `MEMORY_ROLE` unverified. | Verified, as with `%p` in the controls. |
+| C29 | `extra_both` and `extra_keep` check one field through a typed pointer and then copy the same record with `memcpy`. `extra_twice` reads the service's unpacked copy in place and also copies it. | `MEMORY_ROLE` unverified. For `extra_twice` the alignment difference is not reported. | Verified for the first two, as with the assignment in the control. A mismatch for `extra_twice`, as without the copy. |
+| C30 | `extra_word` reads one `uint32_t` with `memcpy` into a local variable. | `MEMORY_ROLE` unverified. | Verified, as with the typed pointer in the control. |
+| C31 | `extra_slot` copies its input into a record that it reaches through a pointer. The record has another layout. | `MEMORY_ROLE` unverified. | A mismatch, as with `&slots[0]` in the control. |
+| C32 | Eight shapes of the setup function in [register_setup.c](native/register_setup.c): a repeat guard in a function that returns 0 for success (`-DDEMO_SETUP_ONCE_INT`), one exit label with the result in a variable (`_OUT_VAR`), one return statement after guarded steps (`_SINGLE`), a setup that returns a handle or `NULL` (`_NULL`), an entry function without a result (`_VOID`), a loop that stores the result before testing it (`_RESULT`), a module table that is not declared const (`_ROWS_MUTABLE`) and one with a row that has no getter (`_ROWS_OPTIONAL`). | `PROVIDER_DYNAMIC` or `PROVIDER_UNRESOLVED`, no providers. | Lint passes with 17 providers, as with the loop over a const table in the control. |
+
+The [review of the follow-up fixes](../../PR_REVIEW.md#review-of-the-follow-up-fixes) explains the cause of each item and proposes a fix. It also lists items without a scenario here.

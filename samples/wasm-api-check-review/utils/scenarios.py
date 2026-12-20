@@ -24,6 +24,10 @@ def _more(name):
     return "demo_app_more_" + name
 
 
+def _extra(name):
+    return "demo_app_extra_" + name
+
+
 # Each configuration compiles the native library with one registration file.
 # "app" selects check with that guest. Without it the configuration runs lint.
 # "optional" configurations are skipped when their compiler is unavailable.
@@ -347,6 +351,115 @@ FOLLOWUP_SCENARIOS = [
          config="wp-deps", field=None, current=_INPUT, fixed=_PASS),
 ]
 
+# The third review. Every configuration uses the host compiler.
+_SETUP = "register_setup.c"
+THIRD_CONFIGS = {
+    "rows": dict(reg="register_rows.c", app="app_name.c"),
+    "rows-search": dict(reg="register_rows.c", app="app_name.c",
+                        flags=["-DDEMO_ROW_SEARCH"]),
+    "rows-read": dict(reg="register_rows.c", app="app_name.c", flags=["-DDEMO_CONTROL"]),
+    "owner": dict(reg="register_rows.c", app="app_name.c", flags=["-DDEMO_OWNER_HELPER"]),
+    "owner-forward": dict(reg="register_rows.c", app="app_name.c",
+                          flags=["-DDEMO_OWNER_HELPER", "-DDEMO_CONTROL"]),
+    "extra": dict(reg="register_extra.c", files=["port_extra.c"], app="app_extra.c"),
+    "extra-control": dict(reg="register_extra.c", files=["port_extra.c"], app="app_extra.c",
+                          flags=["-DDEMO_CONTROL"]),
+    "setup": dict(reg=_SETUP),
+    "setup-once-int": dict(reg=_SETUP, flags=["-DDEMO_SETUP_ONCE_INT"]),
+    "setup-out-var": dict(reg=_SETUP, flags=["-DDEMO_SETUP_OUT_VAR"]),
+    "setup-single": dict(reg=_SETUP, flags=["-DDEMO_SETUP_SINGLE"]),
+    "setup-null": dict(reg=_SETUP, flags=["-DDEMO_SETUP_NULL"]),
+    "setup-void": dict(reg=_SETUP, flags=["-DDEMO_SETUP_VOID"]),
+    "setup-result": dict(reg=_SETUP, flags=["-DDEMO_SETUP_RESULT"]),
+    "setup-rows-mutable": dict(reg=_SETUP, flags=["-DDEMO_SETUP_ROWS_MUTABLE"]),
+    "setup-rows-optional": dict(reg=_SETUP, flags=["-DDEMO_SETUP_ROWS_OPTIONAL"]),
+}
+
+_ALIGNED = dict(status="mismatch",
+                findings=[_f("mismatch", "LAYOUT_ALIGNMENT", "param[0].align"), _COPY])
+# The findings differ from shape to shape, so only the outcome is compared.
+_NO_SETUP = dict(exit=2, providers=0)
+
+
+def _setup(title, config):
+    return dict(id="C32", title=title, config=config, field=None, current=_NO_SETUP,
+                fixed=_PASS)
+
+
+THIRD_SCENARIOS = [
+    dict(id="V24", title="table row returned by a lookup and replaced by the caller",
+         config="rows", field=NAME, current=_VERIFIED, fixed=dict(status="unverified")),
+    dict(id="V24", title="the same row returned from a binary search",
+         config="rows-search", field=NAME, current=_VERIFIED,
+         fixed=dict(status="unverified")),
+    dict(id="V24 control", title="the same lookup when the caller only tests the row",
+         config="rows-read", field=NAME, current=_VERIFIED),
+    dict(id="V25", title="leading bytes of a byte buffer copied into a record",
+         config="extra", field=_extra("head"),
+         current=dict(status="mismatch",
+                      findings=[_f("mismatch", "MEMORY_ROLE", "param[0]")]),
+         fixed=_NOT_MISMATCH),
+    dict(id="V25 control", title="the same bytes read one at a time",
+         config="extra-control", field=_extra("head"), current=_VERIFIED),
+    dict(id="V25", title="first member of the guest record copied on its own",
+         config="extra", field=_extra("prefix"), current=dict(status="mismatch"),
+         fixed=_NOT_MISMATCH),
+    dict(id="V25 control", title="the whole guest record copied",
+         config="extra-control", field=_extra("prefix"), current=_VERIFIED),
+    dict(id="V26", title="member array of scalars copied into wider elements",
+         config="extra", field=_extra("levels"), current=_VERIFIED,
+         fixed=dict(status=("mismatch", "unverified"))),
+    dict(id="V26 control", title="the same copy between equal element types",
+         config="extra-control", field=_extra("levels"), current=_VERIFIED),
+    dict(id="V27", title="argument list forwarded to a scanning function",
+         config="extra", field=_extra("scan"), current=_VERIFIED,
+         fixed=dict(status="unverified")),
+    dict(id="V27 control", title="argument list forwarded to a printing function",
+         config="extra-control", field=_extra("scan"), current=_VERIFIED),
+    dict(id="V28", title="registration helper without a definition", config="owner",
+         field=NAME, current=_VERIFIED, fixed=dict(status="unverified")),
+    dict(id="V28 control", title="the same helper as a forwarding function",
+         config="owner-forward", field=NAME, current=_VERIFIED),
+    dict(id="C28", title="address of a typed parameter printed as an integer",
+         config="extra", field=_extra("trace"), current=_NO_ROLE, fixed=_VERIFIED),
+    dict(id="C28 control", title="the same address printed as a pointer",
+         config="extra-control", field=_extra("trace"), current=_VERIFIED),
+    dict(id="C28", title="address of an erased parameter printed as an integer",
+         config="extra", field=_extra("note"), current=_NO_ROLE, fixed=_VERIFIED),
+    dict(id="C28 control", title="the same address printed as a pointer",
+         config="extra-control", field=_extra("note"), current=_VERIFIED),
+    dict(id="C29", title="record read through a cast and copied from the same pointer",
+         config="extra", field=_extra("both"), current=_NO_ROLE, fixed=_VERIFIED),
+    dict(id="C29", title="record read through a cast and copied from the typed pointer",
+         config="extra", field=_extra("keep"), current=_NO_ROLE, fixed=_VERIFIED),
+    dict(id="C29 control", title="the same record copied by assignment",
+         config="extra-control", field=_extra("both"), current=_VERIFIED),
+    dict(id="C29", title="unpacked private copy read in place and also copied",
+         config="extra", field=_extra("twice"), current=_NO_ROLE,
+         fixed=dict(status="mismatch")),
+    dict(id="C29 control", title="the same record read in place only",
+         config="extra-control", field=_extra("twice"), current=_ALIGNED),
+    dict(id="C30", title="scalar read with a byte copy", config="extra",
+         field=_extra("word"), current=_NO_ROLE, fixed=_VERIFIED),
+    dict(id="C30 control", title="the same scalar read through a typed pointer",
+         config="extra-control", field=_extra("word"), current=_VERIFIED),
+    dict(id="C31", title="input copied into a record reached through a pointer",
+         config="extra", field=_extra("slot"), current=_NO_ROLE,
+         fixed=dict(status="mismatch")),
+    dict(id="C31 control", title="the same input copied into the record itself",
+         config="extra-control", field=_extra("slot"), current=dict(status="mismatch")),
+    _setup("repeat guard in a function that returns 0 for success", "setup-once-int"),
+    _setup("one exit label with the result in a variable", "setup-out-var"),
+    _setup("one return statement after guarded steps", "setup-single"),
+    _setup("setup that returns a handle or NULL", "setup-null"),
+    _setup("entry function without a result", "setup-void"),
+    _setup("loop that stores the result before testing it", "setup-result"),
+    _setup("module table that is not declared const", "setup-rows-mutable"),
+    _setup("module table with a row that has no getter", "setup-rows-optional"),
+    dict(id="C32 control", title="loop over a const module table", config="setup",
+         field=None, current=_PASS),
+]
+
 # Takes the ccac -H options and compiles for a 32-bit host, so that the replay
 # of ccac commands can be exercised without the licensed compiler.
 _STAND_IN = """#!/bin/sh
@@ -403,8 +516,11 @@ def _matches(observed, expected):
     return True
 
 
-def run_scenarios(build, guest_compiler, native_compiler, ccac=None, followup=False):
-    if followup:
+def run_scenarios(build, guest_compiler, native_compiler, ccac=None, followup=False,
+                  third=False):
+    if third:
+        configs, scenarios = dict(THIRD_CONFIGS), list(THIRD_SCENARIOS)
+    elif followup:
         configs, scenarios = dict(FOLLOWUP_CONFIGS), list(FOLLOWUP_SCENARIOS)
         ccac = ccac or _stand_in(build, native_compiler)
     else:
