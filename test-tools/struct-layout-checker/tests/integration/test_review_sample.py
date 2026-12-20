@@ -24,8 +24,13 @@ def review_builder():
 @pytest.mark.parametrize("compiler", ["clang", "gcc"])
 @pytest.mark.parametrize(
     "option,fixed,controls,optional",
-    [("", 32, 10, "(-m32)"), ("--followup", 21, 13, "P7"), ("--third", 22, 13, None)],
-    ids=["original", "followup", "third"],
+    [
+        ("", 32, 10, "(-m32)"),
+        ("--followup", 21, 13, "P7"),
+        ("--third", 22, 13, None),
+        ("--fourth", 16, 13, None),
+    ],
+    ids=["original", "followup", "third", "fourth"],
 )
 def test_every_review_scenario_is_fixed(
     tmp_path, monkeypatch, compiler, option, fixed, controls, optional
@@ -200,6 +205,7 @@ exec clang -m32 -fshort-enums -D__CCAC__=1 -D__LITTLE_ENDIAN__=1 "$@"
         "register_combined.c",
         extra=flags,
         files=[*build.NATIVE_FILES, "lookup_reader.c"],
+        sources=sources,
     )
     guest, wasm = build.guest_db(tmp_path / "guest", str(SDK / "bin/clang"), "app_port.c")
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
