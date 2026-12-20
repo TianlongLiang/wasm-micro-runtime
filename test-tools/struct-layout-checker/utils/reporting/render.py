@@ -54,7 +54,7 @@ def render(report, output):
                         imp.get("wrapper"),
                         imp.get("signature"),
                         (
-                            f"call_abi={imp['call_abi']} shared_memory={imp['shared_memory']}"
+                            f"call_abi={imp['call_abi']} data_layout={imp['data_layout']}"
                             if "call_abi" in imp
                             else None
                         ),

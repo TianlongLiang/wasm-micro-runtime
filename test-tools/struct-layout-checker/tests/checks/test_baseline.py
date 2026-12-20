@@ -71,6 +71,23 @@ def test_duplicate_count_and_resolution_are_preserved(tmp_path):
     assert len(fixed["baseline"]["resolved_findings"]) == 2
 
 
+def test_resolved_legacy_levels_use_current_names_even_for_removed_apps(tmp_path):
+    previous = report(
+        modules=[
+            report(issue(level="shared_memory"), wasm="current.wasm"),
+            report(issue(level="shared_memory"), wasm="removed.wasm"),
+        ]
+    )
+    current = apply(tmp_path, report(modules=[report(wasm="current.wasm")]), previous)
+    resolved = current["baseline"]["resolved_findings"]
+    assert {f["wasm"]: f["level"] for f in resolved} == {
+        "current.wasm": "data_layout",
+        "removed.wasm": "data_layout",
+    }
+    assert current["modules"][0]["baseline"]["resolved_findings"][0]["level"] == "data_layout"
+    assert json.loads((tmp_path / "baseline.json").read_text()) == previous
+
+
 def test_lint_provider_reordering_and_indices_do_not_fail(tmp_path):
     current = report(issue(provider_index=2, order=5), scope="lint")
     previous = report(issue(provider_index=7, order=0), scope="lint")

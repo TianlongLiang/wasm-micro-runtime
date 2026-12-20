@@ -259,6 +259,11 @@ def apply_baseline(report, path, strict_toolchain=False):
     try:
         previous = read_review_file(path)
         _validate(previous)
+        # Resolved findings are copied from the baseline, including removed apps.
+        for old in [previous, *previous.get("modules", [])]:
+            for item in old["findings"]:
+                if item.get("level") == "shared_memory":
+                    item["level"] = "data_layout"
         _validate(report)
         if _scope(report) != _scope(previous):
             raise ValueError("baseline scope differs from the current report")

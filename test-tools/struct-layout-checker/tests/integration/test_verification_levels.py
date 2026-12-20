@@ -11,7 +11,8 @@ from .cli_helpers import build_api, build_sample, invoke
 
 
 def levels(item):
-    return item["call_abi"], item["shared_memory"]
+    assert "shared_memory" not in item
+    return item["call_abi"], item["data_layout"]
 
 
 def test_scalar_and_record_checks_expose_only_applicable_evidence(tmp_path):
@@ -30,7 +31,7 @@ def test_layout_mismatch_does_not_invalidate_compatible_call(tmp_path):
     report = invoke(tmp_path)
     item = next(i for i in report["imports"] if i["field"] == "configure_device")
     assert levels(item) == ("verified", "mismatch")
-    assert all(i["level"] == "shared_memory" for i in report["findings"])
+    assert all(i["level"] == "data_layout" for i in report["findings"])
     assert report["exit_code"] == 1
 
 
@@ -51,7 +52,7 @@ int run(void) { return raw(16, 4, 0); }
     assert report["exit_code"] == 2, report["findings"]
     assert levels(report["imports"][0]) == ("verified", "unverified")
     assert [(i["level"], i["code"], i["path"]) for i in report["findings"]] == [
-        ("shared_memory", "MEMORY_ROLE", "param[0]")
+        ("data_layout", "MEMORY_ROLE", "param[0]")
     ]
 
 
@@ -69,7 +70,7 @@ def test_explicit_offset_has_separate_width_and_pointee_checks(tmp_path, impleme
     assert levels(report["imports"][0]) == ("mismatch" if signed else "verified", "unverified")
     assert report["exit_code"] == (1 if signed else 2)
     assert {(f["level"], f["code"]) for f in report["findings"]} == (
-        {("shared_memory", "MEMORY_ROLE")} | ({("call_abi", "ADDRESS_ABI")} if signed else set())
+        {("data_layout", "MEMORY_ROLE")} | ({("call_abi", "ADDRESS_ABI")} if signed else set())
     )
 
 
@@ -88,16 +89,22 @@ def test_result_representation_has_no_implicit_pointee_proof(tmp_path):
     assert body["exit_code"] == 2
 
 
-def test_waived_evidence_stays_visible_and_older_baselines_compare(tmp_path):
+@pytest.mark.parametrize("old_level", [None, "shared_memory"])
+def test_waived_evidence_stays_visible_and_older_baselines_compare(tmp_path, old_level):
     build_sample(tmp_path, "opaque")
     report = invoke(tmp_path)
     imp = next(i for i in report["imports"] if i["field"] == "process_report")
     assert levels(imp) == ("verified", "unverified")
     assert report["exit_code"] == 2
     for issue in report["findings"]:
-        issue.pop("level")
+        if old_level is None:
+            issue.pop("level")
+        elif issue["level"] == "data_layout":
+            issue["level"] = old_level
     for item in report["imports"]:
-        item.pop("shared_memory")
+        old_memory = item.pop("data_layout")
+        if old_level:
+            item["shared_memory"] = old_memory
         item.pop("call_abi")
     (tmp_path / "baseline.json").write_text(json.dumps(report))
     baseline = invoke(tmp_path, "check", "--baseline", "baseline.json")
@@ -110,7 +117,7 @@ def test_waived_evidence_stays_visible_and_older_baselines_compare(tmp_path):
     item = next(i for i in waived["imports"] if i["field"] == "process_report")
     assert waived["exit_code"] == 0 and item["status"] == "waived"
     assert levels(item) == ("verified", "unverified")
-    assert waived["waived"][0]["level"] == "shared_memory"
+    assert waived["waived"][0]["level"] == "data_layout"
     output = subprocess.run(
         [sys.executable, TOOL_DIR / "main.py", "check", "--wasm", "main.wasm"],
         cwd=tmp_path,
@@ -118,7 +125,9 @@ def test_waived_evidence_stays_visible_and_older_baselines_compare(tmp_path):
         text=True,
     )
     assert output.returncode == 2
-    assert "call_abi=verified shared_memory=unverified" in output.stdout
+    assert "call_abi=verified data_layout=unverified" in output.stdout
+    assert "[data_layout] MEMORY_ROLE" in output.stdout
+    assert "shared_memory" not in output.stdout
 
 
 def test_missing_provider_cannot_verify_memory(tmp_path):

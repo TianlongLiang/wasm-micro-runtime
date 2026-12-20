@@ -90,7 +90,7 @@ def _levels(imp, issues):
         item.setdefault("level", "call_abi")
     imp["call_abi"] = status(f for f in issues if f["level"] == "call_abi")
     # Missing or ambiguous providers cannot establish a memory contract.
-    imp.setdefault("shared_memory", "unverified")
+    imp.setdefault("data_layout", "unverified")
 
 
 def _check_provider(imp, row, declaration, registrations_complete, scalar_enums, memory_check):
@@ -110,7 +110,7 @@ def _check_provider(imp, row, declaration, registrations_complete, scalar_enums,
         if notes:
             imp["notes"] = [dict(path=item["path"], message=item["message"]) for item in notes]
         issues.extend(
-            dict(item, level="shared_memory") for item in memory if item["code"] != "UNUSED_POINTER"
+            dict(item, level="data_layout") for item in memory if item["code"] != "UNUSED_POINTER"
         )
         if registrations_complete:
             # A scalar-only call or a declared offset result has no object to compare.
@@ -123,7 +123,7 @@ def _check_provider(imp, row, declaration, registrations_complete, scalar_enums,
                     and fn.get("result", {}).get("kind") == "pointer"
                 )
             )
-            imp["shared_memory"] = status(memory) if has_memory else "not_applicable"
+            imp["data_layout"] = status(memory) if has_memory else "not_applicable"
     if not registrations_complete:
         provider = {
             "module": row.get("module", imp["module"]),
@@ -204,10 +204,8 @@ def _check_alternatives(imp, options, declaration, complete, scalar_enums, memor
     imp["alternatives"] = alternatives
     _levels(imp, issues)
     if complete and alternatives:
-        states = {option["shared_memory"] for option in alternatives}
-        imp["shared_memory"] = next(
-            (s for s in reversed(STATUSES) if s in states), "not_applicable"
-        )
+        states = {option["data_layout"] for option in alternatives}
+        imp["data_layout"] = next((s for s in reversed(STATUSES) if s in states), "not_applicable")
     for key in ("records", "scalar_enums"):
         if any(key in option for option in alternatives):
             imp[key] = [item for option in alternatives for item in option.get(key, [])]
